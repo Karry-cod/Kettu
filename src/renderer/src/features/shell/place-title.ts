@@ -29,6 +29,8 @@ export function placeTitle(place: HistoryPlace): string {
       return sessionTitle(useSessionsStore.getState().byId[place.sessionId] ?? {})
     case 'new':
       return t('history.places.newSession')
+    case 'connections':
+      return i18n.t('sidebar:nav.connections')
     case 'overview':
       return t('history.places.overview')
     case 'usage':

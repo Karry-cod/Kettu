@@ -674,6 +674,7 @@ export const SIDEBAR_PAGES = [
   'marketplace',
   'usage',
   'remoteDesktop',
+  'connections',
 ] as const
 export type SidebarPage = (typeof SIDEBAR_PAGES)[number]
 

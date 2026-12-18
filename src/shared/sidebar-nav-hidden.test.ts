@@ -22,16 +22,30 @@ describe('sidebar hidden pages temporary access (#4730)', () => {
       'artifacts',
       'routines',
       'remoteDesktop',
+      'connections',
     ]
     const hidden: SidebarPage[] = ['routines', 'marketplace', 'routines']
     const result = partitionSidebarPages(order, hidden)
-    expect(result.visible).toEqual(['overview', 'usage', 'artifacts', 'remoteDesktop'])
+    expect(result.visible).toEqual([
+      'overview',
+      'usage',
+      'artifacts',
+      'remoteDesktop',
+      'connections',
+    ])
     expect(result.hidden).toEqual(['marketplace', 'routines'])
   })
 
   it('omits conditionally unavailable pages from both visible and hidden lists', () => {
     const result = partitionSidebarPages(SIDEBAR_PAGES, ['remoteDesktop'], ['remoteDesktop'])
-    expect(result.visible).toEqual(['overview', 'artifacts', 'routines', 'marketplace', 'usage'])
+    expect(result.visible).toEqual([
+      'overview',
+      'artifacts',
+      'routines',
+      'marketplace',
+      'usage',
+      'connections',
+    ])
     expect(result.hidden).toEqual([])
     expect(partitionSidebarPages(SIDEBAR_PAGES, [], ['remoteDesktop']).visible).toEqual([
       'overview',
@@ -39,6 +53,7 @@ describe('sidebar hidden pages temporary access (#4730)', () => {
       'routines',
       'marketplace',
       'usage',
+      'connections',
     ])
   })
 
@@ -57,6 +72,7 @@ describe('sidebar hidden pages temporary access (#4730)', () => {
     expect(sidebarPageForSearchAction('openRoutines')).toBe('routines')
     expect(sidebarPageForSearchAction('openMarketplace')).toBe('marketplace')
     expect(sidebarPageForSearchAction('openRemoteDesktop')).toBe('remoteDesktop')
+    expect(sidebarPageForSearchAction('openConnections')).toBe('connections')
     expect(sidebarPageForSearchAction('newSession')).toBeNull()
     expect(sidebarPageForSearchAction('openSettings')).toBeNull()
   })

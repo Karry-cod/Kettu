@@ -1,5 +1,6 @@
 import {
   ComputerIcon,
+  Plug01Icon,
   FlowIcon,
   KanbanIcon,
   PencilEdit02Icon,
@@ -57,6 +58,8 @@ function PageIcon({ place }: { place: HistoryPlace }) {
   switch (place.kind) {
     case 'settings':
       return <Glyph icon={Settings01Icon} size={15} />
+    case 'connections':
+      return <Glyph icon={Plug01Icon} size={15} />
     case 'overview':
       return <Glyph icon={KanbanIcon} size={15} />
     case 'usage':

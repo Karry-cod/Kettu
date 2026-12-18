@@ -49,6 +49,7 @@ const ACTION_TO_SIDEBAR_PAGE: Readonly<Record<string, SidebarPage>> = {
   openRoutines: 'routines',
   openMarketplace: 'marketplace',
   openRemoteDesktop: 'remoteDesktop',
+  openConnections: 'connections',
 }
 
 /** Maps a Command Palette (`Cmd/Ctrl+K`) navigation action to its corresponding `SidebarPage`, if any. */

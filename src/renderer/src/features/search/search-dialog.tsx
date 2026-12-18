@@ -16,6 +16,7 @@ import {
   GridTableIcon,
   PencilEdit02Icon,
   PieChartIcon,
+  Plug01Icon,
   Presentation01Icon,
   Settings02Icon,
   SidebarLeftIcon,
@@ -62,6 +63,7 @@ import {
   openArtifacts,
   openBot,
   openBotEditor,
+  openConnections,
   openMarketplace,
   openOverview,
   openRemoteDesktopHub,
@@ -158,6 +160,9 @@ function runAction(action: SearchAction): void {
       break
     case 'openRemoteDesktop':
       openRemoteDesktopHub()
+      break
+    case 'openConnections':
+      openConnections()
       break
     case 'openSettings':
       openSettings()
@@ -537,6 +542,7 @@ const ACTION_ICON: Record<SearchAction, IconSvgElement> = {
   openRoutines: TimeScheduleIcon,
   openMarketplace: Store01Icon,
   openRemoteDesktop: ComputerIcon,
+  openConnections: Plug01Icon,
   openSettings: Settings02Icon,
   showShortcuts: KeyboardIcon,
   toggleSidebar: SidebarLeftIcon,

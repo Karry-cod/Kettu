@@ -1,5 +1,6 @@
 import {
   ComputerIcon,
+  Plug01Icon,
   KanbanIcon,
   PieChartIcon,
   StackStarIcon,
@@ -15,6 +16,7 @@ import {
   openArtifacts,
   openMarketplace,
   openOverview,
+  openConnections,
   openRemoteDesktopHub,
   openRoutines,
   openSettingsRow,
@@ -23,6 +25,7 @@ import {
 
 /** Each page's icon, the same wherever the page is named. */
 export const PAGE_ICON: Record<SidebarPage, IconSvgElement> = {
+  connections: Plug01Icon,
   overview: KanbanIcon,
   artifacts: StackStarIcon,
   routines: TimeScheduleIcon,
@@ -32,6 +35,7 @@ export const PAGE_ICON: Record<SidebarPage, IconSvgElement> = {
 }
 
 export const OPEN_PAGE: Record<SidebarPage, () => void> = {
+  connections: openConnections,
   overview: openOverview,
   artifacts: openArtifacts,
   routines: openRoutines,

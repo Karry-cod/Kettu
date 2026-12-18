@@ -36,6 +36,7 @@ import { useTasksStore } from '@renderer/stores/tasks'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useSessionFolder } from '@renderer/lib/session-folder'
 
+const ConnectionsPage = lazy(() => import('@renderer/features/connections/connections-page'))
 const OverviewPage = lazy(() => import('@renderer/features/overview/overview-page'))
 const UsagePage = lazy(() => import('@renderer/features/usage/usage-page'))
 const RoutinesPage = lazy(() => import('@renderer/features/routines/routines-page'))
@@ -250,6 +251,14 @@ function MainAreaContent() {
     showProjects([...new Set(resolved)])
   }, [paths, worktrees, projects, repositories, selectedRepos, focusedFolder])
 
+  if (main.kind === 'connections')
+    return (
+      <PageSheet>
+        <Suspense fallback={null}>
+          <ConnectionsPage />
+        </Suspense>
+      </PageSheet>
+    )
   if (main.kind === 'overview') {
     return (
       <PageSheet>

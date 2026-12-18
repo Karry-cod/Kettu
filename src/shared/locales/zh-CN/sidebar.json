@@ -1,5 +1,20 @@
 {
+  "connections": {
+    "wechat": "微信连接",
+    "wechatDescription": "扫码登录，查看连接状态、推送额度与最近消息。",
+    "hint": "管理已注册的通讯工具，在各自的管理页完成登录与设置。",
+    "loading": "正在读取已注册的通讯插件…",
+    "empty": "尚未注册其他通讯插件。",
+    "footnote": "安装并启用声明了通讯频道的插件后，会自动出现在这里。",
+    "openPlugin": "管理 {{name}}",
+    "checking": "正在打开微信管理页…",
+    "offline": "微信桥接未运行或无法访问。请打开绑定的 Kettu 宿主会话，让助手连接微信，然后重新点击「微信连接」。",
+    "error": "无法打开管理页，请重试。",
+    "opened": "已在浏览器打开微信管理页。",
+    "web": "请在桌面客户端中管理微信连接。"
+  },
   "nav": {
+    "connections": "工具连接",
     "label": "项目和会话",
     "newSession": "新建会话",
     "overview": "总览",
@@ -78,6 +93,7 @@
       "openRoutines": "打开定时任务",
       "openMarketplace": "打开市场",
       "openRemoteDesktop": "打开远程桌面",
+      "openConnections": "打开工具连接",
       "openSettings": "打开设置",
       "showShortcuts": "显示快捷键",
       "toggleSidebar": "显示或隐藏侧边栏",

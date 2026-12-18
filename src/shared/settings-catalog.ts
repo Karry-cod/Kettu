@@ -1323,6 +1323,7 @@ const ENTRIES = {
   'appearance.sidebar-routines': sidebarPage('routines'),
   'appearance.sidebar-marketplace': sidebarPage('marketplace'),
   'appearance.sidebar-usage': sidebarPage('usage'),
+  'appearance.sidebar-connections': sidebarPage('connections'),
   'appearance.sidebar-remoteDesktop': sidebarPage('remoteDesktop'),
   'appearance.reduce-motion': {
     section: 'appearance',

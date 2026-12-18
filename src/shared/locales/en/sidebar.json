@@ -1,5 +1,20 @@
 {
+  "connections": {
+    "wechat": "WeChat connection",
+    "wechatDescription": "Scan to sign in and check connection status, push quota and recent messages.",
+    "hint": "Manage registered communication tools. Sign in and configure each tool on its own page.",
+    "loading": "Reading registered communication plugins…",
+    "empty": "No other communication plugins are registered yet.",
+    "footnote": "Installed plugins that declare a communication channel appear here automatically.",
+    "openPlugin": "Manage {{name}}",
+    "checking": "Opening WeChat…",
+    "offline": "The WeChat bridge is not running or cannot be reached. Open its host session in Kettu, ask it to connect WeChat, then try again.",
+    "error": "Could not open the management page. Try again.",
+    "opened": "The WeChat management page opened in your browser.",
+    "web": "Open Kettu on your desktop to manage WeChat."
+  },
   "nav": {
+    "connections": "Tool connections",
     "label": "Projects and sessions",
     "newSession": "New session",
     "overview": "Overview",
@@ -80,6 +95,7 @@
       "openRoutines": "Open Routines",
       "openMarketplace": "Open Marketplace",
       "openRemoteDesktop": "Open Remote Desktop",
+      "openConnections": "Open Tool connections",
       "openSettings": "Open Settings",
       "showShortcuts": "Show keyboard shortcuts",
       "toggleSidebar": "Toggle sidebar",

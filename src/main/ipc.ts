@@ -957,6 +957,13 @@ export function registerIpcHandlers({
   onRetryRelay,
 }: IpcDeps): void {
   handle('app:get-info', 0, () => appInfo())
+  handle('app:open-wechat-bridge', 0, async () => {
+    const { wechatManagementUrl } = await import('./wechat-management')
+    const url = await wechatManagementUrl()
+    if (!url) return false
+    await shell.openExternal(url)
+    return true
+  })
   handle('app:default-browser', 0, () => defaultBrowser(app))
   handle('app:capture-rect', 1, async ({ window, event }, value) => {
     const rect = pageRect(value)

@@ -45,6 +45,7 @@ export function useSidebarNav(): Pick<AppShellProps, 'nav' | 'active' | 'onNavig
   const labels = {
     newSession: t('nav.newSession'),
     more: t('nav.more'),
+    connections: t('nav.connections'),
     overview: t('nav.overview'),
     artifacts: t('nav.artifacts'),
     routines: t('nav.routines'),
@@ -74,6 +75,7 @@ export function useSidebarNav(): Pick<AppShellProps, 'nav' | 'active' | 'onNavig
     if (s.settings.open) return null
     const main = s.main
     if (main.kind === 'new') return 'newSession'
+    if (main.kind === 'connections') return 'connections'
     if (main.kind === 'overview') return 'overview'
     if (main.kind === 'artifacts' || (main.kind === 'artifact' && main.back.kind === 'artifacts'))
       return 'artifacts'
@@ -98,6 +100,7 @@ export function useSidebarNav(): Pick<AppShellProps, 'nav' | 'active' | 'onNavig
       end:
         overviewBadge.waiting > 0 ? <OverviewBadge waiting={overviewBadge.waiting} /> : undefined,
     },
+    connections: {},
     artifacts: {},
     routines: { end: routines.end, ariaLabel: routines.name },
     marketplace: {

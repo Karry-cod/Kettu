@@ -632,6 +632,7 @@
       "global": "全局顶部"
     },
     "sidebarPages": {
+      "connections": "工具连接",
       "overview": "总览",
       "artifacts": "产物",
       "routines": "定时任务",

@@ -115,6 +115,7 @@ type PageView =
     }
   | { kind: 'usage' } // the usage page, opened from the sidebar
   // The Overview page, opened from the sidebar: every task and session that has something to say.
+  | { kind: 'connections' }
   | { kind: 'overview' }
   // The Routines page, opened from the sidebar; with a null routine id, New routine, which an
   // example on the empty Routines page or a duplicate draft fills in.
@@ -2181,6 +2182,17 @@ function resolveRestorableArtifactsView(view: ArtifactsSectionView): ArtifactsSe
     if (!exists) return view.back
   }
   return view
+}
+
+export function openConnections(): void {
+  guardViewChange(
+    () =>
+      useViewStore.setState((s) => ({
+        main: { kind: 'connections' },
+        settings: { ...s.settings, open: false },
+      })),
+    { leavesMain: useViewStore.getState().main.kind !== 'connections' },
+  )
 }
 
 /** 打开概览页：从其他页面切回时保留滚动与筛选状态；原地再点则重置临时筛选并回顶。 */

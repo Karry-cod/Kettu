@@ -633,6 +633,7 @@
       "global": "Global top"
     },
     "sidebarPages": {
+      "connections": "Tool connections",
       "overview": "Overview",
       "artifacts": "Artifacts",
       "routines": "Routines",

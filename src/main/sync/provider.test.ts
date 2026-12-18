@@ -149,6 +149,7 @@ describe('sync provider whitelist & sanitization', () => {
           'routines',
           'usage',
           'remoteDesktop',
+          'connections',
         ],
         sidebarHidden: ['usage'],
       },

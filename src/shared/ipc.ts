@@ -404,6 +404,7 @@ export interface PowerState {
 /** Request/response contract of every `ipcRenderer.invoke` channel, keyed by channel name. */
 export interface IpcInvokeContract {
   'app:get-info': { args: []; result: AppInfo }
+  'app:open-wechat-bridge': { args: []; result: boolean }
   'app:default-browser': { args: []; result: DefaultBrowser }
   'app:capture-rect': { args: [rect: PageRect]; result: Uint8Array | null }
   // true stops the work and goes on, false stays, 'background' closes the windows and keeps it running.
@@ -1280,6 +1281,7 @@ export interface KettuApi {
   app: {
     getInfo(): Promise<AppInfo>
     /** The browser links open in outside Kettu, read once per run. */
+    openWechatBridge(): Promise<boolean>
     defaultBrowser(): Promise<DefaultBrowser>
     /** That part of this window as it is on screen, as PNG bytes; null where it cannot be read. */
     captureRect(rect: PageRect): Promise<Uint8Array | null>

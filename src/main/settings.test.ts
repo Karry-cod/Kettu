@@ -1544,7 +1544,15 @@ describe('the fonts the user picks', () => {
 })
 
 describe('the pages the sidebar lists', () => {
-  const ALL = ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'remoteDesktop']
+  const ALL = [
+    'overview',
+    'artifacts',
+    'routines',
+    'marketplace',
+    'usage',
+    'remoteDesktop',
+    'connections',
+  ]
 
   it('shows every page in its default order until the user changes them', async () => {
     const { appearance } = (await SettingsStore.load(dir)).get()
@@ -1553,7 +1561,15 @@ describe('the pages the sidebar lists', () => {
   })
 
   it('keeps a stored order and hidden pages on load', async () => {
-    const order = ['usage', 'marketplace', 'overview', 'routines', 'artifacts', 'remoteDesktop']
+    const order = [
+      'usage',
+      'marketplace',
+      'overview',
+      'routines',
+      'artifacts',
+      'remoteDesktop',
+      'connections',
+    ]
     await save({ version: 1, appearance: { sidebarOrder: order, sidebarHidden: ['usage'] } })
     const { appearance } = (await SettingsStore.load(dir)).get()
     expect(appearance.sidebarOrder).toEqual(order)
@@ -1572,6 +1588,7 @@ describe('the pages the sidebar lists', () => {
     expect(appearance.sidebarOrder).toEqual([
       'usage',
       'remoteDesktop',
+      'connections',
       'overview',
       'artifacts',
       'routines',
@@ -1595,7 +1612,15 @@ describe('the pages the sidebar lists', () => {
   })
 
   it('takes an order of every page once and hidden pages in a change', () => {
-    const order = ['routines', 'overview', 'usage', 'artifacts', 'marketplace', 'remoteDesktop']
+    const order = [
+      'routines',
+      'overview',
+      'usage',
+      'artifacts',
+      'marketplace',
+      'remoteDesktop',
+      'connections',
+    ]
     expect(
       validateSettingsPatch({ appearance: { sidebarOrder: order, sidebarHidden: ['overview'] } }),
     ).toEqual({ appearance: { sidebarOrder: order, sidebarHidden: ['overview'] } })

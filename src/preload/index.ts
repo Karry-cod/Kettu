@@ -308,6 +308,7 @@ const api: KettuApi = {
   systemLocale: systemLocale(),
   app: {
     getInfo: () => invoke('app:get-info'),
+    openWechatBridge: () => invoke('app:open-wechat-bridge'),
     defaultBrowser: () => invoke('app:default-browser'),
     captureRect: (rect) => invoke('app:capture-rect', rect),
     respondQuit: (id, answer) => invoke('app:respond-quit', id, answer),

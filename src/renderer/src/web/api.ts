@@ -441,6 +441,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       // Info of the connected host computer; the browser's own bundle version is `clientVersion`.
       getInfo: () => hostInfo(),
       // Links open in this browser itself, which the page cannot name.
+      openWechatBridge: () => unsupported('open a desktop connection'),
       defaultBrowser: async () => ({ name: null, icon: null }),
       // A page cannot read its own pixels.
       captureRect: async () => null,
