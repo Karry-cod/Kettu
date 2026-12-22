@@ -1801,6 +1801,118 @@ describe('a turn', () => {
     ).toEqual(['started', 'ended', 'started', 'ended'])
   })
 
+  it('counts repeated token usage updates for the same request once (#8586)', async () => {
+    const { server, connection } = await connect()
+    await connection.newSession('/project')
+    const prompt = connection.prompt('thread-1', [{ type: 'text', text: 'go' }])
+    await until(() => server.sent('turn/start').length === 1)
+    const at = { threadId: 'thread-1', turnId: 'turn-1' }
+    server.notify('turn/started', { threadId: 'thread-1', turn: turn('turn-1') })
+    const first = {
+      total: usage(120, 100, 40, 20),
+      last: usage(120, 100, 40, 20),
+      modelContextWindow: 400_000,
+    }
+    const second = {
+      total: usage(250, 210, 140, 40),
+      last: usage(130, 110, 100, 20),
+      modelContextWindow: 400_000,
+    }
+    for (let i = 0; i < 3; i++) {
+      server.notify('thread/tokenUsage/updated', { ...at, tokenUsage: first })
+    }
+    for (let i = 0; i < 2; i++) {
+      server.notify('thread/tokenUsage/updated', { ...at, tokenUsage: second })
+    }
+    server.notify('turn/completed', { threadId: 'thread-1', turn: turn('turn-1', 'completed') })
+    expect((await prompt).tokens).toEqual({
+      total: 250,
+      input: 70,
+      output: 40,
+      thought: 8,
+      cacheRead: 140,
+      cacheWrite: 0,
+    })
+  })
+
+  it('keeps counting after a compaction reset and at the start of a new turn (#8586)', async () => {
+    const { server, connection } = await connect()
+    await connection.newSession('/project')
+    let prompt = connection.prompt('thread-1', [{ type: 'text', text: 'go' }])
+    await until(() => server.sent('turn/start').length === 1)
+    const at = { threadId: 'thread-1', turnId: 'turn-1' }
+    server.notify('turn/started', { threadId: 'thread-1', turn: turn('turn-1') })
+    server.notify('thread/tokenUsage/updated', {
+      ...at,
+      tokenUsage: {
+        total: usage(300, 250, 100, 50),
+        last: usage(300, 250, 100, 50),
+        modelContextWindow: 400_000,
+      },
+    })
+    // A compaction update carries a reset total with no input or output, so it adds no turn usage.
+    server.notify('thread/tokenUsage/updated', {
+      ...at,
+      tokenUsage: {
+        total: usage(50, 45, 20, 5),
+        last: usage(0, 0, 0, 0),
+        modelContextWindow: 400_000,
+      },
+    })
+    const afterCompaction = {
+      total: usage(80, 70, 30, 10),
+      last: usage(30, 25, 10, 5),
+      modelContextWindow: 400_000,
+    }
+    server.notify('thread/tokenUsage/updated', { ...at, tokenUsage: afterCompaction })
+    server.notify('thread/tokenUsage/updated', { ...at, tokenUsage: afterCompaction })
+    const lastOfTurn = {
+      total: usage(110, 95, 40, 15),
+      last: usage(30, 25, 10, 5),
+      modelContextWindow: 400_000,
+    }
+    server.notify('thread/tokenUsage/updated', { ...at, tokenUsage: lastOfTurn })
+    server.notify('thread/tokenUsage/updated', { ...at, tokenUsage: lastOfTurn })
+    server.notify('turn/completed', { threadId: 'thread-1', turn: turn('turn-1', 'completed') })
+    expect((await prompt).tokens).toEqual({
+      total: 360,
+      input: 180,
+      output: 60,
+      thought: 12,
+      cacheRead: 120,
+      cacheWrite: 0,
+    })
+
+    // A new turn starts with a fresh dedupe snapshot even when Codex reuses the previous total.
+    prompt = connection.prompt('thread-1', [{ type: 'text', text: 'again' }])
+    await until(() => server.sent('turn/start').length === 2)
+    server.notify('turn/started', { threadId: 'thread-1', turn: turn('turn-2') })
+    const secondTurn = {
+      total: usage(110, 95, 40, 15),
+      last: usage(60, 50, 20, 10),
+      modelContextWindow: 400_000,
+    }
+    server.notify('thread/tokenUsage/updated', {
+      threadId: 'thread-1',
+      turnId: 'turn-2',
+      tokenUsage: secondTurn,
+    })
+    server.notify('thread/tokenUsage/updated', {
+      threadId: 'thread-1',
+      turnId: 'turn-2',
+      tokenUsage: secondTurn,
+    })
+    server.notify('turn/completed', { threadId: 'thread-1', turn: turn('turn-2', 'completed') })
+    expect((await prompt).tokens).toEqual({
+      total: 60,
+      input: 30,
+      output: 10,
+      thought: 4,
+      cacheRead: 20,
+      cacheWrite: 0,
+    })
+  })
+
   it('fails a turn Codex failed, with what it said, and asks for a sign-in on an expired one', async () => {
     const { server, connection } = await connect()
     await connection.newSession('/project')

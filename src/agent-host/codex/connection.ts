@@ -339,6 +339,17 @@ function addUsage(sum: TokenUsageBreakdown | null, next: TokenUsageBreakdown): T
   }
 }
 
+function sameUsageBreakdown(a: TokenUsageBreakdown, b: TokenUsageBreakdown): boolean {
+  return (
+    a.totalTokens === b.totalTokens &&
+    a.inputTokens === b.inputTokens &&
+    a.cachedInputTokens === b.cachedInputTokens &&
+    a.cacheWriteInputTokens === b.cacheWriteInputTokens &&
+    a.outputTokens === b.outputTokens &&
+    a.reasoningOutputTokens === b.reasoningOutputTokens
+  )
+}
+
 /** `[@name](uri)`, as codex-acp sent a file link, which a replay reads back as an attachment. */
 function fileLink(name: string | null, uri: string): string {
   if (name) return `[@${name}](${uri})`
@@ -797,6 +808,8 @@ interface Running {
   id: string
   usage: TokenUsageBreakdown | null
   error: TurnError | null
+  /** Thread-cumulative total of the last request counted for this turn, to skip repeated updates. */
+  countedTotal: TokenUsageBreakdown | null
 }
 
 type ThreadEvent = 'turn' | 'active' | 'inactive'
@@ -3996,7 +4009,7 @@ export class CodexConnection implements AgentConnection {
     if (record.running === null && (turn.rootTurnId === undefined || turn.rootTurnId === turn.id)) {
       this.resetCodexSuggestion(threadId)
     }
-    record.running = { id: turn.id, usage: null, error: null }
+    record.running = { id: turn.id, usage: null, error: null, countedTotal: null }
     record.lastCompletedTurnId = null
     record.plan = null
     this.clearPlanProposeTimer(record)
@@ -4030,10 +4043,15 @@ export class CodexConnection implements AgentConnection {
     if (record && usage?.total) record.usage = usage
     const running = record?.running
     const last = usage?.last
+    const total = usage?.total
     if (!running || !last || (params.turnId && params.turnId !== running.id)) return
     // Codex reports a compaction with a total but no input or output, and leaves it out of its own.
     if (last.inputTokens === 0 && last.outputTokens === 0) return
+    // The same request can emit identical updates more than once; count it only when the thread
+    // total differs from the last counted snapshot, so a reset or compaction total still counts.
+    if (total && running.countedTotal && sameUsageBreakdown(total, running.countedTotal)) return
     running.usage = addUsage(running.usage, last)
+    if (total) running.countedTotal = { ...total }
   }
 
   private effectiveCodexHome(): string | null {
