@@ -866,9 +866,11 @@ export function classifyQuotaReadError(
   const detail = raw ? sanitizeQuotaErrorDetail(raw) : null
   const host = raw ? extractQuotaErrorHost(raw) : null
   const isNetwork = raw !== '' && QUOTA_NETWORK_ERROR_RE.test(raw)
+  // Verification wins over network: an error mentioning both (e.g.
+  // VALIDATION_REQUIRED after a request that also timed out) must guide the
+  // user to verify their account, not to fix their proxy (#8465).
   const isVerify =
-    action?.kind === 'verify-account' ||
-    (!isNetwork && raw !== '' && QUOTA_VERIFY_ERROR_RE.test(raw))
+    action?.kind === 'verify-account' || (raw !== '' && QUOTA_VERIFY_ERROR_RE.test(raw))
 
   if (isVerify) {
     const verifyUrl = safeHttpsUrl(action?.url) ?? (raw ? extractInlineVerifyUrl(raw) : null)

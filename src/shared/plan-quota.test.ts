@@ -663,6 +663,17 @@ describe('classifyQuotaReadError, extractQuotaErrorHost, and sanitizeQuotaErrorD
       'Error: Your current account is not eligible for this feature.',
     )
     expect(notEligible).toMatchObject({ kind: 'verify-account', verifyUrl: null })
+
+    // Verification wins when the text also mentions a network failure (#8465):
+    // without an action, these must not be misread as proxy problems.
+    expect(
+      classifyQuotaReadError('VALIDATION_REQUIRED: request timed out', {
+        harnessId: 'antigravity',
+      }),
+    ).toMatchObject({ kind: 'verify-account' })
+    expect(
+      classifyQuotaReadError('Please verify your account (network error, HTTP 502)'),
+    ).toMatchObject({ kind: 'verify-account', verifyUrl: null })
   })
 
   it('classifies sign-in and auth expiry errors in English and Chinese', () => {
