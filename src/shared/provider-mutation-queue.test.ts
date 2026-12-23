@@ -5,6 +5,7 @@ import {
   applyAgentOfficialDisabled,
   applyAgentProviderBindingPatch,
   applyAgentProviderToggle,
+  applyProviderModelAdd,
   applyProviderModelDelete,
   applyProviderModelToggle,
   applyProviderModelUpsert,
@@ -722,6 +723,14 @@ describe('pure state transform helpers', () => {
     ])
     const upserted = applyProviderModelUpsert(batched, makeModel({ id: 'm3', enabled: false }))
     expect(upserted.map((m) => m.id)).toEqual(['m1', 'm2', 'm3'])
+    // Adding an id that already exists is refused instead of overwriting it.
+    expect(applyProviderModelAdd(batched, makeModel({ id: 'm1', enabled: false }))).toBeNull()
+    expect(batched[0]).toMatchObject({ id: 'm1', enabled: true })
+    expect(applyProviderModelAdd(batched, makeModel({ id: 'm4' }))?.map((m) => m.id)).toEqual([
+      'm1',
+      'm2',
+      'm4',
+    ])
     expect(applyProviderModelDelete(upserted, 'm2').map((m) => m.id)).toEqual(['m1', 'm3'])
 
     const optimisticProvider = applyProviderPatchOptimistic(makeProvider(), {

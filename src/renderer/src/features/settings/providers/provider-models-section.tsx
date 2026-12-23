@@ -5,6 +5,7 @@ import { useState } from 'react'
 import { Add01Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import {
+  applyProviderModelAdd,
   applyProviderModelDelete,
   applyProviderModelToggle,
   applyProviderModelUpsert,
@@ -228,10 +229,20 @@ export function ProviderModelsSection({
       <ModelDialog
         open={dialogOpen}
         target={target}
+        existingIds={provider.models.map((model) => model.id)}
         defaultCurrency={currency}
         onOpenChange={setDialogOpen}
         onSave={async (model) => {
-          await change((models) => applyProviderModelUpsert(models, model))
+          if (target.model === null) {
+            // Adding must never overwrite an existing model, including one a
+            // refresh brought in while the dialog was open.
+            if (!applyProviderModelAdd(provider.models, model)) {
+              throw new Error(t('providers.dialogs.modelIdExists'))
+            }
+            await change((models) => applyProviderModelAdd(models, model) ?? [...models])
+          } else {
+            await change((models) => applyProviderModelUpsert(models, model))
+          }
           if (model.contextWindow === null) void readAgain().catch(() => {})
         }}
         onDelete={async (id) => {

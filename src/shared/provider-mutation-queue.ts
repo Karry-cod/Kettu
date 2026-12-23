@@ -648,6 +648,17 @@ export function applyProviderModelUpsert(
     : [...models, nextModel]
 }
 
+/**
+ * Adds one model entry to the latest model list, or returns null when a model
+ * with the same id already exists, so adding never overwrites its settings.
+ */
+export function applyProviderModelAdd(
+  models: readonly ProviderModel[],
+  nextModel: ProviderModel,
+): ProviderModel[] | null {
+  return models.some((model) => model.id === nextModel.id) ? null : [...models, nextModel]
+}
+
 /** Deletes one model entry from the latest model list. */
 export function applyProviderModelDelete(
   models: readonly ProviderModel[],

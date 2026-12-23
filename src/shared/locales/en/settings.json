@@ -6019,6 +6019,7 @@
       "baseAddressLabel": "Base address",
       "baseAddressHint": "Changing the host or port updates all protocol endpoints below.",
       "modelIdLabel": "Model ID",
+      "modelIdExists": "A model with this ID already exists. Edit it instead of adding it again.",
       "modelIdPlaceholder": "deepseek-chat",
       "contextLengthLabel": "Context length",
       "reasoningLabel": "Reasoning model",

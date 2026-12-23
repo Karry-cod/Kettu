@@ -5893,6 +5893,7 @@
       "baseAddressLabel": "统一地址",
       "baseAddressHint": "修改主机或端口会同步更新下方所有协议端点。",
       "modelIdLabel": "模型 ID",
+      "modelIdExists": "已存在相同 ID 的模型，请直接编辑它，不要重复添加。",
       "modelIdPlaceholder": "deepseek-chat",
       "contextLengthLabel": "上下文长度",
       "reasoningLabel": "支持推理",

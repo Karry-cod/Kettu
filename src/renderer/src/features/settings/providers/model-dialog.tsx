@@ -39,6 +39,8 @@ export interface ModelDialogTarget {
 
 export interface ModelDialogProps {
   target: ModelDialogTarget
+  /** Ids already on the provider, so adding one of them is refused instead of overwriting it. */
+  existingIds?: readonly string[]
   open: boolean
   defaultCurrency: string
   onOpenChange: (open: boolean) => void
@@ -62,6 +64,7 @@ function parsePrice(text: string): number | null {
 
 function ModelForm({
   target,
+  existingIds,
   defaultCurrency,
   onOpenChange,
   onSave,
@@ -96,8 +99,14 @@ function ModelForm({
   const priced = input.trim() !== '' || output.trim() !== ''
   const inputPrice = parsePrice(input)
   const outputPrice = parsePrice(output)
+  const duplicate = model === null && (existingIds?.includes(modelId.trim()) ?? false)
   const canSubmit =
-    !busy && modelId.trim() !== '' && contextValid && inputPrice !== null && outputPrice !== null
+    !busy &&
+    modelId.trim() !== '' &&
+    !duplicate &&
+    contextValid &&
+    inputPrice !== null &&
+    outputPrice !== null
 
   const run = async (action: () => Promise<void>) => {
     setBusy(true)
@@ -183,11 +192,16 @@ function ModelForm({
   return (
     <form onSubmit={submit}>
       <SettingsDialogBody>
-        <SettingsField label={t('providers.dialogs.modelIdLabel')} htmlFor={ids.id}>
+        <SettingsField
+          label={t('providers.dialogs.modelIdLabel')}
+          htmlFor={ids.id}
+          hint={duplicate ? t('providers.dialogs.modelIdExists') : undefined}
+        >
           <input
             id={ids.id}
             className={DIALOG_MONO_FIELD}
             value={modelId}
+            aria-invalid={duplicate}
             readOnly={model !== null}
             autoFocus={model === null}
             spellCheck={false}
