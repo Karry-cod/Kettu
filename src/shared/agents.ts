@@ -327,11 +327,12 @@ export const KNOWN_CLAUDE_MODELS: readonly { id: string; name: string }[] = [
   { id: 'claude-opus-4-7', name: 'Opus 4.7' },
 ]
 
-/** A model id without its context suffix or date, as Claude Code's `modelSettings` keys it. */
+/** A lowercase model id with hyphenated version numbers and no context suffix or date. */
 export const canonicalClaudeModel = (id: string): string =>
   id
     .replace(/\[[^\]]*\]$/, '')
     .replace(/-\d{8}$/, '')
+    .replace(/(\d)\.(?=\d)/g, '$1-')
     .toLowerCase()
 
 const SYNTHETIC_CLAUDE_GATEWAY_ALIAS_RE =

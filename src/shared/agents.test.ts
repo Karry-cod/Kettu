@@ -1,6 +1,45 @@
 import { describe, expect, it } from 'vitest'
 import { sortAgentsForSettingsList } from './agent-availability'
-import { reorderAgentOrder, sortAgentIds, type AgentId } from './agents'
+import {
+  canonicalClaudeModel,
+  isSyntheticClaudeGatewayAlias,
+  reorderAgentOrder,
+  sortAgentIds,
+  type AgentId,
+} from './agents'
+
+describe('canonicalClaudeModel', () => {
+  it('canonicalizes dotted versions to hyphenated versions', () => {
+    expect(canonicalClaudeModel('copilot/claude-opus-5.5')).toBe('copilot/claude-opus-5-5')
+  })
+
+  it('matches a selected model with a context suffix to the observed dotted id', () => {
+    expect(canonicalClaudeModel('copilot/claude-opus-5-5[1m]')).toBe(
+      canonicalClaudeModel('copilot/claude-opus-5.5'),
+    )
+  })
+
+  it('still strips dates and lowercases model ids', () => {
+    expect(canonicalClaudeModel('COPILOT/CLAUDE-OPUS-5.5-20261001[1M]')).toBe(
+      'copilot/claude-opus-5-5',
+    )
+  })
+
+  it.each([
+    'other/claude-opus-5-5',
+    'claude-opus-5-5',
+    'copilot/claude-sonnet-5-5',
+    'copilot/claude-opus-4-7',
+  ])('keeps %s distinct from copilot/claude-opus-5.5', (id) => {
+    expect(canonicalClaudeModel('copilot/claude-opus-5.5')).not.toBe(canonicalClaudeModel(id))
+  })
+
+  it('preserves the dots that identify a synthetic gateway alias', () => {
+    const id = 'magpie-1234567890.anthropic.claude-opus-5.5'
+    expect(canonicalClaudeModel(id)).toBe('magpie-1234567890.anthropic.claude-opus-5-5')
+    expect(isSyntheticClaudeGatewayAlias(id)).toBe(true)
+  })
+})
 
 describe('sortAgentIds', () => {
   it('keeps default catalog order (default agent before added profiles) when no custom order is set', () => {
