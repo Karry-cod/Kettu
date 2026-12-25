@@ -9,6 +9,8 @@ import {
   parseRoleListInput,
   roleMarkdownBytes,
   sliceRoleChars,
+  slugifyRoleTitle,
+  validRoleSlug,
   validateRoleDraft,
   type RoleDraftFields,
 } from './role-editor-draft'
@@ -26,6 +28,23 @@ const BASE: RoleDraftFields = {
 }
 
 describe('role-editor-draft', () => {
+  it.each([
+    ['.NET reviewer', 'net-reviewer'],
+    ['.abc', 'abc'],
+    ['../Evil Role!@#', 'evil-role'],
+    ['-abc-', 'abc'],
+    ['_.-Version_2.-_', 'version_2'],
+    ['a.b', 'a.b'],
+    ['a..b', 'a.b'],
+    ['._-!?', ''],
+    [`${'._-'.repeat(22)}${'a'.repeat(65)}`, 'a'.repeat(64)],
+    [`${'a'.repeat(63)}.b`, 'a'.repeat(63)],
+  ])('slugifies %j as %j', (title, expected) => {
+    const slug = slugifyRoleTitle(title)
+    expect(slug).toBe(expected)
+    if (slug !== '') expect(validRoleSlug(slug)).toBe(true)
+  })
+
   it('treats initial template/copy/edit state as clean and clears dirty on revert', () => {
     expect(isRoleDraftDirty(BASE, BASE)).toBe(false)
 
