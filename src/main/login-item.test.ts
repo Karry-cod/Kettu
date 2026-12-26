@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_SETTINGS, type SettingsFile } from '@shared/settings'
-import type { LoginItemContext } from './login-item'
+import type { LoginItemContext, LoginItemFs } from './login-item'
 
 const appState = vi.hoisted(() => ({
   isPackaged: true,
@@ -86,6 +86,7 @@ function linuxContext(home: string, overrides: Partial<LoginItemContext> = {}) {
     execPath: '/opt/Kettu/kettu',
     appImage: undefined,
     home,
+    xdgConfigHome: undefined,
     ...overrides,
   }
 }
@@ -125,6 +126,16 @@ describe('login-item helpers', () => {
     expect(entry).toContain('[Desktop Entry]')
     expect(entry).toContain(`Exec="/opt/Kettu \\$100%%/kettu" ${OPENED_AT_LOGIN_FLAG}`)
     expect(entry).toContain('X-GNOME-Autostart-enabled=true')
+  })
+
+  it('uses an absolute POSIX XDG config home for autostart', () => {
+    expect(autostartPath('/home/alice', '  /custom\\config/  ')).toBe(
+      '/custom/config/autostart/kettu.desktop',
+    )
+  })
+
+  it.each(['relative/config', '', '   ', undefined])('falls back for XDG config home %j', (xdg) => {
+    expect(autostartPath('/home/alice', xdg)).toBe('/home/alice/.config/autostart/kettu.desktop')
   })
 
   it('parses XDG desktop entry active flags accurately', () => {
@@ -184,6 +195,107 @@ describe('Linux autostart toggle and real OS state', () => {
     })
     await expect(stat(desktopFile)).rejects.toMatchObject({ code: 'ENOENT' })
     expect(await manager.status()).toEqual(disabledStatus)
+  })
+
+  it('reports an XDG-only entry as enabled and removes it on disable', async () => {
+    const home = await makeTempHome()
+    const xdgConfigHome = join(home, 'xdg')
+    const ctx = linuxContext(home, { xdgConfigHome })
+    const primary = join(xdgConfigHome, 'autostart', 'kettu.desktop')
+    await mkdir(dirname(primary), { recursive: true })
+    await writeFile(primary, autostartEntry(ctx.execPath), 'utf8')
+    const manager = new LoginItemManager(() => ctx)
+
+    expect((await manager.status()).enabled).toBe(true)
+    expect(await manager.sync(false)).toMatchObject({ ok: true, status: { enabled: false } })
+    await expect(stat(primary)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect((await manager.status()).enabled).toBe(false)
+  })
+
+  it.each([false, true])('enables in XDG with legacy entry present: %s', async (hasLegacy) => {
+    const home = await makeTempHome()
+    const xdgConfigHome = join(home, 'xdg')
+    const ctx = linuxContext(home, { xdgConfigHome })
+    const legacy = autostartPath(home)
+    if (hasLegacy) {
+      await mkdir(dirname(legacy), { recursive: true })
+      await writeFile(legacy, autostartEntry(ctx.execPath), 'utf8')
+    }
+    const manager = new LoginItemManager(() => ctx)
+
+    expect((await manager.status()).enabled).toBe(false)
+    expect(await manager.sync(true)).toMatchObject({ ok: true, status: { enabled: true } })
+    const primary = join(xdgConfigHome, 'autostart', 'kettu.desktop')
+    expect(await readFile(primary, 'utf8')).toBe(autostartEntry(ctx.execPath))
+    await expect(stat(legacy)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('removes both XDG and legacy entries on disable', async () => {
+    const home = await makeTempHome()
+    const xdgConfigHome = join(home, 'xdg')
+    const ctx = linuxContext(home, { xdgConfigHome })
+    const paths = [autostartPath(home, xdgConfigHome), autostartPath(home)]
+    for (const path of paths) {
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, autostartEntry(ctx.execPath), 'utf8')
+    }
+    const manager = new LoginItemManager(() => ctx)
+
+    expect(await manager.sync(false)).toMatchObject({ ok: true, status: { enabled: false } })
+    for (const path of paths) {
+      await expect(stat(path)).rejects.toMatchObject({ code: 'ENOENT' })
+    }
+  })
+
+  it('keeps the entry on enable when XDG and legacy paths match', async () => {
+    const home = await makeTempHome()
+    const ctx = linuxContext(home, { xdgConfigHome: join(home, '.config') })
+    const path = autostartPath(home)
+    const manager = new LoginItemManager(() => ctx)
+
+    expect((await manager.sync(true)).ok).toBe(true)
+    expect((await manager.status()).enabled).toBe(true)
+    expect((await stat(path)).isFile()).toBe(true)
+    expect((await manager.sync(false)).ok).toBe(true)
+    await expect(stat(path)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('keeps enable successful when legacy cleanup fails', async () => {
+    const home = await makeTempHome()
+    const ctx = linuxContext(home, { xdgConfigHome: join(home, 'xdg') })
+    const legacy = autostartPath(home)
+    await mkdir(dirname(legacy), { recursive: true })
+    await writeFile(legacy, autostartEntry(ctx.execPath), 'utf8')
+    const failure = errno('EACCES')
+    const manager = new LoginItemManager(() => ctx, {
+      fs: {
+        rm: async () => {
+          throw failure
+        },
+      },
+    })
+
+    expect(await manager.sync(true)).toMatchObject({ ok: true, status: { enabled: true } })
+    expect(logErrorMock).toHaveBeenCalledWith('Could not remove the legacy login item', failure)
+  })
+
+  it('attempts legacy removal after a primary failure and reports the first error', async () => {
+    const home = await makeTempHome()
+    const xdgConfigHome = join(home, 'xdg')
+    const ctx = linuxContext(home, { xdgConfigHome })
+    const primary = autostartPath(home, xdgConfigHome)
+    const legacy = autostartPath(home)
+    for (const path of [primary, legacy]) {
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, autostartEntry(ctx.execPath), 'utf8')
+    }
+    const remove = vi.fn<LoginItemFs['rm']>(async (target) => {
+      throw errno(target === primary ? 'EACCES' : 'EROFS')
+    })
+    const manager = new LoginItemManager(() => ctx, { fs: { rm: remove } })
+
+    expect(await manager.sync(false)).toMatchObject({ ok: false, failure: { code: 'EACCES' } })
+    expect(remove.mock.calls.map(([target]) => target)).toEqual([primary, legacy])
   })
 
   it('surfaces enable failure when writing kettu.desktop fails and keeps state off', async () => {
@@ -506,6 +618,7 @@ describe('macOS, Windows, and unpackaged desktop login items', () => {
       execPath: '/Applications/Kettu.app/Contents/MacOS/Kettu',
       appImage: undefined,
       home: '/Users/alice',
+      xdgConfigHome: undefined,
     }
     const manager = new LoginItemManager(() => macCtx, {
       app: {
@@ -580,6 +693,7 @@ describe('macOS, Windows, and unpackaged desktop login items', () => {
       execPath: 'C:\\Program Files\\Kettu\\Kettu.exe',
       appImage: undefined,
       home: 'C:\\Users\\alice',
+      xdgConfigHome: undefined,
     }
     const manager = new LoginItemManager(() => winCtx, {
       app: {

@@ -46,8 +46,13 @@ export function loginStart(settings: SettingsFile, wasOpenedAtLogin: boolean): S
 }
 
 /** The autostart file's path, always in Linux's own form, whichever platform writes it. */
-export function autostartPath(home: string): string {
-  return posix.join(home.replaceAll('\\', '/'), '.config', 'autostart', 'kettu.desktop')
+export function autostartPath(home: string, xdgConfigHome?: string): string {
+  const xdg = xdgConfigHome?.trim()
+  const configHome =
+    xdg && posix.isAbsolute(xdg)
+      ? xdg.replaceAll('\\', '/')
+      : posix.join(home.replaceAll('\\', '/'), '.config')
+  return posix.join(configHome, 'autostart', 'kettu.desktop')
 }
 
 /** The AppImage's own path when running from one: the desktop entry must start that file. */
@@ -110,6 +115,7 @@ export interface LoginItemContext {
   execPath: string
   appImage: string | undefined
   home: string
+  xdgConfigHome: string | undefined
 }
 
 export interface LoginItemFs {
@@ -225,6 +231,7 @@ function currentContext(): LoginItemContext {
     execPath: process.execPath,
     appImage: process.env['APPIMAGE'],
     home: app.getPath('home'),
+    xdgConfigHome: process.env['XDG_CONFIG_HOME'],
   }
 }
 
@@ -281,7 +288,7 @@ export async function readLoginItemState(
     }
   }
   const fsOps = resolveFs(deps.fs)
-  const path = autostartPath(context.home)
+  const path = autostartPath(context.home, context.xdgConfigHome)
   try {
     const info = await fsOps.stat(path)
     if (!info.isFile() || info.size === 0) {
@@ -309,6 +316,16 @@ export async function readLoginItemState(
     }
     // File exists and is non-empty even though its contents could not be read.
     return { available: true, enabled: true, requiresApproval: false }
+  }
+}
+
+async function removeAutostartEntry(path: string, fsOps: LoginItemFs): Promise<void> {
+  try {
+    const info = await fsOps.stat(path)
+    if (info.isFile()) await fsOps.rm(path, { force: true })
+  } catch (error) {
+    const code = errorCode(error)
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
   }
 }
 
@@ -351,22 +368,30 @@ export async function applyLoginItem(
   }
   if (context.platform !== 'linux') return
   const fsOps = resolveFs(deps.fs)
-  const path = autostartPath(context.home)
+  const path = autostartPath(context.home, context.xdgConfigHome)
+  const legacyPath = autostartPath(context.home)
   if (!openAtLogin) {
-    try {
-      const info = await fsOps.stat(path)
-      if (!info.isFile()) return
-    } catch (error) {
-      const code = errorCode(error)
-      if (code === 'ENOENT' || code === 'ENOTDIR') return
-      // Fall through to rm() so permission or I/O errors surface directly.
+    let firstFailure: { error: unknown } | undefined
+    for (const target of new Set([path, legacyPath])) {
+      try {
+        await removeAutostartEntry(target, fsOps)
+      } catch (error) {
+        firstFailure ??= { error }
+      }
     }
-    await fsOps.rm(path, { force: true })
+    if (firstFailure) throw firstFailure.error
     return
   }
   const exec = linuxExecPath(context.execPath, context.appImage)
   await fsOps.mkdir(dirname(path), { recursive: true })
   await fsOps.writeFile(path, autostartEntry(exec), 'utf8')
+  if (path !== legacyPath) {
+    try {
+      await removeAutostartEntry(legacyPath, fsOps)
+    } catch (error) {
+      log.error('Could not remove the legacy login item', error)
+    }
+  }
 }
 
 export type LoginItemSettingsTarget = Pick<SettingsStore, 'get' | 'update'>
