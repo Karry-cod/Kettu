@@ -5,13 +5,7 @@ import {
   type SessionPinScope,
   type SessionSummary,
 } from '@shared/agent-host'
-import {
-  appendSessionMentionTokens,
-  splitSessionMentionsPrompt,
-  type SessionMentionRef,
-} from '@shared/bot-session-mentions'
 import { hostOfScopedBotId } from '@shared/bot-sidebar-dedupe'
-import type { BrowserElementAnnotation } from '@shared/browser'
 import { referencedModelMentions } from '@shared/model-mentions'
 import { PLUGIN_REF_ID, PLUGIN_REF_LIMITS } from '@shared/plugin-refs'
 import { PLUGIN_ID } from '@shared/plugins'
@@ -34,6 +28,7 @@ import {
 import { removeStashedPromptsForDeletedSession } from '@renderer/features/session/composer/use-prompt-stash'
 import {
   clearDraft,
+  clearSessionDrafts,
   draftedSessions,
   flushDraft,
   NEW_SESSION_DRAFT,
@@ -48,8 +43,6 @@ import {
   hydrateDraftArtifactAttachments,
   restoreDraftArtifactAttachments,
   setDraftArtifactAttachments,
-  splitAttachedArtifactsPrompt,
-  type AttachedArtifact,
 } from '@renderer/features/session/composer/artifact-attachments'
 import {
   draftBrowserAnnotations,
@@ -57,7 +50,6 @@ import {
   hydrateDraftBrowserAnnotations,
   restoreDraftBrowserAnnotations,
   setDraftBrowserAnnotations,
-  splitBrowserAnnotationsPrompt,
 } from '@renderer/features/session/composer/browser-annotations'
 import {
   draftDelegateTarget,
@@ -77,12 +69,12 @@ import { mentionResolver, NO_SURFACES, pluginRefs } from '@renderer/features/ses
 import {
   draftQuotes,
   hydrateDraftQuotes,
-  serializeComposerQuotes,
   setDraftQuotes,
 } from '@renderer/features/session/composer/draft-quotes'
 import {
   draftModelMentions,
   hydrateDraftModelMentions,
+  restoreDraftModelMentions,
   setDraftModelMentions,
 } from '@renderer/features/session/composer/model-mentions'
 import {
@@ -95,7 +87,6 @@ import {
   hydrateDraftSessionMentions,
   noteSessionMentionDeleted,
   restoreDraftSessionMentions,
-  restoreEditableSessionMentions,
   setDraftSessionMentions,
 } from '@renderer/features/session/composer/session-mentions'
 import {
@@ -115,6 +106,8 @@ import {
   restoreAttachments,
   savedAttachmentsOf,
 } from '@renderer/features/session/composer/attachments'
+import { noteGoneSession, saysGone } from './gone-sessions'
+import { splitRestorablePrompt } from './restorable-prompt'
 import { composeNewSessionDraftText } from '@renderer/features/session/new-session/first-prompt'
 import { loadMarkdown, preloadRenderers } from '@renderer/features/session/markdown/preload'
 import { refreshQueue, settleQueuedRequest } from '@renderer/features/session/queue-request'
@@ -213,8 +206,9 @@ import {
 } from '@renderer/stores/pending-sessions'
 import { focusSession, forgetSession } from '@renderer/stores/threads'
 import { clearFileReviewsSession } from '@renderer/stores/file-reviews'
-import { clearReplyCommentsSession } from '@renderer/stores/reply-comments'
-import { clearSideChatSession } from '@renderer/stores/side-chat'
+import { forgetFilePanel } from '@renderer/stores/files'
+import { clearReplyCommentsSession, commentsOf } from '@renderer/stores/reply-comments'
+import { clearSideWindow } from '@renderer/stores/sides'
 import {
   chooseNewSessionHost,
   clearFloatingBoardAutoHidden,
@@ -237,6 +231,7 @@ import {
 import { emitAppEvent } from './events'
 import { goneHosts, hostListed } from './host-sessions'
 import { withAutomaticNavigation } from './navigation-context'
+import { followSessionChange } from './session-changes'
 import {
   clearExistingWorktree,
   clearManualWhere,
@@ -430,42 +425,6 @@ function newSessionStart(
 const promptText = (content: readonly UserContent[]): string =>
   content.flatMap((c) => (c.type === 'text' ? [c.text] : [])).join('\n\n')
 
-/**
- * Strips legacy bot context and trailing serialized artifact / browser annotation reference blocks
- * back into plain user text plus structured chip metadata for composer restoration.
- */
-function splitRestorablePrompt(
-  raw: string,
-  hostId: string | null = null,
-): {
-  text: string
-  artifacts: AttachedArtifact[]
-  browserAnnotations: BrowserElementAnnotation[]
-  sessionMentions: SessionMentionRef[]
-} {
-  const cleaned = stripLegacyBotContext(raw)
-  const parsedArtifacts = splitAttachedArtifactsPrompt(cleaned)
-  const afterArtifacts = parsedArtifacts ? parsedArtifacts.text : cleaned
-  const parsedBrowser = splitBrowserAnnotationsPrompt(afterArtifacts)
-  const afterBrowser = parsedBrowser ? parsedBrowser.text : afterArtifacts
-  const parsedSessions = splitSessionMentionsPrompt(afterBrowser)
-  const restoredSessions = parsedSessions
-    ? restoreEditableSessionMentions(parsedSessions.text, parsedSessions.sessions, hostId)
-    : null
-  const text = restoredSessions
-    ? appendSessionMentionTokens(restoredSessions.text, restoredSessions.unplaced)
-    : afterBrowser
-  const artifacts = (parsedArtifacts?.artifacts ?? []).map((artifact) =>
-    hostId && !artifact.hostId ? { ...artifact, hostId } : artifact,
-  )
-  return {
-    text,
-    artifacts,
-    browserAnnotations: parsedBrowser?.annotations ?? [],
-    sessionMentions: restoredSessions?.refs ?? [],
-  }
-}
-
 /** Resolves the draft key for the currently shown or remembered New session target. */
 export function resolveCurrentNewSessionDraft(
   state: {
@@ -607,7 +566,7 @@ export async function createSession(
     view?.kind === 'new' &&
     !view.agentChosen &&
     !parentId &&
-    !submittedPicks &&
+    (!submittedPicks || Object.keys(submittedPicks).length === 0) &&
     provider === undefined &&
     retriedMessageId === null
   const isNewWorktreeRequest =
@@ -655,6 +614,9 @@ export async function createSession(
     const createParams = {
       agentId,
       projectPath: startFolder,
+      ...(!parentId && submittedDraft?.projectOwner
+        ? { projectOwner: submittedDraft.projectOwner }
+        : {}),
       ...(parentId ? { parentId } : {}),
       ...(options && Object.keys(options).length > 0 ? { options } : {}),
       ...(provider !== undefined ? { provider } : {}),
@@ -771,6 +733,7 @@ export async function createSession(
         restoreDraftBrowserAnnotations(draftKey, parsed.browserAnnotations)
       }
       restoreDraftSessionMentions(draftKey, parsed.sessionMentions)
+      restoreDraftModelMentions(draftKey, parsed.modelMentions)
       restoreAttachments(draftKey, prompt, hostId)
       flushDraft(draftKey)
       noteDraftReturned(draftKey, messageId)
@@ -887,6 +850,7 @@ export async function editFromMessage(
   if (parsed.sessionMentions.length > 0) {
     restoreDraftSessionMentions(sessionId, parsed.sessionMentions)
   }
+  restoreDraftModelMentions(sessionId, parsed.modelMentions)
   const items = draftAttachments(sessionId)
   const left = restoreAttachments(sessionId, content, hostId)
   // The message's attachments go in front of those the composer held.
@@ -985,6 +949,10 @@ export async function editQueuedMessage(
       hydrateDraftSessionMentions(sessionId)
       restoreDraftSessionMentions(sessionId, parsed.sessionMentions)
     }
+    if (parsed.modelMentions.length > 0) {
+      hydrateDraftModelMentions(sessionId)
+      restoreDraftModelMentions(sessionId, parsed.modelMentions)
+    }
     const body = parsed.text.trim() ? parsed.text.trimEnd() : ''
     const links = item.content.flatMap((c) =>
       c.type === 'ref' && c.ref.kind === 'link' && c.ref.uri.trim() ? [c.ref.uri.trim()] : [],
@@ -1030,10 +998,10 @@ export async function putBackRewound(sessionId: string): Promise<void> {
     hydrateDraftSessionMentions(sessionId)
   }
   const quotes = referencedDraftQuotes(parsed.text, meta ? meta.quotes : draftQuotes(sessionId))
-  const modelMentions = referencedModelMentions(
-    parsed.text,
-    meta ? meta.modelMentions : draftModelMentions(sessionId),
-  )
+  const modelMentions = referencedModelMentions(parsed.text, [
+    ...parsed.modelMentions,
+    ...(meta ? meta.modelMentions : draftModelMentions(sessionId)),
+  ])
   const sessionMentions = referencedDraftSessionMentions(
     parsed.text,
     meta ? meta.sessionMentions : draftSessionMentions(sessionId),
@@ -1101,8 +1069,9 @@ export async function retrySession(
 }
 
 /**
- * Clears a session's composer draft when it still holds the failed prompt untouched (matching its
- * text and attachment ids), so retrying from this or another device never leaves a stale returned draft.
+ * Clears a session's composer draft when it still holds the failed prompt and nothing else, so
+ * retrying from this or another device never leaves a stale returned draft. Anything the user
+ * added, changed or removed since keeps the whole draft.
  */
 export function clearReturnedDraft(
   sessionId: string,
@@ -1111,21 +1080,33 @@ export function clearReturnedDraft(
   retryContent?: readonly UserContent[],
 ): void {
   if (expectedText === undefined) return
-  const ids = new Set(expectedAttachmentIds ?? [])
-  const items = draftAttachments(sessionId)
-  const composed = formatAttachedArtifactsPrompt(
-    formatBrowserAnnotationsPrompt(
-      serializeComposerQuotes(readDraft(sessionId), draftQuotes(sessionId)),
-      draftBrowserAnnotations(sessionId),
-    ),
-    draftArtifactAttachments(sessionId),
-  )
+  hydrateDraftAttachments(sessionId)
+  hydrateDraftQuotes(sessionId)
+  hydrateDraftBrowserAnnotations(sessionId)
+  hydrateDraftArtifactAttachments(sessionId)
+  hydrateDraftDelegateTarget(sessionId)
+  hydrateDraftModelMentions(sessionId)
+  hydrateDraftSessionMentions(sessionId)
+  const composed = composeNewSessionDraftText({
+    text: readDraft(sessionId),
+    quotes: draftQuotes(sessionId),
+    sessionMentions: draftSessionMentions(sessionId),
+    modelMentions: draftModelMentions(sessionId),
+    browserAnnotations: draftBrowserAnnotations(sessionId),
+    artifacts: draftArtifactAttachments(sessionId),
+  })
   const normalizedExpected = stripLegacyBotContext(expectedText).trim()
   if (draftIsEmpty(sessionId) || composed.trim() !== normalizedExpected) return
-  if (!items.every((item) => item.attachment && ids.has(item.attachment.id))) return
+  // One still being added or no longer available has no id, so it matches none.
+  const held = draftAttachments(sessionId).map((item) => item.attachment?.id ?? '')
+  if (held.sort().join('\n') !== [...(expectedAttachmentIds ?? [])].sort().join('\n')) return
+  // Neither comes back with a message, so the user added it since.
+  if (commentsOf(sessionId).length > 0 || draftDelegateTarget(sessionId)) return
   setDraftArtifactAttachments(sessionId, [])
   setDraftBrowserAnnotations(sessionId, [])
   setDraftQuotes(sessionId, [])
+  setDraftModelMentions(sessionId, [])
+  setDraftSessionMentions(sessionId, [])
   clearDraft(sessionId)
   if (retryContent) releaseResent(sessionId, retryContent)
   else releaseResentDraft(sessionId)
@@ -1179,6 +1160,10 @@ export async function takeReturnedMessages(
     if (parsed.sessionMentions.length > 0) {
       hydrateDraftSessionMentions(draft)
       restoreDraftSessionMentions(draft, parsed.sessionMentions)
+    }
+    if (parsed.modelMentions.length > 0) {
+      hydrateDraftModelMentions(draft)
+      restoreDraftModelMentions(draft, parsed.modelMentions)
     }
     over = Math.max(over, restoreAttachments(draft, content, messageHostId))
     setSendAside(draft, true)
@@ -1311,11 +1296,22 @@ export async function pinSession(
   pinned: boolean,
   scope?: SessionPinScope,
 ): Promise<void> {
+  const summary = useSessionsStore.getState().byId[sessionId]
+  const hostId = summary ? hostOfSession(summary) : sessionHost(sessionId)
+  const supportsSidebar = useProjectsStore.getState().noProjects[hostId ?? '']?.sidebarPins === true
+  const wireScope =
+    pinned && scope !== undefined
+      ? scope === 'sidebar' && !supportsSidebar
+        ? undefined
+        : scope
+      : undefined
   await host(
     'sessions.pin',
-    pinned && scope !== undefined ? { sessionId, pinned, scope } : { sessionId, pinned },
+    pinned && wireScope !== undefined
+      ? { sessionId, pinned, scope: wireScope }
+      : { sessionId, pinned },
   )
-  if (pinned && scope !== 'project') {
+  if (pinned && wireScope !== 'project') {
     expandPinnedGroup()
   }
 }
@@ -1327,15 +1323,18 @@ export async function pinSession(
 export async function archiveSession(sessionId: string, subSessions = true): Promise<void> {
   const { byId } = useSessionsStore.getState()
   const summary = byId[sessionId]
+  const askedHost = sessionHost(sessionId)
   const left = subSessions ? [] : listedSubSessions(byId, sessionId).map((s) => s.id)
   const archived = archivedWith([sessionId], subSessions)
   // Its row leaves at once, and its view with it; the host closes it behind, and a failure brings
   // it back.
   const settle = useSessionsStore.getState().archiveNow(sessionId, left)
   try {
-    await host('sessions.archive', subSessions ? { sessionId } : { sessionId, subSessions })
+    const params = subSessions ? { sessionId } : { sessionId, subSessions }
+    await followSessionChange('archive', host('sessions.archive', params))
   } catch (error) {
     settle(false)
+    if (saysGone(error, summary, askedHost)) return removeGone(sessionId)
     throw error
   }
   settle(true)
@@ -1384,11 +1383,20 @@ export async function archiveMany(
     .getState()
     .archiveMany(entries.map(({ sessionId, leaving }) => ({ sessionId, leaving })))
   const promiseById = new Map<string, Promise<void>>()
-  for (const { sessionId } of entries) {
+  const goneIds = new Set<string>()
+  for (const { sessionId, summary } of entries) {
+    const askedHost = sessionHost(sessionId)
     promiseById.set(
       sessionId,
-      host('sessions.archive', subSessions ? { sessionId } : { sessionId, subSessions }).then(
+      followSessionChange(
+        'archive',
+        host('sessions.archive', subSessions ? { sessionId } : { sessionId, subSessions }),
+      ).then(
         () => undefined,
+        (error: unknown) => {
+          if (!saysGone(error, summary, askedHost)) throw error
+          goneIds.add(sessionId)
+        },
       ),
     )
   }
@@ -1399,7 +1407,7 @@ export async function archiveMany(
   results.forEach((result, index) => {
     const sessionId = sessionIds[index]!
     if (!succeededById.has(sessionId)) {
-      succeededById.set(sessionId, result.status === 'fulfilled')
+      succeededById.set(sessionId, result.status === 'fulfilled' && !goneIds.has(sessionId))
     }
   })
   settle(
@@ -1408,6 +1416,7 @@ export async function archiveMany(
       archived: succeededById.get(sessionId) === true,
     })),
   )
+  for (const id of goneIds) removeGone(id)
   const archivedSet = new Set<string>()
   let leaveSummary: SessionSummary | undefined
   const { main, layout } = useViewStore.getState()
@@ -1435,7 +1444,7 @@ export async function archiveMany(
 
 export async function unarchiveSession(sessionId: string): Promise<void> {
   const targetHost = sessionHost(sessionId)
-  await host('sessions.unarchive', { sessionId })
+  await followSessionChange('unarchive', host('sessions.unarchive', { sessionId }))
   scheduleArchivedStatsRefresh(targetHost)
 }
 
@@ -1662,7 +1671,7 @@ export async function regenerateSessionTitle(sessionId: string): Promise<string 
 /** Releases ephemeral renderer caches held for a session that left active view on archive. */
 function cleanupArchivedSession(sessionId: string): void {
   forgetSession(sessionId)
-  clearSideChatSession(sessionId)
+  clearSideWindow(sessionId)
   clearFileReviewsSession(sessionId)
   clearReplyCommentsSession(sessionId)
   clearFloatingBoardAutoHidden(sessionId)
@@ -1672,8 +1681,9 @@ function cleanupArchivedSession(sessionId: string): void {
 function cleanupDeletedSession(sessionId: string): void {
   noteSessionMentionDeleted(sessionId)
   forgetSession(sessionId)
-  clearSideChatSession(sessionId)
+  clearSideWindow(sessionId)
   clearFileReviewsSession(sessionId)
+  forgetFilePanel(sessionId)
   clearFloatingBoardAutoHidden(sessionId)
   setDraftArtifactAttachments(sessionId, [])
   setDraftBrowserAnnotations(sessionId, [])
@@ -1681,8 +1691,8 @@ function cleanupDeletedSession(sessionId: string): void {
   setDraftMentions(sessionId, [])
   setDraftSessionMentions(sessionId, [])
   setDraftDelegateTarget(sessionId, null)
-  clearDraft(sessionId)
-  // Clear reply comments after `clearDraft` so any still-mounted selector reading `storedComments`
+  clearSessionDrafts(sessionId)
+  // Clear reply comments after `clearSessionDrafts` so any still-mounted selector reading `storedComments`
   // sees an empty draft and cannot repopulate the module-level `stored` cache.
   clearReplyCommentsSession(sessionId)
   clearSessionCancelRestore(sessionId)
@@ -1700,13 +1710,16 @@ export async function deleteSession(
   options?: { onRestore?: () => void },
 ): Promise<void> {
   const targetHost = sessionHost(sessionId)
+  const summary = useSessionsStore.getState().byId[sessionId]
   const removed = treeIds(sessionId)
   const settle = useSessionsStore.getState().deleteNow(sessionId)
   try {
-    await host('sessions.delete', { sessionId })
+    await followSessionChange('delete', host('sessions.delete', { sessionId }))
   } catch (error) {
     options?.onRestore?.()
     settle(false)
+    // Its sub-sessions come back: the host said nothing of them.
+    if (saysGone(error, summary, targetHost)) return removeGone(sessionId)
     throw error
   }
   settle(true)
@@ -1720,6 +1733,13 @@ export async function deleteSession(
 export function sessionRemoved(sessionId: string): void {
   useSessionsStore.getState().remove(sessionId)
   cleanupDeletedSession(sessionId)
+}
+
+/** Takes a session its own host no longer has off the list, as when the host removes it. */
+export function removeGone(sessionId: string, hostId?: string | null): void {
+  noteGoneSession(sessionId)
+  sessionRemoved(sessionId)
+  forgetSessionHost(sessionId, hostId)
 }
 
 /**
@@ -1780,7 +1800,8 @@ export function closeUnlistedPanes(waiting: Set<string>): void {
  */
 export async function removeEmptySessions(): Promise<void> {
   try {
-    await host('sessions.removeEmpty', { keep: draftedSessions() })
+    const localDrafts = draftedSessions().filter((id) => !id.startsWith('kettu-host:'))
+    await host('sessions.removeEmpty', { keep: localDrafts })
   } catch (error) {
     console.warn(`Could not remove the sessions with no message: ${errorMessage(error)}`)
   }

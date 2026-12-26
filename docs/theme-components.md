@@ -745,9 +745,10 @@ A sub-agent at work for this session, which opens as a session of its own.
 | `name` | text | Its title |
 | `about` | text | What it was asked to do (may be missing) |
 | `model` | text | Its model (may be missing) |
+| `effort` | text | How hard its model thinks, such as `High` (may be missing) |
 | `tools` | number | Number of tool calls (may be missing) |
 | `seconds` | number | Seconds it has worked (may be missing) |
-| `meta` | text | The model, the tools and the time in one line, or that it waits for you |
+| `meta` | text | The model with its effort, then the tools and the time, or that it waits for you, in one line |
 
 | Action | What a press does |
 | --- | --- |
@@ -1527,7 +1528,7 @@ One row of the side panel's list of what it can show: the kinds of tab, the sess
 
 | Layout | Values |
 | --- | --- |
-| `order`, `hide`, `hover` | `terminal`, `browser`, `devices`, `files`, `git`, `board`, `swarm`, `artifacts`, `sideChat`, `requests`, `computer`, and what plugins and the user add |
+| `order`, `hide`, `hover` | `terminal`, `browser`, `devices`, `files`, `git`, `board`, `swarm`, `artifacts`, `requests`, `computer`, and what plugins and the user add |
 
 To start from:
 
@@ -2304,7 +2305,7 @@ The bar over an open artifact, in the main area and in the side panel.
 | `room` | text | `wide`, `medium` or `narrow` |
 | `version` | number | The version shown (may be missing) |
 | `versionText` | text | The version in words, with its age (may be missing) |
-| `versionTone` | text | `earlier` for an older version, `new` when a newer one came (may be missing) |
+| `versionTone` | text | `earlier` for an older version, `new` when it changed since the user last looked (may be missing) |
 | `history` | flag | Whether the list of versions is open |
 | `view` | text | `view`, `comment` or `edit`: what the user does with it |
 | `comments` | number | Open comments |
@@ -2322,12 +2323,12 @@ The bar over an open artifact, in the main area and in the side panel.
 
 | Part | What Kettu draws |
 | --- | --- |
-| `name` | Its mark and title, which switches artifacts; in the side panel, where in it you are |
-| `files` | The files of a web page |
-| `mode` | Switch between looking, commenting and editing |
+| `name` | Its mark and title, which switches artifacts, in the main area; the button of its contents, and where in it you are |
+| `files` | Always empty: the files of a web page are in `name` and in its contents |
+| `mode` | Switch between looking, commenting and editing, with the open comments |
 | `people` | Who is here |
-| `page` | Width and errors of a web page |
-| `ask` | Asks the agent about it |
+| `page` | Always empty: the width and errors of a web page are among the tools at its foot |
+| `ask` | Always empty: asking the agent is the last tool at its foot |
 | `share` | Share, with its dialog |
 | `export` | Export, with its menu |
 | `plugins` | The buttons plugins add here |
@@ -2415,13 +2416,13 @@ To start from:
 
 ### `market.card`
 
-Something to add, in the Marketplace: a plugin, a skill, an MCP server, a workflow, a theme or an avatar pack. A press on it opens its page, where it has one.
+Something to add, in the Marketplace: a plugin, a skill, an MCP server, a workflow, a theme, an avatar pack or a card for replies. A press on it opens its page, where it has one.
 
 | Field | Type | What it is |
 | --- | --- | --- |
-| `place` | text | `row` in the lists of Discover, `card` in a grid and among search hits, `featured` at the top of a page |
-| `kind` | text | `plugin`, `skill`, `mcp`, `workflow`, `theme` or `avatarPack` |
-| `kindName` | text | The same in the language of the interface, in a mixed list (may be missing) |
+| `place` | text | `card`; Kettu before 0.1.109 also has `row` in lists and `featured` over a page |
+| `kind` | text | `plugin`, `skill`, `mcp`, `workflow`, `theme`, `avatarPack` or `card` |
+| `kindName` | text | The same in the language of the interface, in a mixed list, or what is new about it (may be missing) |
 | `name` | text | Its name |
 | `publisher` | text | Who publishes it (may be missing) |
 | `verified` | flag | Whether Kettu verified the publisher |
@@ -2429,13 +2430,13 @@ Something to add, in the Marketplace: a plugin, a skill, an MCP server, a workfl
 | `fact` | text | One more fact, such as how often it was installed (may be missing) |
 | `used` | flag | Whether it is the theme in use |
 | `also` | text | On how many of the computers it already is, in words (may be missing) |
-| `why` | text | What is good about it, for a featured one (may be missing) |
+| `why` | text | What is good about it, for a `featured` one (may be missing) |
 
 | Part | What Kettu draws |
 | --- | --- |
 | `icon` | Its picture |
 | `verified` | The mark of a verified publisher |
-| `picture` | How a theme looks, or the cover of a featured one |
+| `picture` | How a theme, an avatar pack, a workflow or a card for replies looks |
 | `action` | Install, Update, Use or that it is installed, with what each asks |
 
 To start from:
@@ -2443,20 +2444,21 @@ To start from:
 ```html
 <div class="{place}" data-used="{used}">
   <k-part class="picture" name="picture" />
-  <k-part class="icon" name="icon" />
-  <div class="text">
-    <b title="{name}">{name}</b>
-    <p k-if="description" title="{description}">{description}</p>
-    <span class="by">
-      <span k-if="publisher">{publisher}</span>
-      <k-part name="verified" />
+  <div class="head">
+    <k-part class="icon" name="icon" />
+    <div class="text">
+      <b title="{name}">{name}</b>
       <span k-if="kindName">{kindName}</span>
-      <span k-if="fact">{fact}</span>
       <span class="also" k-if="also">{also}</span>
-    </span>
-    <span class="why" k-if="why">{why}</span>
+    </div>
+    <k-part class="action" name="action" />
   </div>
-  <k-part class="action" name="action" />
+  <p k-if="description" title="{description}">{description}</p>
+  <div class="foot">
+    <span class="by" k-if="publisher">{publisher}</span>
+    <k-part name="verified" />
+    <span class="fact" k-if="fact">{fact}</span>
+  </div>
 </div>
 ```
 
@@ -2714,7 +2716,7 @@ Something installed: a row of the Installed lists, and the top of its own page. 
 | Field | Type | What it is |
 | --- | --- | --- |
 | `place` | text | `list` or `page` |
-| `kind` | text | `plugin`, `skill`, `mcp`, `workflow`, `theme` or `avatarPack` |
+| `kind` | text | `plugin`, `skill`, `mcp`, `workflow`, `theme`, `avatarPack` or `card` |
 | `kindName` | text | The same in the language of the interface |
 | `name` | text | Its name |
 | `publisher` | text | Who publishes it (may be missing) |
@@ -3479,8 +3481,8 @@ The menu of the account at the sidebar's foot: who is signed in, what the accoun
 | `name` | text | Name of the account, or what stands in its place |
 | `line` | text | Its email address, or what is going on |
 | `state` | text | `signed-in`, `signing-in`, `signed-out`, `self-hosted` without an account, or `host` where the web client shows a computer |
-| `plan` | text | Name of its plan (may be missing) |
-| `paid` | flag | Whether the plan is a paid one |
+| `plan` | text | No longer given: Kettu does not name the plan of an account (may be missing) |
+| `paid` | flag | No longer used, always off |
 | `groups` | list | Its entries in their groups |
 | `groups[].id` | text | Its place, such as `0` |
 | `groups[].note` | text | A line over its entries (may be missing) |
@@ -3510,7 +3512,7 @@ To start from:
   <div class="who" k-action="profile">
     <k-part class="picture" name="picture" />
     <span class="text">
-      <span class="name"><b>{name}</b><i k-if="plan" data-paid="{paid}">{plan}</i></span>
+      <span class="name"><b>{name}</b></span>
       <span class="line">{line}</span>
     </span>
     <k-icon class="go" name="ArrowUpRight01" size="14" />

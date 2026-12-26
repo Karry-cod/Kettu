@@ -1,6 +1,7 @@
 // What a replay that did not finish puts back: the thread as it was, with what really happened
 // while the history came in.
 
+import { append } from '@shared/append'
 import type { Patch, SessionView, ThreadEntry } from '@shared/thread'
 import { ToolActivity } from '../session-activity'
 import { newTurnScope, type TurnScope } from '../session-updates'
@@ -192,7 +193,10 @@ export function withArrived(
     changed.add(id)
   })
   const shown = new Set(added.map((entry) => entry.id))
-  added.push(...restored.added.filter((entry) => !shown.has(entry.id)))
+  append(
+    added,
+    restored.added.filter((entry) => !shown.has(entry.id)),
+  )
   return { entries: [...entries.values()], changed, added }
 }
 
@@ -280,11 +284,12 @@ export function setActivityAside(live: Live): void {
   live.activity = new ToolActivity()
 }
 
-/** Puts back what a reset thread had beside its entries, which are in it again. */
+/**
+ * Puts back what a reset thread had beside its entries, which are in it again. The scope is the one
+ * from before, which `joinScopes` completes once the entries that came since are there as well.
+ */
 export function restoreState(live: Live, before: SubagentBefore, changed: Iterable<string>): void {
-  const scope = live.scope
   Object.assign(live, before.state)
-  live.scope = joinScopes(before.state.scope, scope, live)
   for (const id of changed) live.dirty.add(id)
   // A write under way as the replay began failed since, so nothing says what the store has.
   if (live.writeFailures > before.writeFailures) live.rewrite = true

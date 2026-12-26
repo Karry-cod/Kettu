@@ -330,6 +330,8 @@ export interface SyncStatusSummary {
   quotaBytes: number | null
   pendingApprovals: number
   unresolvedConflicts: number
+  /** Items automatic syncs leave out for having gone back and forth between computers. */
+  pausedItems: Array<{ domain: ConfigSyncDomain; itemId: string; value: unknown }>
   backupCount: number
   enabledDomains: ConfigSyncDomain[]
   optionalDomains: SyncOptionalDomains
@@ -596,6 +598,8 @@ export interface ConfigSyncConflictItem {
   remoteDeviceName: string
   localPreview: string
   remotePreview: string
+  /** The fingerprints, when it is an SSH bookmark with another host key on each side. */
+  hostKeys?: { local: string; remote: string }
 }
 
 /** 导出给用户备份的同步恢复码结果。 */
@@ -697,6 +701,11 @@ export interface ConfigSyncState {
   requireExecutableGate: boolean
   pendingApprovals: PendingExecutableApproval[]
   conflicts: ConfigSyncConflictItem[]
+  /**
+   * The names of the items automatic sync leaves out for having gone back and forth between
+   * computers; versions before 0.1.105 leave it out.
+   */
+  pausedItems?: string[]
   snapshots: SyncBackupSnapshot[]
   maxSnapshots: number
   handoff: ConfigSyncKeyHandoffRequest | null
@@ -1067,4 +1076,80 @@ export function buildSyncBackendOptions(
       ...(backend.disabled ? { disabled: true } : {}),
     }
   })
+}
+
+/** Surfaces on Settings > Sync where a failed ConfigSyncStore action displays its error. */
+export type SyncActionErrorTarget =
+  | 'master'
+  | `domain:${ConfigSyncDomainKey}`
+  | 'bot-personas-backup-only'
+  | 'remote-bot-backups'
+  | 'auto-trust-handoff'
+  | 'require-executable-gate'
+  | 'backend'
+  | 'relay-push'
+  | 'reset-vault'
+  | 'onboarding-hero'
+  | 'free-hero'
+  | 'free-plugin-backend'
+  | 'dialog-gate'
+  | 'dialog-key'
+  | 'dialog-conflict'
+
+/** Maps a ConfigSyncStore `actionErrorFor` identifier to the single UI surface that owns it. */
+export function resolveSyncActionErrorTarget(
+  action: string | null | undefined,
+): SyncActionErrorTarget | null {
+  if (!action) return null
+  if (action === 'set-enabled' || action === 'sync-now') return 'master'
+  if (action === 'bot-personas-backup-only') return 'bot-personas-backup-only'
+  if (action.startsWith('takeover:') && action.length > 'takeover:'.length) {
+    return 'remote-bot-backups'
+  }
+  if (action === 'auto-trust-handoff') return 'auto-trust-handoff'
+  if (action === 'require-executable-gate') return 'require-executable-gate'
+  if (action === 'set-backend') return 'backend'
+  if (action === 'relay-push') return 'relay-push'
+  if (action === 'reset-vault') return 'reset-vault'
+  if (action === 'enable-fresh') return 'onboarding-hero'
+  if (action === 'set-backend:own-relay') return 'free-hero'
+  if (action === 'set-backend:plugin') return 'free-plugin-backend'
+  if (action === 'resolve-gate') return 'dialog-gate'
+  if (
+    action === 'restore-code' ||
+    action === 'request-handoff' ||
+    action === 'approve-handoff' ||
+    action === 'reject-handoff' ||
+    action === 'get-recovery' ||
+    action === 'copy-recovery'
+  ) {
+    return 'dialog-key'
+  }
+  if (
+    (action.startsWith('conflict:') && action.length > 'conflict:'.length) ||
+    (action.startsWith('snapshot:') && action.length > 'snapshot:'.length)
+  ) {
+    return 'dialog-conflict'
+  }
+  if (action.startsWith('domain:')) {
+    const key = action.slice('domain:'.length)
+    if (isConfigSyncDomainKey(key)) return `domain:${key}`
+  }
+  return null
+}
+
+/** Returns `actionError` only when `actionErrorFor` belongs to `target`, otherwise `null`. */
+export function syncActionErrorForTarget(
+  actionError: string | null,
+  actionErrorFor: string | null,
+  target: SyncActionErrorTarget,
+): string | null {
+  if (!actionError) return null
+  return resolveSyncActionErrorTarget(actionErrorFor) === target ? actionError : null
+}
+
+/** Returns whether `actionErrorFor` belongs to a Sync modal dialog and should clear on close. */
+export function isSyncDialogActionError(action: string | null | undefined): boolean {
+  const target = resolveSyncActionErrorTarget(action)
+  return target === 'dialog-gate' || target === 'dialog-key' || target === 'dialog-conflict'
 }

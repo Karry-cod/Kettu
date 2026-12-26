@@ -10,6 +10,7 @@ import {
 } from '@shared/shortcuts'
 import { isDebugRun } from './debug-mode'
 import { sendCommand, sendEvent } from './events'
+import { buildGitMenuItem, takeGitMenuStateForInstall } from './git-menu'
 import { t } from './i18n'
 import { liveContents } from './live-contents'
 import { currentWindow, isDevToolsWindow, isHiddenOnClose, isScreenWindow } from './window'
@@ -31,6 +32,8 @@ export interface MenuDeps {
   enterThemeSafeMode?(): void
   /** Reloads the target main window without restarting background hosts. */
   reloadWindow?(window: BrowserWindow | null): void
+  /** Restarts Kettu through the main quit/restart flow. */
+  restart?(): void
   reportProblem(): void
 }
 
@@ -169,6 +172,15 @@ export function installMenu(deps: MenuDeps): void {
         { role: 'hideOthers', label: t('menu.hideOthers') },
         { role: 'unhide', label: t('menu.showAll') },
         { type: 'separator' },
+        ...(deps.restart
+          ? [
+              {
+                id: 'app.restart',
+                label: t('menu.restart', { name }),
+                click: () => deps.restart?.(),
+              },
+            ]
+          : []),
         {
           label: t('menu.quit', { name }),
           accelerator: 'Cmd+Q',
@@ -291,6 +303,11 @@ export function installMenu(deps: MenuDeps): void {
         },
       ],
     },
+    buildGitMenuItem(
+      takeGitMenuStateForInstall(() => installMenu(deps)),
+      shortcutOverrides,
+      (action) => toCurrentWindow({ kind: 'git', action }),
+    ),
     {
       // The items of Electron's windowMenu role on macOS; the role keeps the window list.
       role: 'windowMenu',

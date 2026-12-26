@@ -207,6 +207,7 @@
     "failedNote": "Couldn’t read plan usage",
     "neverRead": "Couldn’t read the plan usage.",
     "lastRead": "Last read {{ago}}",
+    "awaitsRun": "Updates the next time {{name}} runs",
     "nextReset": "Next reset: {{window}}, {{time}}",
     "notStarted": "Not started",
     "reached": "Used up",
@@ -607,6 +608,14 @@
       "keywords": "token unit compact K M B thousand million billion wan yi format abbreviation",
       "locale": "Follow language",
       "kmb": "K / M / B"
+    },
+    "turnDisplay": {
+      "name": "Reply usage button",
+      "description": "What the per-turn usage button under a reply shows. Models without a known price always show tokens.",
+      "keywords": "turn usage reply button cost tokens both dollars price per turn",
+      "cost": "Cost",
+      "tokens": "Tokens",
+      "both": "Both"
     },
     "clear": {
       "name": "Clear Kettu’s record",

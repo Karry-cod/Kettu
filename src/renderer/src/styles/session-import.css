@@ -36,7 +36,6 @@
   font-size: calc(16px * var(--type-scale-heading) * var(--ui-scale));
   line-height: calc(22px * var(--ui-scale));
   font-weight: var(--weight-medium);
-  letter-spacing: -0.1px;
   color: var(--strong);
 }
 
@@ -252,6 +251,10 @@
   gap: 14px;
 }
 
+.kettu-imp__list-col:focus {
+  outline: none;
+}
+
 .kettu-imp__preview-col {
   display: flex;
   flex-direction: column;
@@ -366,12 +369,13 @@
 }
 
 .kettu-imp__row[data-picked='true'] {
-  background: var(--bg-hover);
+  background: var(--bg-selected);
 }
 
-.kettu-imp__row[data-active='true'] {
-  background: var(--bg-selected);
-  border-color: var(--border-default);
+/* Keep keyboard focus visible on the active option without mimicking a selected row fill. */
+.kettu-imp__list-col[data-keyboard-focus='true'] .kettu-imp__row[data-active='true'] {
+  outline: var(--border-width-focus) solid var(--focus-ring-color);
+  outline-offset: -1px;
 }
 
 .kettu-imp__row-top {
@@ -789,12 +793,13 @@
   background: transparent;
   font-size: calc(12px * var(--ui-scale));
   font-weight: var(--weight-medium);
-  color: var(--primary-foreground);
+  color: var(--link);
   white-space: nowrap;
   cursor: pointer;
 }
 
 .kettu-imp__continue-link:hover:not(:disabled) {
+  color: var(--primary-foreground);
   background: var(--primary-from);
 }
 

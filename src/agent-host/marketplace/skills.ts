@@ -30,6 +30,7 @@ import {
   MARKET_KEPT_MS,
   SKILL_NAME,
   MAX_SKILL_DISPLAY_NAME,
+  servedAs,
   catalogSkillId,
   skillNameProblem,
   type AgentOwnSkill,
@@ -54,6 +55,13 @@ import {
   type SkillUpdateInfo,
   type SkillUpdatesResult,
 } from '@shared/marketplace'
+import { servedInProject } from '@shared/mcp-insight'
+import { carriesTool, isForChosenBots, type BotCarry } from '@shared/bot-tools'
+import {
+  cleanSyncedSkillDescription,
+  isSyncBinaryFile,
+  validateSyncSkillRelativePath,
+} from './skill-sync-files'
 import type { MarketInspectLocalResult } from '@shared/market-inspect'
 import { RECENT_UPDATE_WINDOW_MS } from '@shared/skill-usage'
 import type { Platform } from '@shared/platform'
@@ -161,72 +169,17 @@ const COPY_RANDOM_BYTES = 2
 const ARCHIVE_ORIGIN = /\.zip(?:[\\/]|$)/i
 /** Claude Code's plugins that link synced copies, by the copies they link. */
 const COPIES_PLUGIN = /-v[0-9a-f]{12}(-kettu)?$/
+/** A plugin of what a Bot's or a project's sessions get, written again when one starts. */
+const SESSION_PLUGIN = /-(?:bot|project)-[0-9a-f]{12}(-v[0-9a-f]{12})?$/
 const MAX_CHILD_SKILL_SCAN = 256
 const PARTIAL = '.partial-'
 const RM_ASIDE = { recursive: true, force: true, maxRetries: 4, retryDelay: 50 } as const
 /** An update check reads a repository's commit from GitHub's API at most this often. */
 const FOLDER_CHECK_MS = 60 * 60_000
-const MAX_PATH = 512
 /** 自建纯文本 Skill 云同步单文件体积上限（与主进程 provider.ts 对齐：128 KB）。 */
 const SYNC_CUSTOM_SKILL_MAX_FILE_BYTES = 128 * 1024
 /** 自建纯文本 Skill 云同步单目录总体积上限（与主进程 provider.ts 对齐：512 KB）。 */
 const SYNC_CUSTOM_SKILL_MAX_TOTAL_BYTES = 512 * 1024
-/** 自建 Skill 同步拒绝的二进制文件扩展名集合。 */
-const SYNC_BINARY_EXTENSIONS = new Set([
-  '.exe',
-  '.dll',
-  '.so',
-  '.dylib',
-  '.bin',
-  '.wasm',
-  '.node',
-  '.zip',
-  '.tar',
-  '.gz',
-  '.tgz',
-  '.7z',
-  '.rar',
-  '.dmg',
-  '.pkg',
-  '.msi',
-  '.app',
-  '.elf',
-  '.class',
-  '.jar',
-  '.pyc',
-  '.o',
-  '.a',
-  '.lib',
-])
-
-/** 校验自建 Skill 同步文件的相对路径是否绝对安全（严禁 `..`、绝对路径、盘符、反斜杠、空字节与控制字符）。 */
-function validateSyncSkillRelativePath(rawPath: string): string | null {
-  if (typeof rawPath !== 'string' || rawPath.length === 0 || rawPath.length > MAX_PATH) return null
-  // eslint-disable-next-line no-control-regex
-  if (rawPath.includes('\0') || rawPath.includes('\\') || /[\u0000-\u001f\u007f]/.test(rawPath)) {
-    return null
-  }
-  if (rawPath.startsWith('/') || /^[A-Za-z]:/.test(rawPath)) return null
-  const segments = rawPath.split('/')
-  if (segments.some((seg) => seg === '' || seg === '.' || seg === '..')) return null
-  return segments.join('/')
-}
-
-/** 检测相对路径扩展名或字节流是否属于二进制文件。 */
-function isSyncBinaryFile(relativePath: string, bytes: Buffer): boolean {
-  const lower = relativePath.toLowerCase()
-  const dot = lower.lastIndexOf('.')
-  if (dot >= 0 && SYNC_BINARY_EXTENSIONS.has(lower.slice(dot))) return true
-  return bytes.includes(0)
-}
-
-/** 清理用于写入 settings.marketplace.skills 的单行描述文本（无控制字符，长度 1..1024）。 */
-function cleanSyncedSkillDescription(raw: string, fallback: string): string {
-  // eslint-disable-next-line no-control-regex
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim()
-  return (cleaned || fallback).slice(0, 1024)
-}
-
 /** Saves a changed skill in the settings; a rejection puts its folders back. */
 export type SaveSkill = (skill: MarketSkill) => Promise<unknown>
 
@@ -372,9 +325,19 @@ function keptFolder(skill: Pick<MarketSkill, 'id' | 'copy'>): string {
   return skill.copy === undefined ? folder : `${folder}-${skill.copy}`
 }
 
-/** Whether a kept skill goes to an agent. */
+/** What decides the skills of a session, besides its agent. */
+export interface SkillReach {
+  /** The skills a workflow step or a command names, which the session gets whatever agent it has. */
+  step?: readonly string[]
+  /** The set of the session's Bot, null for an ordinary session. */
+  carry?: BotCarry | null
+  /** The project the session belongs to; left out where projects do not matter. */
+  project?: string
+}
+
+/** Whether a kept skill goes to an agent, in one project at least. */
 export function skillFor(skill: MarketSkill, agentId: AgentId): boolean {
-  return skill.on && (skill.agents === 'all' || skill.agents.includes(agentId))
+  return carriesTool('skill', skill, null, agentId)
 }
 
 /**
@@ -502,6 +465,8 @@ export function opencodeEnv(env: Env, roots: readonly string[], log?: LogFn): En
 }
 
 export interface SkillsDeps {
+  /** The settings could not be read, so what they do not name is not gone. */
+  settingsUnread?(): boolean
   userDataPath: string
   file: JsonFile<SkillsCatalogFile>
   log: LogFn
@@ -858,24 +823,26 @@ export class MarketSkillsService {
   }
 
   /** 安全清理远端已删除的自建 Skill 托管目录。 */
-  async syncDeleteCustomSkill(rawId: string): Promise<boolean> {
+  syncDeleteCustomSkill(rawId: string): Promise<boolean> {
     const localId = normalizeLocalCustomSkillId(rawId)
     const folderName = skillFolder(localId)
-    await this.recovered()
-    const entries = await readdir(this.store).catch(() => [])
-    const own = (name: string) => name === folderName || name.startsWith(`${folderName}-`)
-    // The old copies go first, so that none is put back for a skill that is gone.
-    const folders = [
-      ...entries.filter((name) => own(replacedName(name) ?? '')),
-      ...entries.filter(own),
-    ]
-    for (const name of folders) {
-      await rm(path.join(this.store, name), { recursive: true, force: true })
-      this.present.delete(name)
-    }
-    for (const folder of this.unrestored.get(localId)?.folders ?? []) this.held.delete(folder)
-    this.unrestored.delete(localId)
-    return folders.length > 0
+    return this.inTurn(async () => {
+      await this.recovered()
+      const entries = await readdir(this.store).catch(() => [])
+      const own = (name: string) => name === folderName || name.startsWith(`${folderName}-`)
+      // The old copies go first, so that none is put back for a skill that is gone.
+      const folders = [
+        ...entries.filter((name) => own(replacedName(name) ?? '')),
+        ...entries.filter(own),
+      ]
+      for (const name of folders) {
+        await rm(path.join(this.store, name), { recursive: true, force: true })
+        this.present.delete(name)
+      }
+      for (const folder of this.unrestored.get(localId)?.folders ?? []) this.held.delete(folder)
+      this.unrestored.delete(localId)
+      return folders.length > 0
+    })
   }
 
   /** Where Kettu's own skills are kept. */
@@ -1006,12 +973,13 @@ export class MarketSkillsService {
     const parsed = catalogSkillId(params.id)
     if (parsed) {
       const spec = this.specs.find((item) => repositoryId(item) === parsed.repository)
-      const copy = (await this.load()).repositories[parsed.repository]
+      const copy = spec && (await this.wholeCopy(spec, parsed.name))
       if (spec && copy?.dir) {
         const dir = path.join(this.catalogDir(spec, copy.dir), parsed.name)
         const exists = await stat(dir).catch(() => null)
         if (exists?.isDirectory()) {
           const pending = await readPending(dir)
+          if (pending === 'damaged') return readSkillTree(dir)
           // The list says what the folder holds, though not all of it is read.
           const listed = async (all: TreeFile[]): Promise<SkillFilesResult> => {
             const files = all.map((file) => ({ path: file.path, size: file.size }))
@@ -1358,7 +1326,7 @@ export class MarketSkillsService {
     if (save && !latest) {
       throw new HostError('not_found', t('marketSkills.noSuchSkill', { name: current.name }))
     }
-    const saved = latest ? { ...next, agents: latest.agents, on: latest.on } : next
+    const saved = latest ? servedAs(next, latest) : next
     // Known before the settings name it, so no session that starts in between goes without it.
     this.present.add(keptFolder(saved))
     await save?.(saved)
@@ -1422,6 +1390,7 @@ export class MarketSkillsService {
         version: null,
         agents: params.agents ?? existing.agents,
         on: true,
+        ...(existing.projects ? { projects: existing.projects } : {}),
       }
       await this.keep(existing.id, incoming.name, filesNamed(files, info, incoming.name), {
         save: () => save?.(skill),
@@ -1647,7 +1616,7 @@ export class MarketSkillsService {
 
   /**
    * Copies a skill's files onto the host and returns the entry the settings then keep. One they
-   * keep already is an update, which `save` stores with its agents and switch as they are.
+   * keep already is an update, which `save` stores with its agents, projects and switch as they are.
    */
   async add(source: SkillSource, save?: SaveSkill): Promise<MarketSkill> {
     if (source.kind === 'catalog') return this.addFromCatalog(source.id, save)
@@ -1666,11 +1635,33 @@ export class MarketSkillsService {
   }
 
   /** The skill folders the agent gets, each holding one skill, in the settings' order. */
-  roots(agentId: AgentId): string[] {
+  roots(agentId: AgentId, reach: SkillReach = {}): string[] {
     return this.deps
       .settings()
-      .filter((skill) => skillFor(skill, agentId) && this.present.has(keptFolder(skill)))
+      .filter((skill) => this.gives(skill, agentId, reach))
       .map((skill) => this.hand(skill))
+  }
+
+  /** Whether a session gets a skill whose files are here, without a step's own. */
+  private gives(skill: MarketSkill, agentId: AgentId, { carry, project }: SkillReach): boolean {
+    return (
+      carriesTool('skill', skill, carry ?? null, agentId, project) &&
+      this.present.has(keptFolder(skill))
+    )
+  }
+
+  /** The names of the skills a session goes without only because of its project. */
+  leftOut(agentId: AgentId, { step = [], carry = null, project }: SkillReach): string[] {
+    return this.deps
+      .settings()
+      .filter(
+        (skill) =>
+          carriesTool('skill', skill, carry, agentId) &&
+          !carriesTool('skill', skill, carry, agentId, project) &&
+          !step.includes(skill.name) &&
+          !step.includes(skill.id),
+      )
+      .map((skill) => skill.name)
   }
 
   /** The folder of a skill for an agent to read, kept from then on until the next start. */
@@ -1703,26 +1694,33 @@ export class MarketSkillsService {
   }
 
   /**
-   * The skills a session of the agent reads with Kettu's skill tools, those a workflow step names
-   * in `step` with them; null for an agent that loads skill folders itself.
+   * The skills a session of the agent reads with Kettu's skill tools; null for an agent that loads
+   * skill folders itself.
    */
-  sessionSkills(agentId: AgentId, step: readonly string[] = []): SessionSkill[] | null {
+  sessionSkills(agentId: AgentId, reach: SkillReach = {}): SessionSkill[] | null {
     if (skillRoute(agentId) === 'folder') return null
-    const given = this.deps
-      .settings()
-      .filter((skill) => skillFor(skill, agentId) && this.present.has(keptFolder(skill)))
-    return [...given, ...this.stepSkills(agentId, step)].map((skill) => ({
+    const given = this.deps.settings().filter((skill) => this.gives(skill, agentId, reach))
+    return [...given, ...this.stepSkills(agentId, reach)].map((skill) => ({
       name: skill.name,
       description: skill.description,
       dir: path.join(this.hand(skill), skill.name),
     }))
   }
 
-  /** 返回所有已启用且已落盘的用户安装技能，供外部 MCP 客户端读取。 */
+  /**
+   * 返回所有已启用且已落盘的用户安装技能，供外部 MCP 客户端读取。外部客户端不属于任何项目，
+   * 因此仅限指定项目的技能不会提供给它们。
+   */
   externalSkills(): SessionSkill[] {
     return this.deps
       .settings()
-      .filter((skill) => skill.on && this.present.has(keptFolder(skill)))
+      .filter(
+        (skill) =>
+          skill.on &&
+          !isForChosenBots(skill) &&
+          servedInProject(skill.projects, '') &&
+          this.present.has(keptFolder(skill)),
+      )
       .map((skill) => ({
         name: skill.name,
         description: skill.description,
@@ -1732,23 +1730,22 @@ export class MarketSkillsService {
 
   /**
    * What an attach of the agent's session gets: skill folders for Codex and Pi, a plugin for
-   * Claude Code; with Kettu's own skills when `kettu`, the session reaching Kettu's server, and the skills a
-   * workflow step names in `step`, which its session gets whatever agent does it. Waits for a
-   * sync under way, so the first sessions after a start get what it writes.
+   * Claude Code; with Kettu's own skills when `kettu`, the session reaching Kettu's server. Waits
+   * for a sync under way, so the first sessions after a start get what it writes.
    */
   async sessionOptions(
     agentId: AgentId,
     kettu: boolean,
-    step: readonly string[] = [],
+    reach: SkillReach = {},
   ): Promise<Pick<SessionOptions, 'skillRoots' | 'localPlugins'>> {
     await this.syncing
     const harness = harnessOf(agentId)
-    const added = this.stepSkills(agentId, step)
+    const added = this.stepSkills(agentId, reach)
     if (harness === 'codex' || harness === 'pi') {
       return {
         skillRoots: [
           ...(kettu ? this.kettuRoots() : []),
-          ...this.roots(agentId),
+          ...this.roots(agentId, reach),
           ...added.map((skill) => this.hand(skill)),
         ],
       }
@@ -1756,12 +1753,16 @@ export class MarketSkillsService {
     if (harness === 'claude-code') {
       // An agent added since the last sync, as one found on a first start is.
       if (!this.written.has(agentId)) await this.queued(() => this.writePlugins(agentId))
-      if (added.length > 0) {
-        const plugin = await this.stepPlugin(agentId, kettu, added)
+      // The agent's own plugin holds what every project gets together.
+      const split = !!reach.carry || this.leftOut(agentId, { ...reach, step: [] }).length > 0
+      if (split || added.length > 0) {
+        const plugin = await this.sessionPlugin(agentId, kettu, added, reach, split)
         if (plugin) {
           this.handed.add(path.basename(plugin))
           return { localPlugins: [plugin] }
         }
+        // It would bring skills this Bot may not carry, or this project is not to get.
+        if (split) return {}
       }
       const plugin = (kettu ? this.kettuPlugins : this.plugins).get(agentId)
       if (plugin) {
@@ -1774,45 +1775,55 @@ export class MarketSkillsService {
     return {}
   }
 
-  /** The skills a step names that are on and on disk, and that the agent does not get anyway. */
-  private stepSkills(agentId: AgentId, names: readonly string[]): MarketSkill[] {
-    if (names.length === 0) return []
+  /** The skills a step names that are on and on disk, and that the session does not get anyway. */
+  private stepSkills(agentId: AgentId, reach: SkillReach): MarketSkill[] {
+    const { step = [] } = reach
+    if (step.length === 0) return []
     return this.deps
       .settings()
       .filter(
         (skill) =>
           skill.on &&
-          (names.includes(skill.name) || names.includes(skill.id)) &&
-          !skillFor(skill, agentId) &&
-          this.present.has(keptFolder(skill)),
+          (step.includes(skill.name) || step.includes(skill.id)) &&
+          this.present.has(keptFolder(skill)) &&
+          !this.gives(skill, agentId, reach),
       )
   }
 
   /**
-   * Claude Code's plugin for a step's session: the agent's own skills, Kettu's first when `kettu`,
-   * and the step's. Its folder is named by what it adds, so the step's sessions share it.
+   * Claude Code's plugin for one session: the skills it gets, Kettu's first when `kettu`, and the
+   * step's. `split` when not every session of the agent gets the same, for its Bot or project. Its
+   * folder is named by what sets it apart, so sessions that get the same share it and a list that
+   * changes never touches the links of a running session.
    */
-  private async stepPlugin(
+  private async sessionPlugin(
     agentId: AgentId,
     kettu: boolean,
     added: readonly MarketSkill[],
+    reach: SkillReach,
+    split: boolean,
   ): Promise<string | null> {
     const ids = new Set(added.map((skill) => skill.id))
+    const given = this.deps
+      .settings()
+      .filter((skill) => this.gives(skill, agentId, reach) || ids.has(skill.id))
     const key = createHash('sha256')
-      .update(JSON.stringify([kettu, [...ids].sort()]))
+      .update(
+        JSON.stringify([kettu, [...ids].sort(), ...(split ? [given.map((s) => s.id).sort()] : [])]),
+      )
       .digest('hex')
       .slice(0, 12)
+    const kind = reach.carry ? 'bot' : split ? 'project' : 'step'
     const folder = path.join(
       this.root,
       'claude',
-      `${skillFolder(agentId)}-step-${key}${this.copiesKey()}`,
+      `${skillFolder(agentId)}-${kind}-${key}${this.copiesKey()}`,
     )
     const made = new Map<AgentId, string>()
+    this.handed.add(path.basename(folder))
     await this.queued(async () => {
       const market: [string, string][] = []
-      for (const skill of this.deps.settings()) {
-        if (!this.present.has(keptFolder(skill))) continue
-        if (!skillFor(skill, agentId) && !ids.has(skill.id)) continue
+      for (const skill of given) {
         market.push([skill.name, path.join(this.hand(skill), skill.name)])
       }
       const own = kettu ? this.deps.ownSkills?.() : undefined
@@ -1820,13 +1831,16 @@ export class MarketSkillsService {
       try {
         await this.writeClaudePlugin(made, agentId, folder, linkNames(first, market))
       } catch (error) {
-        this.deps.log('warn', `Could not write a step's skills: ${(error as Error).message}`)
+        this.deps.log('warn', `Could not write a session's skills: ${(error as Error).message}`)
       }
     })
     return made.get(agentId) ?? null
   }
 
-  /** OpenCode's environment as its process starts, with the agent's skill folders. */
+  /**
+   * OpenCode's environment as its process starts, with the agent's skill folders: one process
+   * serves every project, so it gets the skills of all of them.
+   */
   launchEnv(agentId: AgentId, env: Env): Env {
     if (harnessOf(agentId) !== 'opencode') return env
     const own = this.deps.kettuOn?.(agentId) ? this.kettuRoots() : []
@@ -1942,7 +1956,7 @@ export class MarketSkillsService {
     const dir = skillFolder(id)
     const target = path.join(this.store, dir)
     const staged = replacedPath(target)
-    const restored = { ...entry.previous, agents: current.agents, on: current.on }
+    const restored = servedAs(entry.previous, current)
     await mkdir(this.store, { recursive: true })
     const hasCurrent = (await stat(target).catch(() => null))?.isDirectory() === true
     await this.moveFolders(
@@ -1961,6 +1975,7 @@ export class MarketSkillsService {
   }
 
   private recovered(): Promise<void> {
+    if (this.deps.settingsUnread?.()) return Promise.resolve()
     const settle = async (): Promise<void> => {
       const kept = this.deps.settings().map((skill) => ({ ...skill, dir: keptFolder(skill) }))
       const { entries } = await this.loadRollbacks()
@@ -1971,9 +1986,16 @@ export class MarketSkillsService {
     }))
   }
 
+  /** Runs a change to the skills' folders once those asked for before it are done. */
+  private inTurn<T>(run: () => Promise<T>): Promise<T> {
+    const next = this.changing.then(run)
+    this.changing = next.catch(() => {})
+    return next
+  }
+
   /** Runs one change to a kept skill's folders, after undoing what a failed one left. */
   private changeSkill<T>(id: string, run: () => Promise<T>): Promise<T> {
-    const next = this.changing.then(async () => {
+    return this.inTurn(async () => {
       await this.recovered()
       const left = this.unrestored.get(id)
       if (left) {
@@ -1983,8 +2005,6 @@ export class MarketSkillsService {
       }
       return run()
     })
-    this.changing = next.catch(() => {})
-    return next
   }
 
   /**
@@ -2062,6 +2082,12 @@ export class MarketSkillsService {
             modifiedAt: (await stat(path.join(this.store, entry.name))).mtimeMs,
           })),
       )
+      if (this.deps.settingsUnread?.()) {
+        for (const agentId of this.deps.agents()) {
+          if (harnessOf(agentId) === 'claude-code') await this.writeClaudePlugins(agentId)
+        }
+        return
+      }
       const settings = this.deps.settings()
       const now = this.now()
       this.noteRemoved(settings, now)
@@ -2125,9 +2151,11 @@ export class MarketSkillsService {
     const root = path.join(this.root, 'claude')
     const current = this.copiesKey()
     for (const name of await readdir(root).catch(() => [])) {
+      if (this.handed.has(name)) continue
       const match = COPIES_PLUGIN.exec(name)
-      if (!match || this.handed.has(name)) continue
-      if (current !== '' && match[0].startsWith(current)) continue
+      if (!SESSION_PLUGIN.test(name)) {
+        if (!match || (current !== '' && match[0].startsWith(current))) continue
+      }
       await rm(path.join(root, name), { recursive: true, force: true })
     }
   }
@@ -2201,7 +2229,7 @@ export class MarketSkillsService {
       throw new HostError('invalid_params', t('marketSkills.notInCatalog', { id }))
     }
     const state = await this.readRepository(spec, false, false)
-    const copy = (await this.load()).repositories[parsed.repository]
+    const copy = await this.wholeCopy(spec, parsed.name)
     const listed = state.read ? copy?.skills.find((skill) => skill.name === parsed.name) : undefined
     if (!copy?.dir || !listed) {
       const failure = this.failures.get(parsed.repository)
@@ -2261,7 +2289,7 @@ export class MarketSkillsService {
         await this.keepAdded(skill, (to) => copyFolder(dir, to, files, abort.signal), save)
       } catch (error) {
         // What was downloaded for an install the user stopped goes too.
-        if (abort.signal.aborted && pending) await this.downloads.reset(dir, pending)
+        if (abort.signal.aborted && Array.isArray(pending)) await this.downloads.reset(dir, pending)
         throw error
       } finally {
         if (this.adding.get(dir) === abort) this.adding.delete(dir)
@@ -2392,6 +2420,10 @@ export class MarketSkillsService {
       const under = this.completing.get(dir)
       if (under) return under.task
       if (!files) return
+      if (files === 'damaged') {
+        const failure = this.failures.get(repositoryId(spec))
+        throw new HostError('unavailable', failure ?? `The list of ${name}'s files is damaged`)
+      }
       const abort = new AbortController()
       const id = `${repositoryId(spec)}:${name}`
       const task = this.downloads
@@ -2478,7 +2510,7 @@ export class MarketSkillsService {
       save: async () => {
         // A first install is saved by who asked for it, with the agents they chose.
         const current = this.deps.settings().find((item) => item.id === skill.id)
-        if (current) await save?.({ ...skill, agents: current.agents, on: current.on })
+        if (current) await save?.(servedAs(skill, current))
       },
     })
   }
@@ -2619,6 +2651,33 @@ export class MarketSkillsService {
     return { read: await this.hasCopy(spec, (await this.load()).repositories[id]), stale: false }
   }
 
+  /** The catalog's copy to take a skill from, read again first when the skill's list is damaged. */
+  private async wholeCopy(
+    spec: SkillRepositorySpec,
+    name: string,
+  ): Promise<RepositoryCopy | undefined> {
+    const id = repositoryId(spec)
+    const copy = (await this.load()).repositories[id]
+    if (!copy?.dir) return copy
+    if ((await readPending(path.join(this.catalogDir(spec, copy.dir), name))) !== 'damaged') {
+      return copy
+    }
+    await this.readRepository(spec, true, false)
+    return (await this.load()).repositories[id]
+  }
+
+  /** Whether no list of files in the copy is damaged; one that is leaves a warning. */
+  private async listsWhole(spec: SkillRepositorySpec, copy: RepositoryCopy): Promise<boolean> {
+    for (const { name } of spec.byFolder ? copy.skills : []) {
+      const list = await readPending(path.join(this.catalogDir(spec, copy.dir!), name))
+      if (list !== 'damaged') continue
+      const skill = `${repositoryId(spec)}:${name}`
+      this.deps.log('warn', `The list of files of ${skill} is damaged; reading it again`)
+      return false
+    }
+    return true
+  }
+
   private async hasCopy(spec: SkillRepositorySpec, copy: RepositoryCopy | undefined) {
     if (!copy?.dir) return false
     return (await stat(this.catalogDir(spec, copy.dir)).catch(() => null)) !== null
@@ -2671,7 +2730,11 @@ export class MarketSkillsService {
     const partial = this.catalogDir(spec, `${PARTIAL.slice(1)}${randomUUID()}`)
     try {
       const known =
-        copy?.naming === namingOf(spec) && (await this.hasCopy(spec, copy)) ? copy : null
+        copy?.naming === namingOf(spec) &&
+        (await this.hasCopy(spec, copy)) &&
+        (await this.listsWhole(spec, copy))
+          ? copy
+          : null
       const before = new Map(copy?.skills.map((skill) => [skill.path, skill.name]))
       const answer = await (spec.byFolder
         ? this.readTree(spec, known, before)

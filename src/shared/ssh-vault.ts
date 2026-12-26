@@ -1,6 +1,9 @@
 // Shared types, validation rules, batch CSV parsing, and command safety helpers for Managed SSH
 // Servers. Servers and credentials stay local to each host; secrets never cross to clients.
 
+import { parseIpv6 } from './network-host'
+import { formatPortErrorMessage } from './port-rpc'
+
 export type SshServerTier = 'standard' | 'production'
 export type SshSignInMode = 'ssh_config' | 'credential'
 export type SshServerSource = 'ssh_config' | 'manual'
@@ -458,7 +461,10 @@ export type SshAliasError =
 const ALIAS_ALLOWED_RE = /^[A-Za-z0-9._-]+$/
 const ALIAS_ALLOWED_WITH_SPACE_RE = /^[A-Za-z0-9._\s-]+$/
 const ALIAS_START_RE = /^[A-Za-z0-9]/
-const HOST_RE = /^[A-Za-z0-9._:-]{1,253}$/
+// Hostnames, IPv4 addresses, and ~/.ssh/config Host aliases (which may contain underscores).
+const HOST_NAME_RE = /^[A-Za-z0-9._-]{1,253}$/
+const SSH_IPV6_ZONE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const SSH_ADDRESS_SCHEME_RE = /^[a-z][a-z0-9+.-]*:\/\//i
 // Allow Unicode letters, numbers, combining marks (for scripts such as Devanagari/Thai and NFD
 // accents), and POSIX-safe ._- while rejecting leading '-', whitespace, control/invisible chars,
 // and shell or user@host delimiters.
@@ -519,8 +525,19 @@ export function isValidSshAlias(alias: string): boolean {
   return validateSshAlias(alias) === null
 }
 
+/** Whether a typed SSH address starts with a URL scheme such as `ssh://` or `https://`. */
+export function hasSshAddressScheme(raw: string): boolean {
+  return SSH_ADDRESS_SCHEME_RE.test(raw.trim())
+}
+
 export function isValidSshHost(host: string): boolean {
-  return HOST_RE.test(host) && !host.startsWith('-')
+  if (host.length === 0 || host.length > 253 || host.startsWith('-')) return false
+  if (host.includes(':')) {
+    const pct = host.indexOf('%')
+    if (pct >= 0 && !SSH_IPV6_ZONE_RE.test(host.slice(pct + 1))) return false
+    return parseIpv6(host) !== null
+  }
+  return HOST_NAME_RE.test(host)
 }
 
 export function isValidSshUsername(username: string): boolean {
@@ -626,7 +643,8 @@ export function validateManualSshServerInput(
 
 /** Formats an IPC or validation failure into a clean user-facing error message inside SSH dialogs. */
 export function formatSshDialogError(error: unknown): string {
-  const raw = error instanceof Error ? error.message : String(error ?? '')
+  if (error === null || error === undefined) return ''
+  const raw = formatPortErrorMessage(error)
   const cleaned = raw.replace(ELECTRON_IPC_ERROR_PREFIX_RE, '').trim()
   return cleaned || raw.trim()
 }
@@ -963,59 +981,6 @@ export interface HighRiskMatch {
   label: string
 }
 
-interface HighRiskRule {
-  id: string
-  label: string
-  pattern: RegExp
-}
-
-const HIGH_RISK_RULES: readonly HighRiskRule[] = [
-  {
-    id: 'destructive_rm',
-    label: 'Recursive deletion (rm -rf)',
-    pattern:
-      /(?:^|[;&|]\s*|sudo\s+)rm\s+(?:-[^\s]*[rf][^\s]*\s+)*(?:-[^\s]*[rf][^\s]*\s+)(?:\/(?:$|\s|\*|etc|var|usr|bin|sbin|lib|boot|root|home|opt|srv)\b|~|\$HOME)/i,
-  },
-  {
-    id: 'disk_wipe',
-    label: 'Filesystem format or raw disk write (mkfs/dd/shred/wipefs)',
-    pattern:
-      /(?:^|[;&|]\s*|sudo\s+)(?:mkfs(?:\.[a-z0-9]+)?|wipefs|shred)\b|\bdd\b[^\n]*\bof=\/dev\//i,
-  },
-  {
-    id: 'host_power',
-    label: 'Host reboot or shutdown',
-    pattern:
-      /(?:^|[;&|]\s*|sudo\s+)(?:reboot|shutdown|poweroff|halt|init\s+[06]|systemctl\s+(?:reboot|poweroff|halt))\b/i,
-  },
-  {
-    id: 'firewall_reset',
-    label: 'Firewall flush or disable',
-    pattern:
-      /(?:iptables|ip6tables)\s+[^\n]*(?:-F|--flush|-X)|ufw\s+disable|nft\s+flush\s+ruleset/i,
-  },
-  {
-    id: 'ssh_lockout',
-    label: 'SSH daemon or authorized_keys modification',
-    pattern: /\/etc\/ssh\/|authorized_keys|\b(?:passwd|usermod|visudo|chpasswd)\b/i,
-  },
-  {
-    id: 'remote_pipe_shell',
-    label: 'Unreviewed remote script piped to shell',
-    pattern:
-      /\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|python3?)\b|base64\s+(?:-d|--decode)\s*\|\s*(?:sudo\s+)?(?:sh|bash)/i,
-  },
-]
-
-/** Detects common catastrophic shell patterns to force confirmation even on standard servers. */
-export function detectHighRiskSshCommand(command: string): HighRiskMatch[] {
-  const hits: HighRiskMatch[] = []
-  for (const rule of HIGH_RISK_RULES) {
-    if (rule.pattern.test(command)) hits.push({ id: rule.id, label: rule.label })
-  }
-  return hits
-}
-
 const SECRET_FILE_RE =
   /(?:^|\/)(?:\.env(?:\.[^/]+)?|id_(?:rsa|ed25519|ecdsa|dsa)|[^/]*\.pem|[^/]*\.key|shadow|gshadow|credentials\.json|secrets?\.(?:ya?ml|json|toml))$/i
 
@@ -1300,13 +1265,13 @@ export interface SshAddressParts {
 }
 
 /**
- * Splits `user@host:port`, `ssh://user@host:port`, `host:port`, `[v6]:port` and bare hosts
- * (IPv6 included). Returns null when what is left is no valid host or the port is out of range.
+ * Splits `user@host:port`, `host:port`, `[v6]:port` and bare hosts (IPv6 and `~/.ssh/config`
+ * aliases included). Rejects URL schemes (`ssh://…`, `https://…`), multi-colon non-IPv6 inputs,
+ * option-like hosts, whitespace, and out-of-range ports.
  */
 export function parseSshAddressInput(raw: string): SshAddressParts | null {
   let text = raw.trim()
-  if (!text) return null
-  text = text.replace(/^ssh:\/\//i, '').replace(/\/+$/, '')
+  if (!text || SSH_ADDRESS_SCHEME_RE.test(text)) return null
   // `ssh root@host -p 2222` as copied from a provider's console.
   let flagPort: number | undefined
   const sshCmd = /^ssh\s+(.+)$/i.exec(text)
@@ -1323,7 +1288,7 @@ export function parseSshAddressInput(raw: string): SshAddressParts | null {
     if (rest.length !== 1) return null
     text = rest[0]!
   }
-  if (/\s/.test(text)) return null
+  if (!text || SSH_ADDRESS_SCHEME_RE.test(text) || /\s/.test(text)) return null
 
   let username: string | undefined
   const at = text.lastIndexOf('@')
@@ -1338,6 +1303,8 @@ export function parseSshAddressInput(raw: string): SshAddressParts | null {
   const bracket = /^\[([^\]]+)\](?::(\d+))?$/.exec(text)
   if (bracket) {
     host = bracket[1]!
+    // Brackets are only for IPv6 literals.
+    if (!host.includes(':')) return null
     if (bracket[2] !== undefined) port = Number(bracket[2])
   } else {
     const colons = text.split(':').length - 1

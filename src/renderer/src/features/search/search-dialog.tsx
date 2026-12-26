@@ -12,13 +12,18 @@ import { Dialog as DialogPrimitive } from '@base-ui/react/dialog'
 import {
   Add01Icon,
   Archive03Icon,
+  ArrowDown01Icon,
   ArrowRight01Icon,
+  ArrowUp01Icon,
   BrowserIcon,
   Clock01Icon,
   ComputerIcon,
+  Download04Icon,
   File01Icon,
   FlashIcon,
   FolderOpenIcon,
+  GitBranchIcon,
+  GitCommitIcon,
   InboxDownloadIcon,
   KanbanIcon,
   KeyboardIcon,
@@ -34,12 +39,14 @@ import {
   StarIcon,
   Store01Icon,
   TimeScheduleIcon,
+  Upload04Icon,
   UserStar01Icon,
   RefreshIcon,
 } from '@hugeicons/core-free-icons'
 import type { IconSvgElement } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
 import { newSession, openProjectDialog } from '@renderer/app/actions'
+import { restoreAndOpenProject } from '@renderer/features/sidebar/archive-project-actions'
 import { starFromPalette } from '@renderer/features/github-star/palette'
 import { Icon } from '@renderer/components/affect/app-shell'
 import {
@@ -121,6 +128,7 @@ import {
 import { useConversationHits } from './use-conversation-hits'
 import { usePluginResults } from './use-plugin-results'
 import {
+  useArchivedProjectMatchCount,
   useArchivedSessionMatchCount,
   useConversationEntries,
   useLazyArchivedSessions,
@@ -210,8 +218,18 @@ function runAction(action: SearchAction): void {
     case 'starKettu':
       starFromPalette()
       break
-    // Its entry runs it, for the session it was listed for.
+    // Its entry runs it, for the session or repository it was listed for.
     case 'restartSession':
+    case 'gitCommit':
+    case 'gitCommitAndPush':
+    case 'gitFetch':
+    case 'gitPull':
+    case 'gitPush':
+    case 'gitSwitchBranch':
+    case 'gitNewBranch':
+    case 'gitNextChange':
+    case 'gitPreviousChange':
+    case 'gitInit':
       break
   }
 }
@@ -266,7 +284,8 @@ function openEntry(entry: SearchEntry): void {
       openRoutine(entry.routineId)
       break
     case 'project':
-      newSession(entry.path)
+      if (entry.archived) void restoreAndOpenProject(entry.path, entry.title)
+      else newSession(entry.path)
       break
     case 'section':
       if ('pluginSetting' in entry) {
@@ -425,7 +444,18 @@ function SearchPalette() {
 
   const archivedSessionMatches = useArchivedSessionMatchCount(
     query,
-    !includeArchived && showArchivedToggle && trimmed !== '' && feedback.emptyMode === 'no-results',
+    !includeArchived &&
+      showArchivedToggle &&
+      scope !== 'projects' &&
+      trimmed !== '' &&
+      feedback.emptyMode === 'no-results',
+  )
+  const archivedProjectMatches = useArchivedProjectMatchCount(
+    query,
+    !includeArchived &&
+      (scope === 'all' || scope === 'projects') &&
+      trimmed !== '' &&
+      feedback.emptyMode === 'no-results',
   )
 
   const stale = useMemo<SearchStaleness>(
@@ -472,7 +502,9 @@ function SearchPalette() {
       logo,
       commands: [
         ...group.items.map((entry) => {
-          const command = commandOf(entry, isSearchEntryStale(entry, stale))
+          const disabled =
+            isSearchEntryStale(entry, stale) || (entry.kind === 'action' && entry.disabled === true)
+          const command = commandOf(entry, disabled)
           const parent = entry.kind === 'session' ? parentThatMatched(entry.parent, words) : null
           if (parent === null) return command
           const hint = [t('search.subSessionOf', { title: parent }), entry.meta]
@@ -612,12 +644,21 @@ function SearchPalette() {
           showArchivedToggle &&
           trimmed &&
           (archivedSessionMatches > 0 ||
+            archivedProjectMatches > 0 ||
             scope === 'conversations' ||
             (scope === 'all' && !conversations.short)) && (
             <div className="kettu-search-empty__archived">
-              {archivedSessionMatches > 0 && (
+              {archivedSessionMatches > 0 && archivedProjectMatches > 0 ? (
+                <span>
+                  {t('search.archivedAllMatches', {
+                    count: archivedSessionMatches + archivedProjectMatches,
+                  })}
+                </span>
+              ) : archivedProjectMatches > 0 ? (
+                <span>{t('search.archivedProjectMatches', { count: archivedProjectMatches })}</span>
+              ) : archivedSessionMatches > 0 ? (
                 <span>{t('search.archivedMatches', { count: archivedSessionMatches })}</span>
-              )}
+              ) : null}
               <Button
                 size="xs"
                 variant="outline"
@@ -625,7 +666,12 @@ function SearchPalette() {
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => setIncludeArchived(true)}
               >
-                {t('search.tryIncludeArchived')}
+                {scope === 'projects' ||
+                (archivedProjectMatches > 0 && archivedSessionMatches === 0)
+                  ? t('search.tryIncludeArchivedProjects')
+                  : archivedSessionMatches > 0 && archivedProjectMatches > 0
+                    ? t('search.includeArchived')
+                    : t('search.tryIncludeArchived')}
               </Button>
             </div>
           )}
@@ -784,7 +830,13 @@ function SearchPalette() {
           return
         }
         const entry = byKey.get(id)
-        if (!entry || isSearchEntryStale(entry, stale)) return
+        if (
+          !entry ||
+          isSearchEntryStale(entry, stale) ||
+          (entry.kind === 'action' && entry.disabled === true)
+        ) {
+          return
+        }
         showSearch(false)
         openEntry(entry)
       }}
@@ -811,6 +863,16 @@ const ACTION_ICON: Record<SearchAction, IconSvgElement> = {
   showShortcuts: KeyboardIcon,
   toggleSidebar: SidebarLeftIcon,
   starKettu: StarIcon,
+  gitCommit: GitCommitIcon,
+  gitCommitAndPush: Upload04Icon,
+  gitFetch: RefreshIcon,
+  gitPull: Download04Icon,
+  gitPush: Upload04Icon,
+  gitSwitchBranch: GitBranchIcon,
+  gitNewBranch: Add01Icon,
+  gitNextChange: ArrowDown01Icon,
+  gitPreviousChange: ArrowUp01Icon,
+  gitInit: GitBranchIcon,
 }
 
 const KIND_ICON: Record<ArtifactKind, IconSvgElement> = {

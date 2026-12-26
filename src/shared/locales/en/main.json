@@ -7,6 +7,7 @@
     "hide": "Hide {{name}}",
     "hideOthers": "Hide Others",
     "showAll": "Show All",
+    "restart": "Restart {{name}}",
     "quit": "Quit {{name}}",
     "file": "File",
     "openProject": "Open Project…",
@@ -40,6 +41,23 @@
     "back": "Back",
     "forward": "Forward",
     "showAllHistory": "Show All History",
+    "git": "Git",
+    "gitCommit": "Commit…",
+    "gitCommitAndPush": "Commit and Push…",
+    "gitFetch": "Fetch",
+    "gitPull": "Pull",
+    "gitPullCount_one": "Pull {{count}} Commit",
+    "gitPullCount_other": "Pull {{count}} Commits",
+    "gitPush": "Push",
+    "gitPushCount_one": "Push {{count}} Commit",
+    "gitPushCount_other": "Push {{count}} Commits",
+    "gitPublishBranch": "Publish Branch",
+    "gitPublishRepo": "Publish Repository…",
+    "gitSwitchBranch": "Switch Branch…",
+    "gitNewBranch": "New Branch…",
+    "gitNextChange": "Next Change",
+    "gitPreviousChange": "Previous Change",
+    "gitInit": "Initialize Git",
     "window": "Window",
     "minimize": "Minimize",
     "zoom": "Zoom",
@@ -81,6 +99,7 @@
     "chooseMigrationFolder": "Choose External Tool Folder",
     "chooseMigrationPackage": "Choose Migration Folder or Bot Export (.zip)",
     "chooseEditor": "Choose Editor",
+    "chooseApp": "Choose App",
     "chooseSshKey": "Choose SSH Key File",
     "chooseInboxDir": "Choose File Inbox Folder",
     "chooseScratchRoot": "Choose No-Project Session Folder"
@@ -161,6 +180,7 @@
     "open": "Open {{name}}",
     "newSession": "New session",
     "reloadWindow": "Reload window",
+    "restart": "Restart {{name}}",
     "quit": "Quit {{name}}",
     "remoteAccess": "Remote access",
     "checkForUpdates": "Check for updates…",
@@ -247,6 +267,7 @@
     "ended": "The connection to the host ended"
   },
   "hostAdmin": {
+    "settingsUnread": "Kettu couldn’t read its settings on this computer, so changes can’t be saved. Restart Kettu there to try again.",
     "starting": "Kettu is starting",
     "deviceNeedsName": "A device needs a name",
     "notProgram": "“{{path}}” is not a program that can be run",
@@ -283,9 +304,11 @@
     "resetFailed": "The remote host did not reset",
     "noAdmin": "This host takes no such calls",
     "messageNeedsUpdate": "Nothing was sent: Kettu on {{name}} is too old to keep who a message comes from and what it may do. Update Kettu on {{name}} to {{version}} or later, then try again.",
+    "moveNeedsUpdate": "Update Kettu on {{name}} to {{version}} or later before moving a Bot there. Nothing was changed.",
     "resumeUnsure": "Kettu on {{name}} did not answer when it was asked to go on with this work, and it is too old to say whether it does. Look at the work's session first. Then resume the work, or stop it and run it again to start over. From {{version}} on, Kettu finds this out by itself."
   },
   "island": {
+    "openToAllow": "Open the request in Kettu to allow it",
     "notWaiting": "Not a request that waits",
     "answerPending": "An answer to it is already on its way",
     "notConnected": "Not connected",
@@ -429,11 +452,14 @@
   },
   "daemon": {
     "noTrash": "This computer has no trash that Kettu can use.",
-    "noAccount": "The daemon cannot use an account.",
+    "noAccount": "The daemon cannot use an account: KETTU_ACCOUNT_URL is not valid.",
     "notSignedIn": "The daemon is not signed in to a Kettu account."
   },
   "fileAccess": {
     "openTitle": "Allow Kettu to read this file",
     "openButton": "Allow"
+  },
+  "computer": {
+    "cannotIdentifyApp": "Could not read the app identifier for “{{name}}”, so it was not added. Enter its identifier manually instead."
   }
 }

@@ -1,48 +1,25 @@
-// The publish page's blocks beyond the name, the one line and the README: the categories, the
-// example requests, the license and homepage, and the screenshots. A service that does not keep
-// them yet never gets here; the page leaves these blocks out for it.
+// The parts of a draft beyond its name and one line: the category, the license and the website
+// among its facts, the sentences to try, and what can still be added.
 
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { Alert02Icon, Cancel01Icon, ImageUploadIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import { authorLink } from '@shared/listing-links'
+import { linkText } from '@shared/listing-links'
 import { CATEGORIES } from '@shared/market-categories'
-import {
-  LICENSE_ID,
-  LISTING_EXAMPLES_MAX,
-  LISTING_SCREENSHOTS,
-  MARKET_ICON_TYPES,
-  type ListingScreenshot,
-  type MarketIconType,
-} from '@shared/market-publish'
-import { Icon } from '@renderer/components/affect/app-shell'
-import { Button } from '@renderer/components/affect/button'
-import { Popover, PopoverContent, PopoverTrigger } from '@renderer/components/ui/popover'
-import { sessionLinkProps } from '@renderer/features/session/open-link'
-import { pageGlide } from '@renderer/lib/row-glide'
-import { useHostScope } from '@renderer/stores/host-scope'
-import { Editable, type PublishMode } from './publish-page'
+import { LICENSE_ID, LISTING_EXAMPLES_MAX } from '@shared/market-publish'
+import { cn } from '@renderer/lib/utils'
+import { MarketButton, MarketChoice, MarketPick, Shelf } from './market-ui'
+import { InPlace, type PublishMode } from './publish-page'
+import { LICENSES, licenseName, useCategoryName } from './publish-words'
 
-const glideOptions = pageGlide('.pp-pop__r:not(:disabled)', '[data-on], :focus-visible')
-
-/** A category's name, from the same list Skills groups by. */
-function useCategoryName(): (slug: string) => string {
-  const { t } = useTranslation('marketplace')
-  return (slug) => t(`skills.categories.${slug}`, { defaultValue: slug })
-}
-
-/** The categories of a listing: a menu of Kettu's categories in Edit, the words in Preview. */
-export function CategoryPicker({
-  mode,
+/** Where people find it: one of Kettu's categories, or two where the service keeps two. */
+export function CategoryPick({
   value,
   max,
   open,
   onOpenChange,
   onChange,
 }: {
-  mode: PublishMode
   value: string[]
-  /** One for a service that keeps one category, two for one that keeps two. */
   max: number
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -50,426 +27,320 @@ export function CategoryPicker({
 }) {
   const { t } = useTranslation('marketplace')
   const name = useCategoryName()
-  const words = value.map(name).join(' · ')
-  if (mode === 'preview') return value.length > 0 ? <span>{words}</span> : null
-  const toggle = (slug: string) => {
+  const pick = (slug: string) => {
     if (max === 1) {
       onChange([slug])
       onOpenChange(false)
-      return
-    }
-    if (value.includes(slug)) onChange(value.filter((item) => item !== slug))
+    } else if (value.includes(slug)) onChange(value.filter((item) => item !== slug))
     else if (value.length < max) onChange([...value, slug])
   }
   return (
-    <Popover open={open} onOpenChange={onOpenChange}>
-      <PopoverTrigger
-        render={
-          <button
-            type="button"
-            className="pp-ed pp-cat"
-            data-inline=""
-            data-warn={value.length === 0 || undefined}
-            aria-label={t('publishPage.block.category')}
-          >
-            {value.length > 0 ? words : t('publishPage.category.pick')}
-          </button>
-        }
-      />
-      <PopoverContent align="start" sideOffset={6} className="pp-pop pp-pop--cat">
-        <div className="pp-pop__h">
-          {max > 1 ? t('publishPage.category.titleMany', { max }) : t('publishPage.category.title')}
-        </div>
-        <div
-          ref={glideOptions}
-          role="listbox"
-          aria-multiselectable={max > 1 || undefined}
-          aria-label={t('publishPage.block.category')}
-        >
-          {CATEGORIES.map((slug) => {
-            const on = value.includes(slug)
-            return (
-              <button
-                key={slug}
-                type="button"
-                role="option"
-                aria-selected={on}
-                className="pp-pop__r"
-                data-on={on || undefined}
-                disabled={!on && max > 1 && value.length >= max}
-                onClick={() => toggle(slug)}
-              >
-                <span>{name(slug)}</span>
-              </button>
-            )
-          })}
-        </div>
-      </PopoverContent>
-    </Popover>
-  )
-}
-
-/** Why the service refused the version, beside the block it is about. */
-export function RefusedHere({ reason }: { reason: string }) {
-  const { t } = useTranslation('marketplace')
-  return (
-    <div className="pp-why" role="note">
-      <Icon icon={Alert02Icon} size={16} />
-      <div>
-        <b>{t('publishPage.refused.here')}</b>
-        <span data-selectable="">{reason}</span>
-      </div>
-    </div>
-  )
-}
-
-/** The example requests: chips in Preview, one per line to edit in Edit. */
-export function ExamplesBlock({
-  mode,
-  examples,
-  onChange,
-}: {
-  mode: PublishMode
-  examples: string[]
-  onChange: (next: string[]) => void
-}) {
-  const { t } = useTranslation('marketplace')
-  const [editing, setEditing] = useState(false)
-  const [draft, setDraft] = useState('')
-  if (mode === 'preview') {
-    if (examples.length === 0) return <p className="pp-quiet">{t('publishPage.examples.none')}</p>
-    return (
-      <div className="pp-says">
-        {examples.map((line) => (
-          <span key={line} className="pp-say">
-            {line}
-          </span>
-        ))}
-      </div>
-    )
-  }
-  if (editing) {
-    const lines = draft
-      .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean)
-    const over = lines.length > LISTING_EXAMPLES_MAX
-    return (
-      <div className="pp-ie" data-tall="" data-invalid={over || undefined}>
-        <textarea
-          autoFocus
-          className="pp-ie__tx"
-          rows={4}
-          value={draft}
-          aria-label={t('publishPage.block.examples')}
-          onChange={(event) => setDraft(event.target.value)}
-        />
-        <div className="pp-ie__f">
-          <span>{t('publishPage.examples.hint')}</span>
-          <span className="pp-sp" />
-          <span className="pp-ie__cnt" data-invalid={over || undefined}>
-            {lines.length} / {LISTING_EXAMPLES_MAX}
-          </span>
-          <Button
-            size="sm"
-            variant="primary"
-            disabled={over}
-            onClick={() => {
-              onChange(lines.map((line) => line.slice(0, 240)))
-              setEditing(false)
-            }}
-          >
-            {t('publishPage.confirm')}
-          </Button>
-        </div>
-      </div>
-    )
-  }
-  return (
-    <Editable
-      mode={mode}
-      label={t('publishPage.block.examples')}
-      onEdit={() => {
-        setDraft(examples.join('\n'))
-        setEditing(true)
-      }}
+    <MarketPick
+      className={cn(value.length > 0 && 'mkt-fact-pick')}
+      label={value.length > 0 ? value.map(name).join(' · ') : t('publishPage.category.pick')}
+      menuLabel={
+        max > 1 ? t('publishPage.category.titleMany', { max }) : t('publishPage.block.category')
+      }
+      open={open}
+      onOpenChange={onOpenChange}
     >
-      {examples.length === 0 ? (
-        <p className="pp-ph">{t('publishPage.examples.empty')}</p>
-      ) : (
-        <div className="pp-says">
-          {examples.map((line) => (
-            <span key={line} className="pp-say">
-              {line}
-            </span>
-          ))}
-        </div>
-      )}
-    </Editable>
+      {() =>
+        CATEGORIES.map((slug) => (
+          <MarketChoice
+            key={slug}
+            on={value.includes(slug)}
+            label={name(slug)}
+            disabled={max > 1 && value.length >= max && !value.includes(slug)}
+            onSelect={() => pick(slug)}
+          />
+        ))
+      }
+    </MarketPick>
   )
 }
 
-/** One line of the license and homepage block: its value, or a field to change it in Edit. */
-function LinkLine({
-  mode,
+/** One value among the facts that is written by hand: Enter keeps it, Escape leaves it as it was. */
+function FactField({
   label,
   value,
   placeholder,
   valid,
   invalidText,
-  onChange,
-  tag,
-  show,
+  onDone,
 }: {
-  mode: PublishMode
   label: string
-  value: string | null
+  value: string
   placeholder: string
   valid: (text: string) => boolean
   invalidText: string
-  onChange: (next: string | null) => void
-  tag: ReactNode
-  show: (value: string) => ReactNode
+  /** Null when it was left as it was. */
+  onDone: (next: string | null) => void
 }) {
-  const { t } = useTranslation('marketplace')
-  const [editing, setEditing] = useState(false)
-  const [draft, setDraft] = useState('')
-  const trimmed = draft.trim()
-  const bad = trimmed !== '' && !valid(trimmed)
-  const done = () => {
-    if (bad) return
-    onChange(trimmed === '' ? null : trimmed)
-    setEditing(false)
+  const [text, setText] = useState(value)
+  const ended = useRef(false)
+  const input = useRef<HTMLInputElement>(null)
+  useEffect(() => input.current?.focus(), [])
+  const bad = text.trim() !== '' && !valid(text.trim())
+  const end = (next: string | null) => {
+    if (ended.current) return
+    ended.current = true
+    onDone(next)
   }
   return (
-    <div className="pp-link">
-      <b>{label}</b>
-      {editing && mode === 'edit' ? (
-        <span className="pp-link__edit">
-          <input
-            autoFocus
-            className="pp-name-input pp-link__input"
-            value={draft}
-            placeholder={placeholder}
-            aria-label={label}
-            aria-invalid={bad}
-            onChange={(event) => setDraft(event.target.value)}
-            onBlur={done}
-            onKeyDown={(event) => {
-              if (event.nativeEvent.isComposing || event.keyCode === 229) return
-              if (event.key === 'Enter') done()
-              if (event.key === 'Escape') setEditing(false)
-            }}
-          />
-          {bad && <small className="pp-link__bad">{invalidText}</small>}
-        </span>
-      ) : (
-        <Editable
-          mode={mode}
-          inline
-          label={label}
-          onEdit={() => {
-            setDraft(value ?? '')
-            setEditing(true)
-          }}
-        >
-          {value ? show(value) : <span className="pp-ph">{t('publishPage.links.none')}</span>}
-        </Editable>
-      )}
-      {!editing && mode === 'edit' && value && tag}
-    </div>
-  )
-}
-
-/** The license and the homepage. */
-export function LinksBlock({
-  mode,
-  license,
-  homepage,
-  onLicense,
-  onHomepage,
-  tags,
-}: {
-  mode: PublishMode
-  license: string | null
-  homepage: string | null
-  onLicense: (next: string | null) => void
-  onHomepage: (next: string | null) => void
-  /** What says where each came from. */
-  tags: Record<'license' | 'homepage', ReactNode>
-}) {
-  const { t } = useTranslation('marketplace')
-  return (
-    <div className="pp-links">
-      <LinkLine
-        mode={mode}
-        label={t('publishPage.links.license')}
-        value={license}
-        placeholder="MIT"
-        valid={(text) => LICENSE_ID.test(text)}
-        invalidText={t('publishPage.links.badLicense')}
-        onChange={onLicense}
-        tag={tags.license}
-        show={(value) => <span>{value}</span>}
-      />
-      <LinkLine
-        mode={mode}
-        label={t('publishPage.links.homepage')}
-        value={homepage}
-        placeholder="https://"
-        valid={(text) => /^https:\/\/\S+$/.test(text) && text.length <= 2048}
-        invalidText={t('publishPage.links.badHomepage')}
-        onChange={onHomepage}
-        tag={tags.homepage}
-        show={(value) => {
-          const href = authorLink(value)
-          return href ? (
-            <a {...sessionLinkProps(href, null)} data-selectable="">
-              {href}
-            </a>
-          ) : (
-            <span data-selectable="">{value}</span>
-          )
+    <span className="mkt-fact-in" data-invalid={bad || undefined}>
+      <input
+        ref={input}
+        value={text}
+        placeholder={placeholder}
+        aria-label={label}
+        aria-invalid={bad || undefined}
+        spellCheck={false}
+        onChange={(event) => setText(event.target.value)}
+        onBlur={() => end(bad ? null : text.trim())}
+        onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return
+          if (event.key === 'Escape') end(null)
+          else if (event.key === 'Enter' && !bad) end(text.trim())
         }}
       />
-    </div>
+      {bad && <small role="alert">{invalidText}</small>}
+    </span>
   )
 }
 
-/** A listing's screenshot as a checked data URL, fetched once through the host. */
-function useScreenshot({ url: at, sha256, type }: ListingScreenshot): string | null {
-  const { request } = useHostScope()
-  const [url, setUrl] = useState<string | null>(null)
-  useEffect(() => {
-    let live = true
-    request('market.screenshot', { shot: { url: at, sha256, type } }).then(
-      (data) => {
-        if (live) setUrl(data)
-      },
-      () => {},
+/** What others may do with it; it stands out until one is picked. */
+export function LicensePick({
+  value,
+  needed,
+  open,
+  onOpenChange,
+  onChange,
+}: {
+  value: string | null
+  /** Whether it cannot be published without one. */
+  needed: boolean
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  onChange: (next: string | null) => void
+}) {
+  const { t } = useTranslation('marketplace')
+  const [writing, setWriting] = useState(false)
+  if (writing) {
+    return (
+      <FactField
+        label={t('market.facts.license')}
+        value={value ?? ''}
+        placeholder="GPL-3.0-only"
+        valid={(text) => LICENSE_ID.test(text)}
+        invalidText={t('publishPage.links.badLicense')}
+        onDone={(next) => {
+          setWriting(false)
+          if (next !== null) onChange(next === '' ? null : next)
+        }}
+      />
     )
-    return () => {
-      live = false
-    }
-  }, [request, at, sha256, type])
-  return url
-}
-
-function Shot({
-  shot,
-  mode,
-  onRemove,
-}: {
-  shot: ListingScreenshot
-  mode: PublishMode
-  onRemove: (() => void) | null
-}) {
-  const { t } = useTranslation('marketplace')
-  const url = useScreenshot(shot)
-  return (
-    <figure className="pp-shot">
-      {url ? <img src={url} alt="" draggable={false} /> : <span className="pp-shot__wait" />}
-      {mode === 'edit' && onRemove && (
-        <button
-          type="button"
-          className="pp-shot__x"
-          aria-label={t('publishPage.shots.remove')}
-          onClick={onRemove}
-        >
-          <Icon icon={Cancel01Icon} size={12} />
-        </button>
-      )}
-    </figure>
-  )
-}
-
-/**
- * The screenshots: a listing's own, which can be added to and removed at once, or the ones a
- * folder names, which go up with its first version.
- */
-export function ScreenshotsBlock({
-  mode,
-  shots,
-  folderShots,
-  uploading,
-  onUpload,
-  onRemove,
-}: {
-  mode: PublishMode
-  /** The listing's screenshots; null before it exists. */
-  shots: ListingScreenshot[] | null
-  /** What the folder names, for a first publish. */
-  folderShots: string[]
-  uploading: boolean
-  onUpload: ((type: MarketIconType, data: string) => void) | null
-  onRemove: ((sha256: string) => void) | null
-}) {
-  const { t } = useTranslation('marketplace')
-  const input = useRef<HTMLInputElement>(null)
-  const [tooBig, setTooBig] = useState(false)
-  const count = shots?.length ?? folderShots.length
-  const pick = (file: File) => {
-    const type = MARKET_ICON_TYPES.find((each) => each === file.type)
-    if (!type || file.size > LISTING_SCREENSHOTS.bytes) {
-      setTooBig(true)
-      return
-    }
-    setTooBig(false)
-    const reader = new FileReader()
-    reader.onload = () => {
-      const text = typeof reader.result === 'string' ? reader.result : ''
-      const data = text.slice(text.indexOf(',') + 1)
-      if (data) onUpload?.(type, data)
-    }
-    reader.readAsDataURL(file)
   }
-  if (count === 0 && mode === 'preview') {
-    return <p className="pp-quiet">{t('publishPage.shots.none')}</p>
-  }
+  const own = value !== null && !LICENSES.some((each) => each.id === value)
   return (
-    <div className="pp-shots">
-      {shots
-        ? shots.map((shot) => (
-            <Shot
-              key={shot.sha256}
-              shot={shot}
-              mode={mode}
-              onRemove={onRemove ? () => onRemove(shot.sha256) : null}
-            />
-          ))
-        : folderShots.map((path) => (
-            <figure key={path} className="pp-shot" data-file="">
-              <span data-selectable="">{path}</span>
-            </figure>
-          ))}
-      {mode === 'edit' && onUpload && count < LISTING_SCREENSHOTS.max && (
+    <MarketPick
+      className={cn((value !== null || !needed) && 'mkt-fact-pick')}
+      label={value !== null ? licenseName(value) : t('market.publish.license')}
+      menuLabel={t('market.facts.license')}
+      open={open}
+      onOpenChange={onOpenChange}
+    >
+      {(close) => (
         <>
-          <Button
-            size="sm"
-            variant="secondary"
-            loading={uploading}
-            icon={<Icon icon={ImageUploadIcon} size={14} />}
-            onClick={() => input.current?.click()}
-          >
-            {t('publishPage.shots.add')}
-          </Button>
-          <input
-            ref={input}
-            type="file"
-            hidden
-            accept={MARKET_ICON_TYPES.join(',')}
-            onChange={(event) => {
-              const file = event.target.files?.[0]
-              event.target.value = ''
-              if (file) pick(file)
+          {(own ? [...LICENSES, { id: value, name: value }] : LICENSES).map((each) => (
+            <MarketChoice
+              key={each.id}
+              on={each.id === value}
+              label={each.name}
+              onSelect={() => {
+                close()
+                onChange(each.id)
+              }}
+            />
+          ))}
+          <div className="mx-menu__sep" role="separator" />
+          <MarketChoice
+            label={t('market.draft.otherLicense')}
+            onSelect={() => {
+              close()
+              setWriting(true)
             }}
           />
+          {value !== null && !needed && (
+            <MarketChoice
+              label={t('market.draft.noLicense')}
+              onSelect={() => {
+                close()
+                onChange(null)
+              }}
+            />
+          )}
         </>
       )}
-      {mode === 'edit' && !shots && folderShots.length === 0 && (
-        <p className="pp-ph">{t('publishPage.shots.fromFolder')}</p>
+    </MarketPick>
+  )
+}
+
+/** The website among the facts, written there. */
+export function WebsiteFact({
+  value,
+  writing,
+  onWriting,
+  onChange,
+}: {
+  value: string | null
+  writing: boolean
+  onWriting: (on: boolean) => void
+  onChange: (next: string | null) => void
+}) {
+  const { t } = useTranslation('marketplace')
+  if (!writing) {
+    return (
+      <button type="button" className="mkt-fact-go" onClick={() => onWriting(true)}>
+        {value ? linkText(value) : t('publishPage.links.none')}
+      </button>
+    )
+  }
+  return (
+    <FactField
+      label={t('market.facts.website')}
+      value={value ?? ''}
+      placeholder="https://"
+      valid={(text) => /^https:\/\/\S+$/.test(text) && text.length <= 2048}
+      invalidText={t('publishPage.links.badHomepage')}
+      onDone={(next) => {
+        onWriting(false)
+        if (next !== null) onChange(next === '' ? null : next)
+      }}
+    />
+  )
+}
+
+/** The most one sentence may be long. */
+const EXAMPLE_CHARS = 240
+
+/** The sentences to try, each written in its own row; one left empty is taken out. */
+export function ExamplesShelf({
+  mode,
+  examples,
+  tag,
+  at,
+  onAt,
+  onChange,
+}: {
+  mode: PublishMode
+  examples: string[]
+  /** Where they came from, while they are as they came. */
+  tag?: ReactNode
+  /** The row being written; one past the last is a new one. */
+  at: number | null
+  onAt: (at: number | null) => void
+  onChange: (next: string[]) => void
+}) {
+  const { t } = useTranslation('marketplace')
+  const [text, setText] = useState('')
+  const open = (index: number) => {
+    onAt(index)
+    setText(examples[index] ?? '')
+  }
+  const done = () => {
+    if (at === null) return
+    onAt(null)
+    setText('')
+    const said = text.trim().slice(0, EXAMPLE_CHARS)
+    if (said === (examples[at] ?? '')) return
+    const next = examples.toSpliced(at, 1, ...(said ? [said] : []))
+    onChange(next.slice(0, LISTING_EXAMPLES_MAX))
+  }
+  const adding = at === examples.length
+  if (examples.length === 0 && !adding) return null
+  const rows = adding ? [...examples, ''] : examples
+  return (
+    <Shelf
+      title={t('market.item.tryAsking')}
+      end={
+        mode === 'edit' && (
+          <span className="mkt-shelf__end">
+            {tag}
+            {examples.length < LISTING_EXAMPLES_MAX && (
+              <MarketButton look="quiet" onClick={() => open(examples.length)}>
+                {t('market.draft.addExample')}
+              </MarketButton>
+            )}
+          </span>
+        )
+      }
+    >
+      <div className="mkt-ex">
+        {rows.map((example, index) => (
+          <div key={index}>
+            <span>
+              <InPlace
+                mode={mode}
+                editing={at === index}
+                label={t('market.draft.exampleNth', { n: index + 1 })}
+                value={text}
+                onOpen={() => open(index)}
+                onChange={(next) => setText(next.slice(0, EXAMPLE_CHARS))}
+                onDone={done}
+                onCancel={() => {
+                  onAt(null)
+                  setText('')
+                }}
+              >
+                {example}
+              </InPlace>
+            </span>
+          </div>
+        ))}
+      </div>
+    </Shelf>
+  )
+}
+
+/** Something the page can still have; what an agent can write as well offers that beside it. */
+export interface MoreItem {
+  label: string
+  run: () => void
+  byAgent?: () => void
+}
+
+/** What the page can still have, in one quiet line under everything it has. */
+export function AddMore({
+  items,
+  busy,
+}: {
+  items: readonly (MoreItem | null | false)[]
+  /** An agent is writing. */
+  busy: boolean
+}) {
+  const { t } = useTranslation('marketplace')
+  const shown = items.filter((item): item is MoreItem => Boolean(item))
+  const written = shown.find((item) => item.byAgent)
+  if (shown.length === 0) return null
+  return (
+    <div className="mkt-more">
+      <span>{t('market.draft.canAdd')}</span>
+      {shown.map((item) => (
+        <MarketButton key={item.label} look="quiet" onClick={item.run}>
+          {item.label}
+        </MarketButton>
+      ))}
+      {written && (
+        <MarketButton look="quiet" busy={busy} onClick={written.byAgent}>
+          {t('market.draft.agentDescribes')}
+        </MarketButton>
       )}
-      {tooBig && <p className="pp-link__bad">{t('publishPage.shots.bad')}</p>}
     </div>
   )
+}
+
+/** Beside the part of the page a review was about. */
+export function RefusedHere() {
+  const { t } = useTranslation('marketplace')
+  return <p className="mkt-refused">{t('publishPage.refused.here')}</p>
 }

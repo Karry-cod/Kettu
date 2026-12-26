@@ -34,7 +34,8 @@ import {
 } from '@renderer/stores/bots'
 import { awayHosts, sidebarHosts } from '@renderer/stores/hosts'
 import { useSessionsStore, visibleOrder } from '@renderer/stores/sessions'
-import { toggleSideChatFocus } from '@renderer/stores/side-chat'
+import { toggleSide } from '@renderer/features/side-window/side-actions'
+import { hasSideChats, useSidesStore } from '@renderer/stores/sides'
 import { useThreadsStore } from '@renderer/stores/threads'
 import { useTasksStore } from '@renderer/stores/tasks'
 import { useSettingsStore } from '@renderer/stores/settings'
@@ -67,7 +68,7 @@ import { toggleAlwaysOnTop } from './always-on-top'
 import { closeCurrent } from './close'
 import { emitAppEvent } from './events'
 import { back, forward, historyKey, navigateHistory, toggleHistory } from './history'
-import { usedPane } from './used-pane'
+import { sidePanelUsed, usedPane } from './used-pane'
 import { attachWheelZoom } from './wheel-zoom'
 
 /**
@@ -141,7 +142,7 @@ function isTextFormControl(target: EventTarget | null): boolean {
 function collectFocusContext(
   target: EventTarget | null,
   activeElement: Element | null,
-): { focus: ShortcutFocusContext; terminalHost: Element | null; inSideChat: boolean } {
+): { focus: ShortcutFocusContext; terminalHost: Element | null } {
   const terminalHost =
     closestElement(activeElement, '[data-terminal]') ?? closestElement(target, '[data-terminal]')
   const inTerminal =
@@ -150,19 +151,15 @@ function collectFocusContext(
     closestMatch(target, '[data-bottom-terminal]')
   const inCodeEditor =
     closestMatch(target, '[data-code-editor]') || closestMatch(activeElement, '[data-code-editor]')
-  const inSideChat = closestMatch(activeElement, '[data-side-chat-input]')
-  // The side chat's input is a composer too, and lets the same shortcuts through.
   const inComposer =
     !inCodeEditor &&
-    (inSideChat ||
-      closestMatch(target, '.cm-content, .cm-editor') ||
+    (closestMatch(target, '.cm-content, .cm-editor') ||
       closestMatch(activeElement, '.cm-content, .cm-editor'))
   const inTextInput =
     !inCodeEditor && !inComposer && (isTextFormControl(target) || isTextFormControl(activeElement))
 
   return {
     terminalHost,
-    inSideChat,
     focus: {
       recording: isShortcutRecordingActive(),
       inTerminal,
@@ -266,7 +263,7 @@ export function useKeyboardShortcuts(): void {
         if (keepHistoryKey(event, platform)) event.preventDefault()
         return
       }
-      const { focus, terminalHost, inSideChat } = collectFocusContext(
+      const { focus, terminalHost } = collectFocusContext(
         eventOriginTarget(event),
         // While a browser page has the keyboard, the window's active element is only where the
         // focus was before, such as a terminal. macOS lets the menu's keys through a terminal.
@@ -534,13 +531,11 @@ export function useKeyboardShortcuts(): void {
         return run(event, () => emitAppEvent({ kind: 'focus-composer' }))
       }
 
-      // 12. 可自定义：侧聊开关 / 聚焦。
+      // 12. 可自定义：侧聊小窗开关。
       if (matchCustom('sideChat') && view.main.kind === 'session' && !view.settings.open) {
         const { sessionId } = view.main
-        const origin = useSessionsStore.getState().byId[sessionId]?.origin
-        if (origin !== undefined && origin !== 'subagent') {
-          const inside = !!(document.activeElement as HTMLElement | null)?.closest('.kc-rail')
-          return run(event, () => toggleSideChatFocus(sessionId, inside))
+        if (hasSideChats(useSessionsStore.getState().byId[sessionId])) {
+          return run(event, () => toggleSide(sessionId))
         }
       }
 
@@ -562,7 +557,7 @@ export function useKeyboardShortcuts(): void {
           inTerminal: focus.inTerminal,
           inCodeEditor: focus.inCodeEditor,
           // It would put away the session's draft, not the question being typed.
-          inTextInput: focus.inTextInput || inSideChat,
+          inTextInput: focus.inTextInput || useSidesStore.getState().active !== null,
           settingsOpen: view.settings.open,
           layerOpen: layerOpen(),
           composerVisible: sessionsShown(view.main) || view.main.kind === 'bot',
@@ -665,6 +660,11 @@ export function useKeyboardShortcuts(): void {
         const terminalId = terminalHost.getAttribute('data-terminal') || undefined
         return run(event, () => emitAppEvent({ kind: 'find-in-terminal', terminalId }))
       }
+      // Finding in a long text of a code block, by the focus in the block, or in the side panel.
+      if (key === 'f' && !event.shiftKey && !editing && !inTerminal && !view.settings.open) {
+        const target = longCodeInUse(event.target)
+        if (target) return run(event, () => emitAppEvent({ kind: 'find-in-code', target }))
+      }
       // Finding in the built-in browser when the browser panel was used last or holds focus.
       if (
         key === 'f' &&
@@ -676,6 +676,31 @@ export function useKeyboardShortcuts(): void {
         (inBrowser || usedPane()?.kind === 'browser')
       ) {
         return run(event, () => emitAppEvent({ kind: 'find-in-browser' }))
+      }
+      // Finding in an active Git diff tab (in the side panel, maximized, or Bot diff dialog).
+      if (
+        key === 'f' &&
+        !event.shiftKey &&
+        !editing &&
+        !inTerminal &&
+        !inBrowser &&
+        !view.settings.open
+      ) {
+        const focusedDiff =
+          closestElement(event.target, '[data-diff-tab]') ??
+          closestElement(document.activeElement, '[data-diff-tab]')
+        const diffTab =
+          focusedDiff instanceof HTMLElement &&
+          !focusedDiff.closest('[inert]') &&
+          focusedDiff.checkVisibility({ visibilityProperty: true })
+            ? focusedDiff
+            : !layerOpen() && sidePanelUsed()
+              ? visibleDiffTab()
+              : null
+        const target = diffTab?.dataset.diffFindTarget ?? ''
+        if (target !== '') {
+          return run(event, () => emitAppEvent({ kind: 'find-in-diff', target }))
+        }
       }
       // Finding in the Files pane's Markdown preview when Files holds focus or was used last.
       // Edit mode (`editing`) stays untouched so CodeMirror handles its own search panel.
@@ -918,6 +943,19 @@ function zoomBy(step: ZoomStep): void {
   )
 }
 
+/** The long text Mod+F finds in: the focused block's, else the whole request the side panel shows. */
+function longCodeInUse(target: EventTarget | null): string | null {
+  const block =
+    closestElement(target, '[data-block-frame]') ??
+    closestElement(document.activeElement, '[data-block-frame]')
+  const code =
+    block?.querySelector<HTMLElement>('[data-long-code]') ??
+    (sidePanelUsed() && !layerOpen()
+      ? document.querySelector<HTMLElement>('[data-side-panel] .kr-raw [data-long-code]')
+      : null)
+  return code?.dataset.longCode ?? null
+}
+
 function closestElement(target: EventTarget | null, selector: string): Element | null {
   const el = target as { closest?: (s: string) => Element | null } | null
   return typeof el?.closest === 'function' ? el.closest(selector) : null
@@ -941,6 +979,15 @@ function visibleFilesPanel(projectPath: string): HTMLElement | null {
 
 function visibleMarkdownReader(filesPanel: Element): HTMLElement | null {
   for (const el of filesPanel.querySelectorAll<HTMLElement>('[data-markdown-reader]')) {
+    if (!el.closest('[inert]') && el.checkVisibility({ visibilityProperty: true })) return el
+  }
+  return null
+}
+
+function visibleDiffTab(): HTMLElement | null {
+  for (const el of document.querySelectorAll<HTMLElement>(
+    '[data-side-panel] [data-diff-tab][data-diff-find-target]',
+  )) {
     if (!el.closest('[inert]') && el.checkVisibility({ visibilityProperty: true })) return el
   }
   return null

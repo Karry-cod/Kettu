@@ -48,9 +48,11 @@
     "askAgent": "Ask {{agent}}",
     "askGeneric": "Ask the agent",
     "paste": "Paste",
+    "pasteFailed": "Could not paste into the terminal",
     "find": "Find",
     "selectAll": "Select all",
     "clear": "Clear",
+    "reconnecting": "Reconnecting…",
     "stopped": "Terminal stopped unexpectedly",
     "exited": "Exited with code {{code}}",
     "restart": "Restart"

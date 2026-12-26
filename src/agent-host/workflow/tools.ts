@@ -10,8 +10,10 @@ import {
   DELIVERABLE_TITLE_CHARS,
   DELIVERABLE_URL_CHARS,
   MAX_STEP_DELIVERABLES,
+  MAX_TASK_STEPS,
   PICK_REASON_CHARS,
   REPORT_NOTE_CHARS,
+  QUESTION_CHARS,
   WORKFLOW_FILE_BYTES,
   TASK_TEXT_CHARS,
   TASK_TITLE_CHARS,
@@ -55,6 +57,7 @@ import {
 import type { WorkflowLibrary } from './library'
 import type { PickInput } from './picks'
 import { SuggestionRefused, type WorkflowSuggestions } from './suggestions'
+import { questionOf, WAIT_FIELD } from './ask-user'
 import { PICK_TOOL, REPORT_TOOL } from './prompts'
 
 export const LIST_WORKFLOWS_TOOL = 'list_workflows'
@@ -307,7 +310,8 @@ export const WORKFLOW_TOOLS: Tool[] = [
     description:
       'Reports that your workflow step is done, with one of its outcomes and what it hands in. Kettu ' +
       'checks the report and refuses it with what to fix; when it is accepted, Kettu moves the ' +
-      'task. When the result asks you to pick who does the next steps, call pick_step_agents.',
+      'task. When the result asks you to pick who does the next steps, call pick_step_agents. When ' +
+      'you cannot go on without the user, pass only waiting_for_user and end your turn.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -315,6 +319,13 @@ export const WORKFLOW_TOOLS: Tool[] = [
           type: 'string',
           maxLength: OUTCOME_CHARS,
           description: "One of the step's outcomes, as your first message lists them.",
+        },
+        [WAIT_FIELD]: {
+          type: 'string',
+          maxLength: QUESTION_CHARS,
+          description:
+            'In place of a report: what you ask the user, such as to approve an action. The step ' +
+            'stays open until they reply in this session.',
         },
         note: { type: 'string', maxLength: REPORT_NOTE_CHARS },
         artifact_id: {
@@ -472,6 +483,8 @@ export interface WorkflowToolsDeps {
   tasks?: {
     list(): TaskSummary[]
     get(taskId: string): TaskView
+    /** Settles any overdue duration circuit breakers before reading task snapshots. */
+    syncBreakers?(): Promise<void>
     /**
      * Authoritative caller isolation check for workflow tasks. When omitted, defaults to tasks
      * originated from `caller.sessionId` or matching `caller.project`.
@@ -759,11 +772,16 @@ function formatPersonClause(steps: readonly string[]): string {
 }
 
 function formatAcceptedNext(
-  prefix: 'Report accepted.' | 'Picked.',
+  prefix: 'Report accepted.' | 'Picked.' | 'Asked.',
   next: CheckNext,
   facts: ReportResult['facts'] = null,
 ): string {
   switch (next.kind) {
+    case 'user':
+      return (
+        `${prefix} Kettu shows the user your question. End your turn now: this step stays open, ` +
+        'and their reply comes here as your next message.'
+      )
     case 'pick':
       return prefix === 'Picked.'
         ? `Picked. Still to pick: ${next.steps.join(', ')}.`
@@ -1105,7 +1123,10 @@ export class WorkflowTools {
       Partial<Omit<WorkflowStep, 'id' | 'name' | 'by' | 'youReview'>>
     type InspectableWorkflow = Pick<Workflow, 'name' | 'description' | 'when' | 'locales'> &
       Partial<
-        Pick<Workflow, 'shortName' | 'sendBackLimit' | 'maxRounds' | 'maxDurationMinutes'>
+        Pick<
+          Workflow,
+          'shortName' | 'sendBackLimit' | 'parallel' | 'maxRounds' | 'maxDurationMinutes'
+        >
       > & {
         steps: InspectableStep[]
       }
@@ -1172,6 +1193,7 @@ export class WorkflowTools {
         ...(params.version !== undefined ? { version: params.version } : {}),
         limits: {
           send_back: workflow.sendBackLimit ?? null,
+          parallel: workflow.parallel ?? MAX_TASK_STEPS,
           max_rounds: workflow.maxRounds ?? null,
           max_duration_minutes: workflow.maxDurationMinutes ?? null,
         },
@@ -1275,6 +1297,7 @@ export class WorkflowTools {
         'Workflow task inspection is unavailable in this session.',
       )
     }
+    await this.deps.tasks.syncBreakers?.()
     const o = objectOf(input ?? {}, ['status', 'workflow_id', 'include_archived', 'limit'])
     let statusFilter: TaskStatusFilter = 'all'
     if (o.status !== undefined && o.status !== null) {
@@ -1440,6 +1463,7 @@ export class WorkflowTools {
         'Workflow task inspection is unavailable in this session.',
       )
     }
+    await this.deps.tasks.syncBreakers?.()
     const o = objectOf(input, ['task_id'])
     const taskId = text(o, 'task_id', ID_CHARS, true)!.trim()
     let view: TaskView
@@ -1561,6 +1585,7 @@ export class WorkflowTools {
       queued_rounds: queuedRounds,
       waiting_steps: waitingSteps,
       needs: view.needs,
+      ...(view.circuitBreaker ? { circuit_breaker: view.circuitBreaker } : {}),
       deliverables: view.deliverables ?? [],
       related_active_tasks: relatedActiveTasks,
     }
@@ -1569,7 +1594,7 @@ export class WorkflowTools {
       ? `${taskDetail.permission.effective} (${taskDetail.permission.source})`
       : 'inherit'
     const lines = [
-      `Task "${view.title}" (id: ${view.id}, workflow: ${view.workflowName} [${view.workflowId}], status: ${view.status}, permission: ${permLabel})`,
+      `Task "${view.title}" (id: ${view.id}, workflow: ${view.workflowName} [${view.workflowId}], status: ${view.status}${view.needsYou && !view.running ? ', stopped until the user acts' : ''}, permission: ${permLabel})`,
       'Steps:',
       ...steps.map((step) => {
         const meta = [
@@ -1586,6 +1611,11 @@ export class WorkflowTools {
         return `- ${step.name} (${step.id}: ${meta.join(', ')})`
       }),
     ]
+    if (view.circuitBreaker?.tripped) {
+      lines.push(
+        `Circuit breaker tripped: ${view.circuitBreaker.tripped.kind} (limit: ${view.circuitBreaker.tripped.limit}).`,
+      )
+    }
     if (queuedRounds.length > 0 || waitingSteps.length > 0) {
       lines.push(
         `Queued/waiting: ${queuedRounds.length} queued round(s), ${waitingSteps.length} waiting step(s).`,
@@ -1725,12 +1755,20 @@ export class WorkflowTools {
         'report_step was cancelled before execution started.',
       )
     }
-    const o = objectOf(input ?? {}, ['outcome', 'note', 'artifact_id', 'deliverables'])
+    const o = objectOf(input ?? {}, ['outcome', 'note', 'artifact_id', 'deliverables', WAIT_FIELD])
+    const question = questionOf(text(o, WAIT_FIELD, QUESTION_CHARS, false))
+    if (question !== null && Object.keys(o).some((key) => key !== WAIT_FIELD && o[key] != null)) {
+      throw new WorkflowToolError(
+        'invalid',
+        `Pass ${WAIT_FIELD} alone: a step that waits for the user is not reported yet.`,
+      )
+    }
     const report: ReportInput = {
       outcome: text(o, 'outcome', OUTCOME_CHARS, false),
       note: text(o, 'note', REPORT_NOTE_CHARS, false),
       artifactId: text(o, 'artifact_id', ID_CHARS, false),
       deliverables: deliverablesOf(o.deliverables),
+      ...(question === null ? {} : { question }),
     }
     const reportOptions: ReportOptions = {
       ...(options?.signal ? { signal: options.signal } : {}),
@@ -1758,7 +1796,14 @@ export class WorkflowTools {
         true,
       )
     }
-    return result(formatAcceptedNext('Report accepted.', answer.next, answer.facts), structured)
+    return result(
+      formatAcceptedNext(
+        question === null ? 'Report accepted.' : 'Asked.',
+        answer.next,
+        answer.facts,
+      ),
+      structured,
+    )
   }
 
   private async pick(sessionId: string, input: unknown): Promise<CallToolResult> {

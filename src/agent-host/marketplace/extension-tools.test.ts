@@ -2,7 +2,7 @@ import { gateFor, type AccessTier } from '../permission-gates'
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentStatus } from '@shared/agent-host'
 import type { HostThemeSummary } from '@shared/host-control'
-import type { CommunityDirectory, CommunityListing } from '@shared/market-community'
+import type { CommunityDirectory, CommunityItem, CommunityListing } from '@shared/market-community'
 import type { MarketListing } from '@shared/market-publish'
 import type { BuiltinSkillInfo, CatalogSkill, MarketSkill } from '@shared/marketplace'
 import type { InstalledKettuPlugin, PluginContents, PluginPlan } from '@shared/plugins'
@@ -126,6 +126,7 @@ function createHarness(
     directory?: CommunityDirectory
     skillCatalog?: CatalogSkill[]
     inspectPlan?: (source: PluginPlan['source']) => PluginPlan
+    previewLocalSkill?: ExtensionToolsDeps['previewLocalSkill']
     decision?: ExtensionAnswer['decision']
     agents?: AgentStatus[]
   } = {},
@@ -230,24 +231,26 @@ function createHarness(
     listSkills: () => skills.map((s) => ({ ...s })),
     builtinSkills: () => options.builtinSkills ?? [],
     disabledBuiltinSkills: () => [...disabledBuiltin],
-    previewLocalSkill: async (folder) => ({
-      path: folder,
-      name: 'local-helper',
-      description: 'Local helper skill',
-      license: null,
-      allowedTools: ['Bash'],
-      skillMd: '# local-helper',
-      files: [{ path: 'SKILL.md', size: 14 }],
-      conflict: skills.find((s) => s.name === 'local-helper')
-        ? {
-            id: skills.find((s) => s.name === 'local-helper')!.id,
-            name: 'local-helper',
-            origin: '/existing',
-            description: 'Existing',
-            skillMd: '',
-          }
-        : null,
-    }),
+    previewLocalSkill:
+      options.previewLocalSkill ??
+      (async (folder) => ({
+        path: folder,
+        name: 'local-helper',
+        description: 'Local helper skill',
+        license: null,
+        allowedTools: ['Bash'],
+        skillMd: '# local-helper',
+        files: [{ path: 'SKILL.md', size: 14 }],
+        conflict: skills.find((s) => s.name === 'local-helper')
+          ? {
+              id: skills.find((s) => s.name === 'local-helper')!.id,
+              name: 'local-helper',
+              origin: '/existing',
+              description: 'Existing',
+              skillMd: '',
+            }
+          : null,
+      })),
     releaseLocalSkill: async () => {},
     addSkill: async (source) => {
       if (source.kind === 'catalog') {
@@ -488,6 +491,65 @@ describe('ExtensionTools: search_marketplace & list_extensions', () => {
     })
     const mcp = sc2.items.find((i) => i.kind === 'mcp')
     expect(mcp?.note).toContain('add_mcp_server')
+  })
+
+  it('tells what a Marketplace plugin says it runs, and never guesses content only', async () => {
+    const said: [string, Partial<CommunityItem>, string][] = [
+      ['script in adds', { adds: [{ label: 'script', items: [] }] }, 'sandbox-script'],
+      ['tier 2', { runtimeTier: 2 }, 'sandbox-script'],
+      [
+        'script beside servers',
+        { adds: ['servers', 'script'].map((label) => ({ label, items: ['x'] })) },
+        'sandbox-script',
+      ],
+      [
+        'script despite tier 1',
+        { runtimeTier: 1, adds: [{ label: 'script', items: ['network'] }] },
+        'sandbox-script',
+      ],
+      [
+        'native in adds',
+        { adds: ['script', 'native'].map((label) => ({ label, items: ['darwin arm64'] })) },
+        'native-tier3',
+      ],
+      ['tier 3', { runtimeTier: 3 }, 'native-tier3'],
+      ['servers', { adds: [{ label: 'servers', items: ['notes'] }] }, 'includes-mcp'],
+      ['tier 1', { runtimeTier: 1 }, 'content-only'],
+      ['nothing', {}, 'unknown'],
+      ['skills alone', { adds: [{ label: 'skills', items: ['pdf'] }] }, 'unknown'],
+    ]
+    const h = createHarness({
+      directory: {
+        signedIn: false,
+        items: said.map(([name, says], index) => ({
+          id: `abcdefgh2${index}`,
+          handle: 'made-up',
+          slug: `plugin-${index}`,
+          name,
+          kind: 'agent-plugin',
+          description: 'Made up',
+          visibility: 'public',
+          official: false,
+          version: '1.0.0',
+          installs: 1,
+          updatedAt: '2026-12-14T00:00:00Z',
+          ...says,
+        })),
+        next: null,
+        yours: [],
+        error: null,
+      },
+    })
+    const res = await h.tools.call(CALLER, SEARCH_MARKETPLACE, { kind: 'plugin', limit: 30 })
+    const { items } = res.structuredContent as {
+      items: { title: string; riskSummary: string; note?: string }[]
+    }
+    expect(Object.fromEntries(items.map((item) => [item.title, item.riskSummary]))).toEqual(
+      Object.fromEntries(said.map(([name, , risk]) => [name, risk])),
+    )
+    const text = (res.content[0] as { text: string }).text
+    expect(text).toMatch(/nothing by .*\(plugin, community, unknown, not installed\)/)
+    expect(text.match(/install card shows what it may do/g)).toHaveLength(2)
   })
 
   it('lists installed plugins, skills, and themes without exposing secret values', async () => {
@@ -1062,6 +1124,64 @@ describe('ExtensionTools: install_extension security matrix', () => {
     })
     expect(hExt.asked).toHaveLength(1)
     expect(hExt.discarded).toContain('tok-gh')
+  })
+
+  it('refuses malformed percent-encoded GitHub URLs without throwing URIError', async () => {
+    const inspectPlan = vi.fn()
+    const previewLocalSkill = vi.fn()
+    const h = createHarness({
+      inspectPlan,
+      previewLocalSkill,
+    })
+
+    for (const kind of ['plugin', 'skill'] as const) {
+      const res = await h.tools.call(CALLER, INSTALL_EXTENSION, {
+        kind,
+        source: 'https://github.com/owner/repo/tree/main/%zz',
+      })
+      expect(res.isError).toBe(true)
+      expect(res.content[0]?.type === 'text' ? res.content[0].text : '').not.toMatch(/URIError/i)
+    }
+    expect(inspectPlan).not.toHaveBeenCalled()
+    expect(previewLocalSkill).not.toHaveBeenCalled()
+  })
+
+  it('matches catalog skills by displayed title as well as raw slug in search_marketplace', async () => {
+    const h = createHarness({
+      skillCatalog: [
+        {
+          id: 'anthropics/skills:canvas-design',
+          name: 'canvas-design',
+          description: 'Creates visual compositions.',
+          publisher: 'Anthropic',
+          official: true,
+          trust: 'official',
+          category: 'design',
+          repository: 'https://github.com/anthropics/skills',
+          path: 'skills/canvas-design',
+          version: 'abc',
+          license: 'MIT',
+          allowedTools: [],
+        },
+      ],
+    })
+    const byTitle = await h.tools.call(CALLER, SEARCH_MARKETPLACE, {
+      kind: 'skill',
+      query: 'canvas design',
+    })
+    expect(byTitle.isError).toBeUndefined()
+    expect(byTitle.content[0]?.type === 'text' ? byTitle.content[0].text : '').toContain(
+      'canvas-design',
+    )
+
+    const bySlug = await h.tools.call(CALLER, SEARCH_MARKETPLACE, {
+      kind: 'skill',
+      query: 'canvas-design',
+    })
+    expect(bySlug.isError).toBeUndefined()
+    expect(bySlug.content[0]?.type === 'text' ? bySlug.content[0].text : '').toContain(
+      'canvas-design',
+    )
   })
 
   it('forces confirmation card when directAccess is false (Strict permissions / read-only / plan)', async () => {

@@ -31,7 +31,7 @@
     pointer-events: auto;
   }
 }
-.kettu-bots-head[data-folded] > .kettu-host-label.kettu-side-label {
+.kettu-bots-head:is([data-folded], :has(> .kettu-bot-fold)) > .kettu-host-label.kettu-side-label {
   flex: 0 1 auto;
   width: auto;
   min-width: 0;
@@ -99,6 +99,12 @@
   box-shadow:
     0 0 0 1.5px var(--bg-sidebar),
     0 0 0 3px var(--shell-accent);
+}
+.kettu-bot-fold__av[data-viewing-work] > .kettu-bot-card__avatar {
+  border-radius: var(--bot-fold-radius);
+  box-shadow:
+    0 0 0 1.5px var(--bg-sidebar),
+    0 0 0 3px color-mix(in srgb, var(--shell-accent) 40%, transparent);
 }
 .kettu-bot-fold__av[data-off] {
   opacity: 0.45;
@@ -178,6 +184,34 @@
 .kettu-bot-rows {
   gap: calc(2px * var(--spacing-scale));
 }
+.kettu-bot-hidden-paused {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+  height: calc(26px * var(--ui-scale));
+  margin-top: calc(2px * var(--spacing-scale));
+  padding: 0 8px;
+  border-radius: calc(var(--radius) * 4 / 3);
+  font-size: var(--text-caption);
+  color: var(--faint);
+  text-align: left;
+  transition:
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease;
+}
+.kettu-bot-hidden-paused:hover,
+.kettu-bot-hidden-paused:focus-visible {
+  background: var(--hover);
+  color: var(--ink);
+}
+.kettu-bot-hidden-paused[data-holds-current] {
+  background: color-mix(in srgb, var(--select) 55%, transparent);
+  color: var(--ink);
+}
+.ui-as-app[data-collapsed] .kettu-bot-hidden-paused {
+  display: none;
+}
 .kettu-bot-card-wrap {
   display: flex;
   flex-direction: column;
@@ -206,6 +240,10 @@
   padding-right: 6px;
   background: var(--select);
   color: var(--ink);
+}
+/* A work session of the Bot is in front and has no row of its own to mark. */
+.ui-as.ui-as .ui-as-side__item.kettu-bot-row__item[data-viewing-work] {
+  background: color-mix(in srgb, var(--select) 55%, transparent);
 }
 /* The hover tools sit over the time and status at the top right without moving the text. */
 .kettu-bot-row > .ui-as-chat-row__tools {

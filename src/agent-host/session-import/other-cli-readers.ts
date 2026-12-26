@@ -3,7 +3,7 @@
 // MiniMax Code, Grok CLI, Qoder, and Qoder CN.
 
 import type { Dirent } from 'node:fs'
-import { readdir, readFile, stat } from 'node:fs/promises'
+import { readdir, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { SQLOutputValue } from 'node:sqlite'
 import type { Platform } from '@shared/platform'
@@ -23,12 +23,12 @@ import {
   PREVIEW_SLICE_BYTES,
   readBoundedHeadTail,
   readJsonBounded,
-  readTextBounded,
   sanitizePreviewText,
   sanitizeSnippet,
   tailLines,
   toIsoTimestamp,
 } from './bounded-io'
+import { readNewestTurns } from './newest-lines'
 import type {
   DiskListResult,
   DiskPreviewData,
@@ -238,22 +238,8 @@ async function previewGenericJsonlFile(
   })
 }
 
-async function extractGenericJsonlTurns(file: string): Promise<DiskReplicaTurn[]> {
-  const content = await readTextBounded(file)
-  if (!content) return []
-  const turns: DiskReplicaTurn[] = []
-  for (const line of content.split(/\r?\n/)) {
-    if (!line.trim()) continue
-    const parsed = parseGenericJsonlLine(line)
-    if (parsed?.role && parsed.text) {
-      turns.push({
-        role: parsed.role,
-        text: parsed.text,
-        ...(parsed.at !== undefined ? { at: parsed.at } : {}),
-      })
-    }
-  }
-  return turns
+function extractGenericJsonlTurns(file: string): Promise<DiskReplicaTurn[]> {
+  return readNewestTurns(file, parseGenericJsonlLine)
 }
 
 // ============================================================================
@@ -277,12 +263,9 @@ async function listGeminiFiles(
     if (!proj.isDirectory() && !proj.isSymbolicLink()) continue
     const projDir = p.join(tmpDir, proj.name)
     let projectRoot: string | null = null
-    try {
-      const raw = (await readFile(p.join(projDir, '.project_root'), 'utf8')).trim()
-      if (raw) projectRoot = raw
-    } catch {
-      // Optional .project_root
-    }
+    const rootSlice = await readBoundedHeadTail(p.join(projDir, '.project_root'), 16 * 1024, 0)
+    const rawRoot = rootSlice?.head.trim()
+    if (rawRoot) projectRoot = rawRoot
     const chatsDir = p.join(projDir, 'chats')
     let entries: Dirent[]
     try {
@@ -574,21 +557,7 @@ export const copilotDiskReader: DiskSessionReader = {
   async extractTurns(ctx, nativeSessionId, hintFile): Promise<DiskReplicaTurn[]> {
     const file = await copilotEventsFile(ctx, nativeSessionId, hintFile)
     if (!file) return []
-    const content = await readTextBounded(file)
-    if (!content) return []
-    const turns: DiskReplicaTurn[] = []
-    for (const line of content.split(/\r?\n/)) {
-      if (!line.trim()) continue
-      const parsed = parseCopilotEventLine(line)
-      if (parsed?.role && parsed.text) {
-        turns.push({
-          role: parsed.role,
-          text: parsed.text,
-          ...(parsed.at !== undefined ? { at: parsed.at } : {}),
-        })
-      }
-    }
-    return turns
+    return readNewestTurns(file, parseCopilotEventLine)
   },
 }
 

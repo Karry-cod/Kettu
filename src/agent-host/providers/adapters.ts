@@ -21,6 +21,7 @@ import type {
 } from '@shared/agent-providers'
 import {
   checkHarnessProviderCompatibility,
+  CONTEXT_WINDOW_PRESETS,
   providerModelEffortLevels,
   resolveProviderRoute,
 } from '@shared/agent-providers'
@@ -37,6 +38,7 @@ import {
   type ProviderProtocol,
 } from '@shared/providers'
 import type { AgentId, HarnessId } from '@shared/thread'
+import { claudeProviderAutoCompactWindow } from '../claude/compact-window'
 import { hasCustomClaudeBaseUrl, mergeClaudeSettings } from '../claude/reports'
 import {
   CODEX_CLI_ORIGINATOR,
@@ -65,6 +67,7 @@ import {
 } from './backup'
 import { buildAcpProviderLaunch, type ProviderUserContext } from './acp-launch'
 import type { ProviderDaemon } from './hermes-gateway'
+import { importedClaudeWindow } from './model-facts'
 import { PRIVATE_DIR_TOKEN, type PrivateRunCheck, type PrivateRunMirror } from './private-run'
 import type { ClineApiProvider, ClineModelApi } from '../cline/protocol'
 import { zcodeApiType, type ZCodeProviderPayload } from '../zcode/provider-file'
@@ -319,15 +322,28 @@ export function terminalConfigPath(ctx: TerminalConfigContext): string | null {
   }
 }
 
+/**
+ * The window set for this provider in Settings. Settings offers only the presets, so any other
+ * size came with an imported configuration, where it was written for the model beside it.
+ */
+function bindingWindow(binding: AgentProviderBinding, modelId: string): number | null {
+  const size = binding.contextWindow
+  if (typeof size !== 'number' || size <= 0) return null
+  return CONTEXT_WINDOW_PRESETS.includes(size) ||
+    !binding.mainModel ||
+    binding.mainModel === modelId
+    ? size
+    : null
+}
+
 /** 解析生效的上下文窗口（绑定显式覆盖优先，其次取模型元数据）。 */
 export function resolveBindingContextWindow(
   provider: ModelProvider,
   binding: AgentProviderBinding,
   modelId: string,
 ): number | null {
-  if (typeof binding.contextWindow === 'number' && binding.contextWindow > 0) {
-    return binding.contextWindow
-  }
+  const set = bindingWindow(binding, modelId)
+  if (set !== null) return set
   const found = provider.models.find((m) => m.id === modelId)
   if (typeof found?.contextWindow === 'number' && found.contextWindow > 0) {
     return found.contextWindow
@@ -343,7 +359,7 @@ export function codexWindow(
 ): CodexWindow | null {
   const tokens = resolveBindingContextWindow(provider, binding, modelId)
   if (tokens === null) return null
-  const chosen = typeof binding.contextWindow === 'number' && binding.contextWindow > 0
+  const chosen = bindingWindow(binding, modelId) !== null
   const filled = provider.models.find((model) => model.id === modelId)?.contextFilled === true
   return { tokens, guessed: !chosen && filled }
 }
@@ -837,6 +853,7 @@ export function buildSessionProviderLaunch(
                 ANTHROPIC_API_KEY: '',
               }
       const encodedHeaders = formatAnthropicCustomHeaders(customHeaders)
+      const autoCompactWindow = claudeProviderAutoCompactWindow(model, contextWindow)
       const claudeEnv: Record<string, string> = {
         ANTHROPIC_BASE_URL: baseUrl,
         ...authEnv,
@@ -849,11 +866,9 @@ export function buildSessionProviderLaunch(
         ANTHROPIC_DEFAULT_SONNET_MODEL: model,
         ANTHROPIC_DEFAULT_OPUS_MODEL: model,
         CLAUDE_CODE_SUBAGENT_MODEL: subagentModel,
-        ...(contextWindow
-          ? {
-              CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(contextWindow),
-              CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(contextWindow),
-            }
+        CLAUDE_CODE_MAX_CONTEXT_TOKENS: contextWindow ? String(contextWindow) : '',
+        ...(autoCompactWindow !== null
+          ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(autoCompactWindow) }
           : {}),
       }
       return {
@@ -1357,6 +1372,43 @@ export function buildOfficialClaudeIsolationEnv(
   return clear
 }
 
+function hasNonEmptyClaudeEnvVar(
+  settingsEnv: Record<string, unknown>,
+  shellEnv: Readonly<Env>,
+  key: string,
+  platform: Platform,
+): boolean {
+  const fromShell = getEnv(shellEnv, key, platform)
+  if (fromShell !== undefined && fromShell.trim() !== '') return true
+  if (platform !== 'win32') {
+    const value = settingsEnv[key]
+    return typeof value === 'string' && value.trim() !== ''
+  }
+  const upper = key.toUpperCase()
+  return Object.entries(settingsEnv).some(
+    ([name, value]) =>
+      name.toUpperCase() === upper && typeof value === 'string' && value.trim() !== '',
+  )
+}
+
+/**
+ * Clears a stale `CLAUDE_CODE_AUTO_COMPACT_WINDOW` left beside a non-official `ANTHROPIC_BASE_URL`
+ * in `~/.claude/settings.json` or the shell so another provider's cap cannot leak into a Kettu
+ * custom-provider session or block `/autocompact`. Leaves explicit user settings untouched when
+ * no foreign gateway base URL is present.
+ */
+export function buildForeignClaudeCompactWindowClear(
+  userSettings: Record<string, unknown>,
+  shellEnv: Readonly<Env>,
+  platform: Platform,
+): Record<string, string> {
+  if (!hasCustomClaudeBaseUrl(shellEnv, userSettings, platform)) return {}
+  const settingsEnv = isObject(userSettings.env) ? userSettings.env : {}
+  return hasNonEmptyClaudeEnvVar(settingsEnv, shellEnv, 'CLAUDE_CODE_AUTO_COMPACT_WINDOW', platform)
+    ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '' }
+    : {}
+}
+
 /** 将 Kettu 托管的 OpenCode provider 条目无损合并进 `OPENCODE_CONFIG_CONTENT`（保留 skills 等其它键）。 */
 export function mergeOpenCodeConfigContent(
   existingContent: string | undefined,
@@ -1453,6 +1505,7 @@ export async function writeTerminalProviderConfig(
           const encodedHeaders = formatAnthropicCustomHeaders(customHeaders)
           const useApiKey = params.provider.authKind === 'x-api-key' && token !== null
           const useAuthToken = params.provider.authKind === 'bearer' && token !== null
+          const autoCompactWindow = claudeProviderAutoCompactWindow(model, contextWindow)
           const changes: { path: string[]; value: unknown }[] = [
             { path: ['env', 'ANTHROPIC_BASE_URL'], value: baseUrl },
             { path: ['env', 'ANTHROPIC_API_KEY'], value: useApiKey ? token : undefined },
@@ -1467,7 +1520,7 @@ export async function writeTerminalProviderConfig(
             },
             {
               path: ['env', 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'],
-              value: contextWindow ? String(contextWindow) : undefined,
+              value: autoCompactWindow !== null ? String(autoCompactWindow) : undefined,
             },
           ]
           return applyJsoncChanges(text, changes)
@@ -1907,9 +1960,7 @@ export async function scanDiscoveredProvidersWithSecrets(
           nonEmpty(settings.env.ANTHROPIC_SMALL_FAST_MODEL) ??
           nonEmpty(settings.env.ANTHROPIC_DEFAULT_HAIKU_MODEL)
         const subagentModel = nonEmpty(settings.env.CLAUDE_CODE_SUBAGENT_MODEL)
-        const contextWindow =
-          positiveInt(settings.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS) ??
-          positiveInt(settings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW)
+        const contextWindow = importedClaudeWindow(settings.env, model)
         results.push({
           discovered: {
             id: `claude:${name}`,

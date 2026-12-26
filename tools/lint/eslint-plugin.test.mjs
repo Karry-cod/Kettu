@@ -3,7 +3,9 @@
 // React reports at runtime (error #185, and hooks called as initializers or updaters), and the
 // window contents rule against one that ends the app. The error text rule guards against a failed
 // host request shown as "[object Object]", the replacement text rule against content that breaks an
-// exported file, and the one way out rule against a request that misses the proxy.
+// exported file, the one way out rule against a request that misses the proxy, the bare watch
+// rule against a watch that never stops firing, and the one beat rule against a loop that has the
+// window drawn on frames of its own.
 import { RuleTester } from 'eslint'
 import tseslint from 'typescript-eslint'
 import { describe, it } from 'vitest'
@@ -401,5 +403,84 @@ tester.run('one-way-out', rules['one-way-out'], {
     past("import { createProxyAgent, resolveProxyForUrl } from './proxy-resolve'", 2),
     past("import WebSocket from 'ws'; new WebSocket(url)"),
     past('new WebSocket(url)'),
+  ],
+})
+
+/** @param {string} code @param {string} [messageId] */
+const unproxied = (code, messageId = 'bare') => ({ code, errors: [{ messageId }] })
+const SPAWN = "import { spawn, execFile } from 'node:child_process'; "
+
+tester.run('child-env', rules['child-env'], {
+  valid: [
+    `${SPAWN}spawn(file, args, { cwd, env: this.env.agentEnv() })`,
+    `${SPAWN}execFile(file, args, { env, timeout }, done)`,
+    `${SPAWN}spawn(file, args, { env: { ...base, ROOT: process.env.SystemRoot } })`,
+    `${SPAWN}spawn(file, args, { ...options, detached: true })`,
+    `${SPAWN}spawn(file, args, options)`,
+    'this.context.spawn({ command, args })',
+    "import type { spawn } from 'node:child_process'; let start: typeof spawn",
+    "import { spawn } from './agent-process'; spawn(file, args)",
+  ],
+  invalid: [
+    unproxied(`${SPAWN}spawn(file, args)`),
+    unproxied(`${SPAWN}spawn(file, args, { cwd })`),
+    unproxied(`${SPAWN}execFile(file, args, { timeout }, () => {})`),
+    unproxied(`${SPAWN}spawn(file, args, { env: process.env })`),
+    unproxied(`${SPAWN}spawn(file, args, { env: { ...process.env, LANG } })`),
+    unproxied(`${SPAWN}spawn(file, args, { env: options.env ?? process.env })`),
+    unproxied(`${SPAWN}const run = promisify(execFile)`),
+    unproxied("import { spawn as start } from 'child_process'; start(file, [])"),
+    unproxied("import * as child from 'node:child_process'; child.fork(file)"),
+    unproxied('const env = this.env.ownEnv(agentId)', 'own'),
+  ],
+})
+
+/** @param {string} code */
+const bare = (code) => ({ code, errors: [{ messageId: 'bare' }] })
+
+tester.run('no-bare-watch', rules['no-bare-watch'], {
+  valid: [
+    "import { watchUntilGone } from './watch-until-gone'; watchUntilGone(dir, {}, changed)",
+    "import type { FSWatcher } from 'node:fs'; import { readFileSync, type watch } from 'node:fs'",
+    "import fs from 'node:fs'; fs.readFileSync(file)",
+    'const watch = this.options.watch; watch(dir, {}, changed)',
+    "import { watch } from './git/watch'; watch(dir)",
+    'function read(fs) { return fs.watch(dir) }',
+  ],
+  invalid: [
+    bare("import { watch } from 'node:fs'"),
+    bare("import { watch as fsWatch, type FSWatcher } from 'fs'"),
+    bare("import { watch } from 'node:fs/promises'"),
+    bare("export { watch } from 'node:fs'"),
+    bare("import fs from 'node:fs'; fs.watch(dir, changed)"),
+    bare("import * as fs from 'fs'; fs['watch'](dir, changed)"),
+    bare("import fs from 'node:fs'; fs.promises.watch(dir)"),
+    bare("import { promises } from 'node:fs'; promises.watch(dir)"),
+    bare("import fs from 'node:fs'; const { watch } = fs"),
+    bare("const { watch } = await import('node:fs')"),
+    bare("require('fs').watch(dir, changed)"),
+  ],
+})
+
+/** @param {string} code @param {string} messageId */
+const loose = (code, messageId) => ({ code, errors: [{ messageId }] })
+
+tester.run('one-beat', rules['one-beat'], {
+  valid: [
+    'const id = setBeatInterval(() => setNow(Date.now()), 1000)',
+    'const poll = setInterval(() => void load(), 5000)',
+    'const step = () => { cancel = nextLoopFrame(step) }',
+    'const step = () => { place(); if (moving) requestAnimationFrame(step) }',
+    'const step = () => { if (done) return; requestAnimationFrame(step) }',
+    'requestAnimationFrame(() => setOpen(true))',
+    'const once = { repeat: 2, iterations: 1 }',
+  ],
+  invalid: [
+    loose('const id = setInterval(() => setNow(Date.now()), 1000)', 'timer'),
+    loose('const tick = () => { setNow(Date.now()) }; window.setInterval(tick, 1000)', 'timer'),
+    loose('const step = () => { requestAnimationFrame(step); draw() }', 'frames'),
+    loose('function step() { draw(); frame = window.requestAnimationFrame(step) }', 'frames'),
+    loose('element.animate(frames, { duration: 900, iterations: Infinity })', 'endless'),
+    loose("const spin = { repeat: Infinity, ease: 'linear' }", 'endless'),
   ],
 })

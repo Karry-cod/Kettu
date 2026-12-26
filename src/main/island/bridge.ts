@@ -34,6 +34,7 @@ import {
   islandLine,
   LineReader,
   parseIslandLineResult,
+  WHOLE_TEXT_FEATURE,
   type AnswerResult,
   type ColorMode,
   type IslandHost,
@@ -56,6 +57,7 @@ import {
   buildView,
   collapsedViewChanged,
   diffView,
+  mayStillAnswer,
   nextCollapsedStuckSyncAt,
   type BuiltView,
   type HostState,
@@ -244,6 +246,8 @@ export class IslandBridge {
   private seq = 0
   /** What the helper was last sent, which its answers and opens are checked against. */
   private sent: BuiltView = EMPTY_BUILT
+  /** Whether the helper running now draws whole texts, as it said in its `ready`. */
+  private wholeText = false
   /** Whether the helper panel is currently expanded; collapsed mode skips expanded-only diffs. */
   private expanded = false
   /** True when expanded-only changes were deferred while collapsed and must flush on open or pop. */
@@ -821,6 +825,7 @@ export class IslandBridge {
         return
       }
       this.deps.log.info(`The island ${message.version} is ready`)
+      this.wholeText = message.features?.includes(WHOLE_TEXT_FEATURE) ?? false
       this.setPhase('running')
       if (
         this.helloAppearance &&
@@ -880,7 +885,7 @@ export class IslandBridge {
         this.placed.collapsed()
         return
       case 'answer':
-        void this.answer(message.id, message.request, message.option)
+        void this.answer(message.id, message.request, message.option, message.seen)
     }
   }
 
@@ -956,7 +961,12 @@ export class IslandBridge {
    * Answers a request the helper was sent and that still waits, with one of the options it was
    * sent; anything else is refused without reaching a host.
    */
-  private async answer(id: string, requestKey: string, optionId: string): Promise<void> {
+  private async answer(
+    id: string,
+    requestKey: string,
+    optionId: string,
+    seen: string | undefined,
+  ): Promise<void> {
     const reply = (result: AnswerResult) => this.send({ type: 'answered', id, ...result })
     const sent = this.sent.requests.get(requestKey)
     const call = sent?.answers.get(optionId)
@@ -972,9 +982,14 @@ export class IslandBridge {
     const host = this.hosts.get(sent.hostKey)
     const waiting = host?.feed.requests
       .get(sent.sessionId)
-      ?.requests.some((request) => request.entryId === sent.entryId)
+      ?.requests.find((request) => request.entryId === sent.entryId)
     if (!host || !waiting) {
       reply({ result: 'elsewhere' })
+      return
+    }
+    if (!mayStillAnswer(sent, optionId, waiting, seen)) {
+      this.deps.log.warn('The island allowed a request that it did not show all of')
+      reply({ result: 'failed', message: t('island.openToAllow') })
       return
     }
     if (this.answering.has(requestKey) || this.answering.size >= MAX_ANSWERS) {
@@ -1103,6 +1118,7 @@ export class IslandBridge {
     this.answering.clear()
     this.popActions.clear()
     this.sent = EMPTY_BUILT
+    this.wholeText = false
     this.expanded = false
     this.dirtyWhileCollapsed = false
     this.helloAppearance = null
@@ -1226,7 +1242,14 @@ export class IslandBridge {
   /** The view now; null when what a host sent could not be read into one. */
   private build(now = this.now()): BuiltView | null {
     try {
-      return buildView(this.hostStates(), now, this.deps.updateStatus(), this.limitView, this.lines)
+      return buildView(
+        this.hostStates(),
+        now,
+        this.deps.updateStatus(),
+        this.limitView,
+        this.lines,
+        this.wholeText,
+      )
     } catch (error) {
       this.deps.log.error(`Could not build the island's view: ${errorText(error)}`)
       return null

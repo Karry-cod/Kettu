@@ -936,6 +936,18 @@ describe('runMarketCall', () => {
     expect(listing.source).not.toHaveProperty('url')
   })
 
+  it('reads whether the service keeps a listing’s text only when it says so', async () => {
+    const read = async (features: unknown) => {
+      const body = { publisher: null, listings: [], storage: { bytes: 0, limit: 1 }, features }
+      return (await api(fake(() => json(200, body)).fetch).mine()).savesListingText
+    }
+    expect(await read({ listingText: false })).toBe(false)
+    expect(await read({ listingText: true })).toBe(true)
+    for (const silent of [undefined, null, {}, [], { listingText: 'no' }]) {
+      expect(await read(silent)).toBeUndefined()
+    }
+  })
+
   /** The listing as read from a body whose `locales` is this JSON, so `__proto__` is a key. */
   const withLocales = async (locales: string) => {
     const body = `{"listing":${JSON.stringify(PUBLIC).slice(0, -1)},"locales":${locales}}}`
@@ -1557,5 +1569,84 @@ describe('publishing from GitHub', () => {
     })
     await expect(api(fetch).unpin(LISTING.id, 'visibility')).rejects.toThrow('Not a field')
     await expect(api(fetch).dismissDraft(LISTING.id, '../x')).rejects.toThrow('Not a draft')
+  })
+
+  it('preserves valid minKettuVersion on listings and ignores invalid values', async () => {
+    const validItem = {
+      ...LISTING,
+      kind: 'workflow',
+      version: '1.0.0',
+      versions: ['1.0.0'],
+      installs: 0,
+      minKettuVersion: '0.1.109',
+    }
+    const invalidItem = {
+      ...validItem,
+      id: 'z234567234',
+      minKettuVersion: 'not-a-version',
+    }
+    const { fetch } = fake(() => json(200, { items: [validItem, invalidItem], next: null }))
+    const dir = await api(fetch).directory({ kind: 'workflow' })
+    expect(dir.items[0]?.minKettuVersion).toBe('0.1.109')
+    expect(dir.items[1]?.minKettuVersion).toBeUndefined()
+  })
+
+  it('streams listing file downloads up to maxBytes and cancels oversize bodies (#11966)', async () => {
+    let pulled = 0
+    let canceled = false
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          pulled++
+          if (pulled <= 100) {
+            controller.enqueue(new Uint8Array(64))
+            return
+          }
+          controller.close()
+        },
+        cancel() {
+          canceled = true
+        },
+      },
+      { highWaterMark: 0 },
+    )
+    const { fetch } = fake(() => new Response(body, { status: 200 }))
+    await expect(api(fetch).file('abcdefgh23', '1.0.0', 'card.json', 100)).rejects.toMatchObject({
+      failure: { code: 'too_large', status: null },
+    })
+    expect(pulled).toBe(2)
+    expect(canceled).toBe(true)
+
+    // marketCallOf accepts optional maxBytes for old callers and rejects invalid bounds.
+    expect(
+      marketCallOf({ kind: 'file', id: 'abcdefgh23', version: '1.0.0', path: 'SKILL.md' }),
+    ).not.toBeNull()
+    expect(
+      marketCallOf({
+        kind: 'file',
+        id: 'abcdefgh23',
+        version: '1.0.0',
+        path: 'SKILL.md',
+        maxBytes: 128,
+      }),
+    ).toMatchObject({ kind: 'file', maxBytes: 128 })
+    expect(
+      marketCallOf({
+        kind: 'file',
+        id: 'abcdefgh23',
+        version: '1.0.0',
+        path: 'SKILL.md',
+        maxBytes: -1,
+      }),
+    ).toBeNull()
+    expect(
+      marketCallOf({
+        kind: 'file',
+        id: 'abcdefgh23',
+        version: '1.0.0',
+        path: 'SKILL.md',
+        maxBytes: 100 * 1024 * 1024,
+      }),
+    ).toBeNull()
   })
 })

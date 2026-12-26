@@ -43,6 +43,7 @@ import {
 } from '@shared/plugin-background'
 import { isAgentId, type AgentId } from '@shared/agents'
 import { SKILL_NAME } from '@shared/marketplace'
+import type { PluginAllowance } from '@shared/plugin-allowances'
 import type { ProgramFirstStart } from '@shared/plugin-native'
 import { isAbsolutePath } from '../paths'
 import { JsonFile, type LogFn, type Migration } from '../storage'
@@ -63,6 +64,7 @@ import { addedOf, type AddedExtensions } from './added'
 import { parsePrograms, type ProgramArchive } from './native-manifest'
 import { parseSlots, type SlotContext } from './slots'
 import { safePackagePath } from './package'
+import { storedUpdateSends } from './update-channels'
 import { parseRequires } from './manifest-background'
 import { parseProvides } from './manifest-tools'
 import { acceptedRecallsOf, heldRecallOf, type HeldRecall } from './recall-match'
@@ -114,6 +116,8 @@ export interface PluginRecord {
   /** The folder under the plugin's own that holds the package in place. */
   dir: string
   contents: PluginContents
+  /** The Kettu version that last parsed `contents` from the unpacked package; absent in older files. */
+  parsedAppVersion?: string
   /** The program of the version in place that runs on this computer; absent when it has none. */
   program?: KeptProgram
   /** Persisted canonical digests of the installed package's MCP servers and native declarations. */
@@ -393,6 +397,33 @@ function channelsOf(value: unknown): NonNullable<PluginContents['channels']> {
   }
 }
 
+/** A stored text by language, in the one field a manifest writes it in. */
+function manifestTexts(raw: Record<string, unknown>): Record<string, unknown> {
+  const { titles, descriptions, units, ...rest } = raw
+  return {
+    ...rest,
+    ...(titles === undefined ? {} : { title: titles }),
+    ...(descriptions === undefined ? {} : { description: descriptions }),
+    ...(units === undefined ? {} : { unit: units }),
+    ...(Array.isArray(raw.options)
+      ? {
+          options: raw.options.map((option: unknown) =>
+            isRecord(option) ? manifestTexts(option) : option,
+          ),
+        }
+      : {}),
+  }
+}
+
+/** A stored Bot channel as its manifest declared it, with every language of its fields. */
+function manifestBotChannel(raw: unknown): unknown {
+  if (!isRecord(raw) || !isRecord(raw.connection)) return raw
+  const { fields } = raw.connection
+  if (!Array.isArray(fields)) return raw
+  const declared = fields.map((field: unknown) => (isRecord(field) ? manifestTexts(field) : field))
+  return { ...raw, connection: { ...raw.connection, fields: declared } }
+}
+
 /** The Bot channels a stored package declares; ones that no longer read are left out. */
 function botChannelsOf(
   value: unknown,
@@ -400,7 +431,8 @@ function botChannelsOf(
 ): NonNullable<PluginContents['botChannels']> {
   if (!permissions.includes('bots.bridge')) return []
   try {
-    return parseBotChannels(value ?? undefined, 'botChannels', [])
+    const channels = Array.isArray(value) ? value.map(manifestBotChannel) : (value ?? undefined)
+    return parseBotChannels(channels, 'botChannels', [])
   } catch {
     return []
   }
@@ -549,6 +581,7 @@ function contentsOf(value: unknown): PluginContents | null {
   const tools = toolsOf(value.tools)
   const views = viewsOf(value.views)
   const programs = programsOf(value.programs)
+  const allows = allowsOf(value.allows)
   return {
     name: value.name,
     title: text(value.title, 200) && value.title !== '' ? value.title : value.name,
@@ -586,6 +619,7 @@ function contentsOf(value: unknown): PluginContents | null {
           )
       : [],
     ...folders,
+    ...(allows ? { allows } : {}),
     script,
     permissions,
     events: Array.isArray(value.events)
@@ -700,6 +734,20 @@ function heldServersOf(value: unknown): PluginHeldServer[] {
   })
 }
 
+/** What a stored package or update allows; undefined when any of it does not read. */
+function allowsOf(value: unknown): PluginAllowance[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const allows = value.flatMap((raw: unknown): PluginAllowance[] => {
+    if (!isRecord(raw)) return []
+    const { item, name, kind, what, high, digest } = raw
+    if ((item !== 'skill' && item !== 'command') || !text(name) || !text(what)) return []
+    if (kind !== 'tool' && kind !== 'field' && kind !== 'runs' && kind !== 'unknown') return []
+    if (digest !== undefined && !(text(digest) && SHA256_HEX.test(digest))) return []
+    return [{ item, name, kind, what, high: high !== false, ...(digest ? { digest } : {}) }]
+  })
+  return allows.length === value.length ? allows : undefined
+}
+
 function accessDigestsOf(value: unknown): PluginAccessDigests | undefined {
   if (!isRecord(value) || !isRecord(value.servers)) return undefined
   const servers: Record<string, string> = {}
@@ -720,6 +768,7 @@ function heldOf(value: unknown): PluginHeldUpdate | null {
   }
   const servers = heldServersOf(value.servers)
   const native = value.native === true
+  const allows = allowsOf(value.allows)
   const nativeDigest =
     typeof value.nativeDigest === 'string' && SHA256_HEX.test(value.nativeDigest)
       ? value.nativeDigest
@@ -727,6 +776,7 @@ function heldOf(value: unknown): PluginHeldUpdate | null {
   return {
     version: nullableText(value.version),
     revision: value.revision,
+    ...(value.local === true ? { local: true as const } : {}),
     script: value.script === true,
     permissions: Array.isArray(value.permissions)
       ? value.permissions.filter(
@@ -743,6 +793,8 @@ function heldOf(value: unknown): PluginHeldUpdate | null {
     ...(servers.length > 0 ? { servers } : {}),
     ...(native ? { native: true } : {}),
     ...(native && nativeDigest ? { nativeDigest } : {}),
+    ...(allows && allows.length > 0 ? { allows } : {}),
+    ...storedUpdateSends(value.sends),
     foundAt: value.foundAt,
   }
 }
@@ -766,6 +818,7 @@ function availableUpdateOf(value: unknown): PluginAvailableUpdate | null {
   return {
     version: nullableText(value.version),
     revision: value.revision,
+    ...storedUpdateSends(value.sends),
     foundAt: value.foundAt,
   }
 }
@@ -823,6 +876,9 @@ export function parsePluginsFile(data: Record<string, unknown>): PluginsFile | s
       origin: nullableText(raw.origin),
       dir: raw.dir,
       contents,
+      ...(text(raw.parsedAppVersion, 100) && raw.parsedAppVersion !== ''
+        ? { parsedAppVersion: raw.parsedAppVersion }
+        : {}),
       ...(program ? { program } : {}),
       ...(accessDigestsOf(raw.accessDigests)
         ? { accessDigests: accessDigestsOf(raw.accessDigests) }

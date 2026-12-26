@@ -75,6 +75,29 @@ describe('a CSV file saved over', () => {
     expect(csvOver('a,b\n1,2', [...rows, ...rows].slice(0, 1))).toBe('a,1.0')
   })
 
+  it('fills the empty rows at its end before it adds any', () => {
+    for (const end of ['\n', '\r\n']) {
+      const csv = ['a,b', '1,2', ',', ''].join(end)
+      expect(saved(csv, { A3: 3 })).toBe(['a,b', '1,2', '3,', ''].join(end))
+      expect(saved(csv, { B2: 5, A3: 3, A4: 4 })).toBe(['a,b', '1,5', '3,', '4,', ''].join(end))
+    }
+    expect(saved('a,b\n1,2\n,\n"",\n,', { A4: 'x' })).toBe('a,b\n1,2\n,\n"x",\n,')
+    expect(saved('a,b\n1,2\n\n\n', { A3: 3 })).toBe('a,b\n1,2\n3,\n\n')
+    expect(saved('a,b\n1,2\n,\n', { A3: 1, B3: 2 })).toBe('a,b\n1,2\n1,2\n')
+    expect(saved(',\n,\n', { A1: 'x' })).toBe('x,\n,\n')
+  })
+
+  it('leaves the empty rows at its end alone when a row is put in above the last', () => {
+    const csv = 'a,b\n1,2\n3,4\n,\n'
+    const book = read(csv)
+    const rows = csvCells(book, book.sheets[0]!)
+    const row = (...texts: string[]) => texts.map((text) => ({ text, formula: null }))
+    const added = rows.toSpliced(1, 0, row('n', ''))
+    expect(csvOver(csv, added)).toBe('a,b\nn,\n1,2\n3,4\n,\n')
+    expect(csvOver(csv, added.with(3, row('3', '5')))).toBe('a,b\nn,\n1,2\n3,5\n,\n')
+    expect(csvOver(csv, [...added, row('5', '')])).toBe('a,b\nn,\n1,2\n3,4\n5,\n')
+  })
+
   it('ends a last line like the file did when rows follow it', () => {
     expect(saved('a,b\r\n1,2', { A3: 'x' })).toBe('a,b\r\n1,2\r\nx,')
   })
@@ -88,5 +111,47 @@ describe('a sheet exported as CSV', () => {
     expect(csvCells({ sheets: [sheet] }, sheet)).toHaveLength(3)
     const filter = { range: 'A1:C3', columns: { A: { values: ['x'] } } }
     expect(sheetCsv({ sheets: [] }, { name: 'S', cells, filter })).toBe('n,secret,v\r\nx,1,2\r\n')
+  })
+
+  it('prefixes text cells starting with spreadsheet formula triggers while keeping numbers and formulas', () => {
+    const sheet = {
+      name: 'S',
+      cells: {
+        A1: { v: '=1+1' },
+        B1: '+2+2',
+        C1: '-2+2',
+        D1: '@SUM(A1:A2)',
+        E1: '\tleading',
+        F1: '\rleading',
+        A2: '-12.5',
+        B2: '+3',
+        C2: '-1e5',
+        D2: -12.5,
+        E2: '=SUM(A1:A2)',
+        F2: { f: '=1-5', v: -4 },
+        A3: { f: '="=1+1"', v: '=1+1' },
+        B3: '+1,2',
+        C3: "'=already",
+        D3: true,
+        E3: 'plain',
+        F3: { v: -12.5, text: '-12.50' },
+      },
+    }
+    expect(sheetCsv({ sheets: [sheet] }, sheet)).toBe(
+      [
+        `'=1+1,'+2+2,'-2+2,'@SUM(A1:A2),'\tleading,"'\rleading"`,
+        '-12.5,+3,-1e5,-12.5,=SUM(A1:A2),-4',
+        `'=1+1,"'+1,2",'=already,TRUE,plain,-12.50`,
+        '',
+      ].join('\r\n'),
+    )
+  })
+
+  it('keeps text cells with leading symbols unchanged when saving back with csvOver', () => {
+    const csv = 'label,note\n+2+2,-2+2\n@SUM(A1),"\tindented"\n'
+    expect(saved(csv)).toBe(csv)
+    expect(saved(csv, { B2: { v: '=1+1' }, A3: '-foo' })).toBe(
+      'label,note\n+2+2,=1+1\n-foo,"\tindented"\n',
+    )
   })
 })

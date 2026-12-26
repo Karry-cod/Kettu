@@ -13,6 +13,7 @@ import {
   PATH_CHARS,
   flag,
 } from '../fields'
+import { marketPeopleCallOf } from '@shared/market-people'
 import { marketplaceAddress } from '@shared/marketplace-links'
 import { PLUGIN_FRAME_LIMITS } from '@shared/plugin-frame/policy'
 import {
@@ -24,7 +25,9 @@ import {
   libraryServerId,
   mcpCallQuery,
   skillSource,
+  publishFixes,
   publishListingText,
+  screenshotUpload,
   listingId,
   listingVersion,
   publisherHandle,
@@ -53,6 +56,7 @@ import {
   pluginSlotSearch,
   pluginsPlaced,
   refId,
+  asker,
 } from '../marketplace'
 import { invalidParams } from '../../errors'
 import { terminalTarget } from '../sessions'
@@ -77,7 +81,6 @@ import {
   type MarketRuntimeTier,
   MARKET_ICON_TYPES,
   type MarketIconType,
-  LISTING_SCREENSHOTS,
   LOCALE_CODE,
   PIN_PATH,
   CATEGORY_SLUG,
@@ -88,6 +91,7 @@ import { bundleToken } from '../../marketplace/bundles'
 import { acceptedRecall, reportActivityOf, reportCategory, reportText } from '../plugin-safety'
 import { sentBytes } from '@shared/attachments'
 import { THEME_PACKAGE_MAX_BYTES } from '@shared/themes'
+import { CARD_LIMITS, isCardRef } from '@shared/market-cards'
 import {
   isValidAvatarPackId,
   isValidAvatarPackAvatarId,
@@ -109,6 +113,11 @@ const BUNDLE_KEY = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/
 const BUNDLE_VALUE_CHARS = 16_384
 
 /** The changed tools a review window showed, each with the digest the host gave it. */
+function cardRef(o: Record<string, unknown>): string {
+  if (!isCardRef(o.ref)) throw invalidParams('ref must name a card as <author>/<card>')
+  return o.ref
+}
+
 function shownTools(value: unknown): McpShownTool[] {
   if (!Array.isArray(value) || value.length > MAX_TOOLS_OFF) {
     throw invalidParams(`shown must be a list of at most ${MAX_TOOLS_OFF} tools`)
@@ -124,7 +133,7 @@ function shownTools(value: unknown): McpShownTool[] {
 /** Checks the parameters of the `mcp.*`, `market.*`, `avatarPacks.*`, `plugins.*`, `star.*` methods. */
 export function marketValidators(
   platform: Platform,
-): ValidatorsOf<'mcp' | 'market' | 'avatarPacks' | 'plugins' | 'star'> {
+): ValidatorsOf<'mcp' | 'market' | 'avatarPacks' | 'cards' | 'plugins' | 'star'> {
   return {
     'mcp.status': none,
     'mcp.retry': none,
@@ -423,6 +432,7 @@ export function marketValidators(
         decision: o.decision,
         ...(o.visibility !== undefined ? { visibility: o.visibility as PublishVisibility } : {}),
         ...(o.notes !== undefined ? { notes: o.notes as string } : {}),
+        ...publishFixes(o),
         ...(handle !== undefined ? { handle } : {}),
         ...(listing !== undefined ? { listing } : {}),
       }
@@ -467,8 +477,14 @@ export function marketValidators(
         throw invalidParams('publisher must be a valid publisher handle')
       }
       const sort = o.sort
-      if (sort !== undefined && sort !== 'popular' && sort !== 'recent' && sort !== 'official') {
-        throw invalidParams('sort must be popular, recent or official')
+      if (
+        sort !== undefined &&
+        sort !== 'popular' &&
+        sort !== 'recent' &&
+        sort !== 'official' &&
+        sort !== 'tips'
+      ) {
+        throw invalidParams('sort must be popular, recent, official or tips')
       }
       const runtimeTier = o.runtimeTier
       if (
@@ -492,6 +508,11 @@ export function marketValidators(
       }
     },
     'market.communityListing': (params) => ({ id: listingId(fields(params)) }),
+    'market.people': (params) => {
+      const call = marketPeopleCallOf(fields(params).call)
+      if (call === null) throw invalidParams('call must be one the Marketplace knows')
+      return { call }
+    },
     'market.sharedListing': (params) => {
       const address = marketplaceAddress(fields(params).address)
       if (address === null) throw invalidParams('address must name a Marketplace listing')
@@ -575,12 +596,7 @@ export function marketValidators(
     },
     'market.uploadScreenshot': (params) => {
       const o = fields(params)
-      if (!MARKET_ICON_TYPES.includes(o.type as MarketIconType)) {
-        throw invalidParams('type must be image/png, image/jpeg or image/webp')
-      }
-      const data = string(o, 'data', Math.ceil((LISTING_SCREENSHOTS.bytes * 4) / 3) + 4)
-      if (!/^[A-Za-z0-9+/]+={0,2}$/.test(data)) throw invalidParams('data must be base64')
-      return { id: listingId(o), type: o.type as MarketIconType, data }
+      return { id: listingId(o), ...screenshotUpload(o) }
     },
     'market.screenshot': (params) => {
       const shot = fields(fields(params).shot)
@@ -758,10 +774,43 @@ export function marketValidators(
         ...(draftId !== undefined ? { draftId } : {}),
         ...(o.visibility !== undefined ? { visibility: o.visibility as PublishVisibility } : {}),
         ...(o.notes !== undefined ? { notes: o.notes as string } : {}),
+        ...publishFixes(o),
+        ...(o.version !== undefined ? { version: listingVersion(o) } : {}),
         ...(handle !== undefined ? { handle } : {}),
         ...(listing !== undefined ? { listing } : {}),
       }
     },
+    'cards.list': (params) => {
+      if (params !== undefined && params !== null) fields(params)
+      return undefined
+    },
+    'cards.page': (params) => {
+      const o = fields(params)
+      if (o.waiting !== undefined && typeof o.waiting !== 'boolean') {
+        throw invalidParams('waiting must be true or false')
+      }
+      return { ref: cardRef(o), ...(o.waiting === true ? { waiting: true } : {}) }
+    },
+    'cards.keep': (params) => {
+      const o = fields(params)
+      const word = (key: 'name' | 'description', most: number) =>
+        o[key] === undefined ? {} : { [key]: string(o, key, most) }
+      return {
+        ref: cardRef(o),
+        ...word('name', CARD_LIMITS.nameChars),
+        ...word('description', CARD_LIMITS.descriptionChars),
+      }
+    },
+    'cards.drop': (params) => ({ ref: cardRef(fields(params)) }),
+    'cards.preview': (params) => ({ id: string(fields(params), 'id', 64) }),
+    'cards.installFolder': (params) => ({ path: absolutePath(fields(params), 'path', platform) }),
+    'cards.installMarketplace': (params) => ({ id: string(fields(params), 'id', 64) }),
+    'cards.setEnabled': (params) => {
+      const o = fields(params)
+      if (typeof o.enabled !== 'boolean') throw invalidParams('enabled must be true or false')
+      return { ref: cardRef(o), enabled: o.enabled }
+    },
+    'cards.remove': (params) => ({ ref: cardRef(fields(params)) }),
     'avatarPacks.list': (params) => {
       if (params !== undefined && params !== null) fields(params)
       return undefined
@@ -885,7 +934,12 @@ export function marketValidators(
       if (typeof query !== 'string' || query.length > PLUGIN_REF_LIMITS.query) {
         throw invalidParams(`query must be text of at most ${PLUGIN_REF_LIMITS.query} characters`)
       }
-      return { ...installedPlugin(params), source: refId(o, 'source'), query }
+      return {
+        ...installedPlugin(params),
+        source: refId(o, 'source'),
+        query,
+        ...asker(params),
+      }
     },
     'plugins.linkCard': (params) => {
       const o = fields(params)
@@ -893,6 +947,7 @@ export function marketValidators(
         ...installedPlugin(params),
         link: refId(o, 'link'),
         url: string(o, 'url', URL_CHARS),
+        ...asker(params),
       }
     },
     'plugins.resources': (params) => {

@@ -22,10 +22,13 @@ import {
 import { useTranslation } from 'react-i18next'
 import {
   MAX_STEP_INPUT_CHOICES,
+  MAX_TASK_STEPS,
   MAX_WORKFLOW_DURATION_MINUTES,
+  MAX_WORKFLOW_PARALLEL,
   MAX_WORKFLOW_ROUNDS,
   STEP_PREFIX_CHARS,
   WORKFLOW_SHORT_NAME_CHARS,
+  hostSupportsWorkflowParallel,
   type StepInputConfig,
   type StepMode,
   type StepOutput,
@@ -48,7 +51,7 @@ import { Switch } from '@renderer/components/ui/switch'
 import { toast } from '@renderer/components/ui/toast'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { SHEET } from '@renderer/features/shell/sheet'
-import { NoDrag, TopBar } from '@renderer/features/shell/top-bar'
+import { BarGroup, BarRoom, TopBar } from '@renderer/features/shell/top-bar'
 import { cn } from '@renderer/lib/utils'
 
 export type InspectorTab = 'step' | 'workflow'
@@ -61,6 +64,8 @@ interface HostChoice {
 export interface StepInspectorHandle {
   /** Commits the fields that otherwise wait for Enter or blur. */
   commitDrafts: () => void
+  /** True when a blur-committed field holds unsynced user edits. */
+  hasPendingDrafts: () => boolean
 }
 
 export interface StepInspectorProps {
@@ -76,6 +81,8 @@ export interface StepInspectorProps {
   workflowDescription: string
   workflowWhen: string
   globalSendBackLimit: number
+  parallelLimit: number
+  hostVersion?: string | null
   maxRounds: number | null
   maxDurationMinutes: number | null
   localesCount: number
@@ -87,6 +94,7 @@ export interface StepInspectorProps {
   otherHosts: readonly HostChoice[]
   localHostLabel: string
   disabled?: boolean
+  saveDisabled?: boolean
   onPatchStep: (patch: Partial<WorkflowAstStep>) => void
   onPatchMeta: (patch: WorkflowAstMetaPatch) => void
   onUpgradeToV2?: () => void
@@ -174,6 +182,8 @@ export function StepInspector({
   workflowDescription,
   workflowWhen,
   globalSendBackLimit,
+  parallelLimit,
+  hostVersion,
   maxRounds,
   maxDurationMinutes,
   localesCount,
@@ -185,6 +195,7 @@ export function StepInspector({
   otherHosts,
   localHostLabel,
   disabled = false,
+  saveDisabled = false,
   onPatchStep,
   onPatchMeta,
   onUpgradeToV2,
@@ -257,6 +268,20 @@ export function StepInspector({
       commitRole()
       commitProject()
       commitStepId()
+    },
+    hasPendingDrafts: () => {
+      if (!step) return false
+      if (idDraftState?.stepId === step.id && idDraftState.value.trim() !== step.id) return true
+      if (roleDraftState?.stepId === step.id && roleDraftState.value.trim() !== (step.role ?? '')) {
+        return true
+      }
+      if (
+        projectDraftState?.stepId === step.id &&
+        projectDraftState.value.trim() !== (step.project ?? '')
+      ) {
+        return true
+      }
+      return false
     },
   }))
 
@@ -391,7 +416,7 @@ export function StepInspector({
     <aside className={cn(SHEET, 'flex h-full min-h-0 flex-col')}>
       {/* 与左侧 TopBar 同在标题行：内嵌「步骤属性 | 流程设置」双 Tab 与关闭按钮 */}
       <TopBar cornered={overlay} className="justify-between gap-2 px-3">
-        <NoDrag className="min-w-0">
+        <BarGroup className="min-w-0">
           <SegmentedControl<InspectorTab>
             aria-label={t('editor.inspectorTabsLabel')}
             variant="tray"
@@ -403,9 +428,10 @@ export function StepInspector({
               { value: 'workflow', label: t('editor.tabWorkflowSettings') },
             ]}
           />
-        </NoDrag>
+        </BarGroup>
+        <BarRoom fixed />
         {onClose && (
-          <NoDrag className="shrink-0">
+          <BarGroup className="shrink-0">
             <Button
               size="icon-sm"
               variant="quiet"
@@ -415,7 +441,7 @@ export function StepInspector({
             >
               <Glyph icon={Cancel01Icon} size={14} />
             </Button>
-          </NoDrag>
+          </BarGroup>
         )}
       </TopBar>
 
@@ -1196,6 +1222,55 @@ export function StepInspector({
                 </span>
               </div>
 
+              <div className="flex flex-col gap-2 rounded-xl bg-surface p-3 shadow-(--thread-card-shadow)">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-meta font-medium text-primary">
+                      {t('editor.parallelLimit')}
+                    </div>
+                    <div className="text-small text-tertiary">{t('editor.parallelLimitDesc')}</div>
+                  </div>
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-subtle p-0.5">
+                    <button
+                      type="button"
+                      disabled={workflowFormat === 1 || parallelLimit <= 1}
+                      aria-label={t('editor.parallelLimitDecrease')}
+                      onClick={() => onPatchMeta({ parallel: Math.max(1, parallelLimit - 1) })}
+                      className="grid size-6 place-items-center rounded text-secondary hover:bg-hover hover:text-primary disabled:opacity-40"
+                    >
+                      <Glyph icon={MinusSignIcon} size={11} />
+                    </button>
+                    <span className="min-w-6 text-center text-small font-semibold tabular-nums">
+                      {parallelLimit}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={workflowFormat === 1 || parallelLimit >= MAX_WORKFLOW_PARALLEL}
+                      aria-label={t('editor.parallelLimitIncrease')}
+                      onClick={() =>
+                        onPatchMeta({
+                          parallel: Math.min(MAX_WORKFLOW_PARALLEL, parallelLimit + 1),
+                        })
+                      }
+                      className="grid size-6 place-items-center rounded text-secondary hover:bg-hover hover:text-primary disabled:opacity-40"
+                    >
+                      <Glyph icon={Add01Icon} size={11} />
+                    </button>
+                  </span>
+                </div>
+                {workflowFormat === 1 && (
+                  <p className="text-small text-tertiary">{t('editor.parallelLimitV1Hint')}</p>
+                )}
+                {workflowFormat !== 1 &&
+                  parallelLimit !== MAX_TASK_STEPS &&
+                  hostVersion &&
+                  !hostSupportsWorkflowParallel(hostVersion) && (
+                    <p role="status" className="text-small text-warning">
+                      {t('editor.parallelLimitOlderHostHint', { version: hostVersion })}
+                    </p>
+                  )}
+              </div>
+
               <div className="flex flex-col gap-2.5 rounded-xl bg-surface p-3 shadow-(--thread-card-shadow)">
                 <div className="flex items-center justify-between gap-2">
                   <div className="text-meta font-medium text-primary">
@@ -1359,7 +1434,7 @@ export function StepInspector({
                     size="sm"
                     variant="outline"
                     className="flex-1"
-                    disabled={saving}
+                    disabled={saving || saveDisabled}
                     onClick={onSaveAsCopy}
                   >
                     <Glyph icon={Copy01Icon} size={12} />

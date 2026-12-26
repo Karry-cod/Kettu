@@ -15,9 +15,11 @@
 @import './session.css';
 @import './control.css';
 @import './composer-tray.css';
+@import './git.css';
 @import './providers.css';
 @import './genui.css';
 @import './decision.css';
+@import './answer-pause.css';
 @import './sync-settings.css';
 @import './session-import.css';
 @import './theme.css';
@@ -108,6 +110,11 @@
   }
   :root::highlight(reply-comment-hover) {
     background-color: var(--comment-mark-hover);
+  }
+  /* The passages of the main conversation that side chats were asked about. */
+  :root::highlight(side-passage) {
+    text-decoration: underline 1.5px color-mix(in srgb, var(--control-on) 50%, transparent);
+    text-underline-offset: 5px;
   }
   :root::highlight(file-note) {
     background-color: var(--comment-mark);
@@ -246,6 +253,33 @@
 }
 
 @utility app-region-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* What takes clicks in a title bar. Everything else in it drags the window: its icons, its words
+   and what is between them, since a region passes on to what is inside. A part that is pressed but
+   is none of these takes `app-region-no-drag` itself. The glide fill is drawn after the rows it
+   covers, so it must not pass the bar's region over them.
+   Only what lies in or over a title bar needs a region. Electron does not cut one off where its
+   scroller ends, so content with one takes the drag from the bar it scrolled away under. */
+.app-region-drag
+  :is(
+    a[href],
+    button,
+    input,
+    select,
+    textarea,
+    label,
+    [contenteditable='true'],
+    [role='button'],
+    [role='combobox'],
+    [role='dialog'],
+    [role='radiogroup'],
+    [role='switch'],
+    [role='tab'],
+    [data-slot='toggle-group'],
+    .kettu-glide-fill
+  ) {
   -webkit-app-region: no-drag;
 }
 
@@ -582,9 +616,10 @@ html[data-window-translucent] .ui-as-side {
   }
 }
 
-/* The web client: no traffic lights to leave room for. */
+/* The web client: no traffic lights to leave room for, and no window a title bar could drag. */
 :root[data-client='web'] {
   --traffic-lights: 0px;
+  --bar-room: 0px;
 }
 
 /* Windows and Linux: the page cannot dim the window's own controls, so a scrim starts under the
@@ -1143,7 +1178,7 @@ span[data-slot='spinner'] {
     margin-bottom: 0;
   }
   /* Media a block's file references name, under it (markdown-impl.tsx). Its captions and
-     buttons are interface, so they stay Inter. */
+     buttons are interface, so they keep its face. */
   & :where([data-media-block]) {
     margin: 0 0 0.75em;
     font-family: var(--font-sans);
@@ -1169,7 +1204,6 @@ span[data-slot='spinner'] {
     font-size: calc(var(--type-ratio-h1) * 1em);
     font-weight: var(--weight-bold);
     line-height: var(--line-height-tight);
-    letter-spacing: -0.012em;
   }
   & [data-streamdown='heading-2'] {
     margin: 1.3333em 0 0.4848em;
@@ -1340,9 +1374,13 @@ span[data-slot='spinner'] {
   }
 
   /* A file reference is drawn like a link: its icon and name over the link's line, the path in
-     its tooltip. It opens the file in the Files pane. */
+     its tooltip. It opens the file in the Files pane. Short names stay on one line as an inline
+     button; names wider than the container wrap inside it instead of overflowing. */
   & [data-file-ref] {
-    white-space: nowrap;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: left;
     cursor: pointer;
     outline: none;
     &:focus-visible {
@@ -1557,6 +1595,12 @@ span[data-slot='spinner'] {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  /* A picture as wide as its column leaves no room for the gap to the next one. */
+  &
+    :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell'])
+    > [data-local-image]:last-child {
+    margin-right: 0;
   }
   /* A session's live title is cut to its column, which was measured from the id it stands for. */
   & :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell']) [data-live-title] {
@@ -1907,7 +1951,7 @@ span[data-slot='spinner'] {
   font-style: italic;
 }
 
-/* Tool output inside a card: what a tool returned, not the agent's writing, so Inter. */
+/* Tool output inside a card: what a tool returned, not the agent's writing, so the interface face. */
 .markdown-compact {
   font-family: var(--font-sans);
   font-size: var(--ui-size);
@@ -2749,13 +2793,7 @@ body > div[id^='dkettu-mermaid-'] {
   --diffs-bg-separator-override: var(--diff-separator-bg);
 }
 
-/* Compact line height for inline working-tree previews inside the Git changes list. */
-.git-inline-diff {
-  --diffs-line-height: var(--code-line-height);
-  font-variant-ligatures: var(--code-ligatures);
-}
-
-/* The Files pane keeps theme tints; lines picked to mention take the selection's fox tint. */
+/* The Files pane keeps theme tints; selected diff lines take a focus-derived blue tint. */
 .files-diff {
   --diffs-light-bg: var(--diff-bg);
   --diffs-dark-bg: var(--diff-bg);
@@ -2775,14 +2813,16 @@ body > div[id^='dkettu-mermaid-'] {
   --diffs-bg-selection-number-override: var(--diff-selection-bg);
   --diffs-bg-separator-override: var(--diff-separator-bg);
   --diffs-header-font-family: var(--font-mono);
-  --diffs-line-height: calc(21px + var(--code-line-height-offset));
+  --diffs-line-height: var(--code-line-height);
   /* A changed line's tint runs from the numbers into the code without a seam. */
   --diffs-gap-style: none;
   font-variant-ligatures: var(--code-ligatures);
 }
-.files-diff-hunk {
-  font-size: var(--code-size);
-  line-height: calc(21px + var(--code-line-height-offset));
+/* A deleted file is gray as a whole. */
+.files-diff--deleted {
+  --diffs-deletion-color-override: var(--syntax-comment);
+  --diffs-bg-deletion-override: var(--diff-gone);
+  --diffs-bg-deletion-number-override: var(--diff-gone);
 }
 
 /* Restrained plain-Markdown fallback typography inside the in-app Release Notes modal. */

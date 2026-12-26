@@ -8,6 +8,7 @@ import {
   ArrowDown01Icon,
   Download04Icon,
   RefreshIcon,
+  Tick02Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
@@ -124,7 +125,9 @@ import {
 } from './rows'
 import { environmentText } from './environment-text'
 import { entryText } from './model'
+import { openProxySettings } from './proxy-action'
 import { useApply } from './use-apply'
+import { useEnvironmentReload } from './use-environment-reload'
 
 type SettingsT = ReturnType<typeof useTranslation<'settings'>>['t']
 
@@ -1196,8 +1199,13 @@ function FailedTaskNotice({ status, task }: { status: AgentStatus; task: AgentTa
                   : retryInstallTask(useAgentsStore, useSettingsStore, status.harnessId, task)
               }
             >
-              {t('common:actions.retry')}
+              {t(task.network ? 'agents.task.tryAgain' : 'common:actions.retry')}
             </SetButton>
+            {task.network && (
+              <SetButton onClick={() => openProxySettings()}>
+                {t('agents.task.proxySettings')}
+              </SetButton>
+            )}
             <LogCopyButton task={task} />
           </span>
         </>
@@ -1604,40 +1612,41 @@ export function EnvironmentFooter() {
   const { t } = useTranslation('settings')
   const environment = useAgentsStore((s) => s.environment)
   const now = useNow()
-  const refresh = useRefresh()
-  const [error, setError] = useState<string | null>(null)
+  const { reload, reloading, outcome, error } = useEnvironmentReload()
   const source = environment?.source
-  const text = environmentText(t, environment, now)
+  const text = reloading ? t('agents.environment.pending') : environmentText(t, environment, now)
   return (
     <div data-setting-row="environment" className="k-row k-env">
       <FlashMark id="environment" />
       <p className="ui-sg-hint k-env__line">
-        {(!environment || source === 'pending') && <LoadingDots decorative className="size-3" />}
-        {source === 'fallback' && (
+        {(reloading || !environment || source === 'pending') && (
+          <LoadingDots decorative className="size-3" />
+        )}
+        {!reloading && source === 'fallback' && (
           <span className="k-warn">
             <Icon icon={Alert02Icon} size={14} />
           </span>
         )}
         <span>
           {text}{' '}
-          <button
-            type="button"
-            className="k-link"
-            disabled={refresh.phase === 'turning'}
-            onClick={() => {
-              setError(null)
-              void refresh
-                .run(() => useAgentsStore.getState().reloadEnvironment())
-                .catch((e: unknown) => setError(errorMessage(e)))
-            }}
-          >
+          <button type="button" className="k-link" disabled={reloading} onClick={reload}>
             {t('agents.environment.reload')}
           </button>
         </span>
+        <span role="status" className="k-env__done">
+          {outcome === 'reloaded' && (
+            <>
+              <Icon icon={Tick02Icon} size={14} />
+              {t('agents.environment.reloaded')}
+            </>
+          )}
+        </span>
       </p>
-      {environment?.warning && <p className="ui-sg-hint">{environment.warning}</p>}
+      {!reloading && environment?.warning && environment.warning !== error && (
+        <p className="ui-sg-hint">{environment.warning}</p>
+      )}
       {error && (
-        <p className="ui-sg-hint k-error" data-wrap="">
+        <p role="alert" className="ui-sg-hint k-error" data-wrap="">
           {error}
         </p>
       )}

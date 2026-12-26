@@ -3,7 +3,6 @@ import type { EditorState, Text } from '@codemirror/state'
 import type { EditorView } from '@codemirror/view'
 import { isActivelyRunning } from '@shared/agent-host'
 import type { AgentId } from '@shared/agents'
-import { DRAFT_BROWSER_PREFIX } from '@shared/browser'
 import {
   copyFileName,
   isDirectoryReadError,
@@ -31,6 +30,7 @@ import {
 import { botWorkspaceHost, errorCode, errorMessage, host } from '@renderer/lib/host'
 import { hostOfPath, hostPath } from '@renderer/lib/host-paths'
 import { i18n } from '@renderer/lib/i18n'
+import { KeepTrying, timedOut } from '@renderer/lib/keep-trying'
 import { sessionFolder } from '@renderer/lib/session-folder'
 import { readJson, writeJson } from '@renderer/lib/storage'
 import { invalidateFilePreviewCache } from '@renderer/features/files/file-hover-cache'
@@ -51,6 +51,18 @@ import {
   openFileOnBotPage,
   revealFolderOnBotPage,
 } from '@renderer/features/bots/bot-open-targets'
+import {
+  forgetFilePanel,
+  hasUnsavedEdits,
+  heldElsewhere,
+  notePanel,
+  panelProjectMap,
+  panelProjects,
+  panelsOf,
+  pinFileAcrossPanels,
+  pinUnsavedPreviewTab,
+  resolvePanelProject,
+} from './file-panels'
 import { followFileReviewMoves, pruneRemovedFileReviews } from './file-reviews'
 import { useGitStore } from './git'
 import { hostPlatformById, useHostPlatformsStore } from './host-platforms'
@@ -65,7 +77,6 @@ import {
   closeDoc,
   closeFileTabInView,
   docKey,
-  keepDoc,
   openDoc,
   openFileTab,
   openSingleTab,
@@ -173,6 +184,16 @@ export interface DiffTarget {
   oldPath: string | null
   /** The commit, or null for the working tree against HEAD. */
   ref: string | null
+  /** When true with a non-null `ref`, compares that commit against the working tree. */
+  toWorkingTree?: boolean
+  /** Optional base commit when comparing two refs, such as a pull request's merge-base to head. */
+  baseRef?: string | null
+  /** Pull/merge request URL when this diff belongs to a PR's changed files list. */
+  prUrl?: string
+  /** Target branch name of the PR/MR shown on the left side of split diffs. */
+  prBase?: string
+  /** Source branch name of the PR/MR shown on the right side of split diffs. */
+  prHead?: string
   /** The same file as the Files pane names it, or null when it lies outside the project. */
   projectFile: string | null
   /** Repository root when viewing a diff from a sub-repository or added repository folder. */
@@ -221,6 +242,8 @@ interface FilesStore {
   pendingQueue: PendingClose[]
   /** By `diffKey`, what the diff tabs of a project's sessions have read. */
   diffs: Record<string, DiffView>
+  /** Monotonic per-project refresh counter bumped by `refreshFiles` for inline diff viewers. */
+  refreshTick: Record<string, number>
   /** By `agentFolderKey`, the folder a session's agent keeps its own files in, null for none. */
   agentFolders: Record<string, string | null>
   clipboard: FileClipboard | null
@@ -247,6 +270,7 @@ export const useFilesStore = create<FilesStore>()(() => ({
   pending: null,
   pendingQueue: [],
   diffs: {},
+  refreshTick: {},
   agentFolders: {},
   clipboard: null,
   folderReads: {},
@@ -1169,9 +1193,13 @@ export function ensureLinkChecked(
 const UNWATCH_DELAY_MS = 1000
 const unwatching = new Map<string, ReturnType<typeof setTimeout>>()
 
+const hostWatches = new KeepTrying()
+
 function watchOnHost(projectPath: string): void {
   // A host from before `files.watch` refreshes on focus and git status alone.
-  void host('files.watch', { projectPath }).catch(() => {})
+  void hostWatches.start(projectPath, () => host('files.watch', { projectPath }), {
+    again: timedOut,
+  })
 }
 
 /**
@@ -1207,6 +1235,7 @@ export function watchFiles(projectPath: string): () => void {
       projectPath,
       setTimeout(() => {
         unwatching.delete(projectPath)
+        hostWatches.stop(projectPath)
         void host('files.unwatch', { projectPath }).catch(() => {})
       }, UNWATCH_DELAY_MS),
     )
@@ -1283,25 +1312,7 @@ function fresh(path: string, line: number | null, content: FileContent | null): 
   }
 }
 
-// The project each side panel works in, as its row and its opens say. A tab belongs to its panel,
-// while a file's text and edits are the project's, shared by every panel that has it open.
-const panelProjects = new Map<string, string>()
-
-/** A side panel's word on the project it works in. */
-export function notePanel(panel: string, projectPath: string): void {
-  panelProjects.set(panel, projectPath)
-}
-
-const panelsOf = (projectPath: string): string[] =>
-  [...panelProjects].flatMap(([panel, project]) => (project === projectPath ? [panel] : []))
-
-/** Whether a panel of the project other than `except` has the tab. */
-function heldElsewhere(projectPath: string, key: string, except: string): boolean {
-  const { sideDocs } = useViewStore.getState()
-  return panelsOf(projectPath).some(
-    (panel) => panel !== except && sideDocs[panel]?.some((tab) => docKey(tab) === key),
-  )
-}
+export { forgetFilePanel, notePanel }
 
 /** The side panel in view, when the target view works in `projectPath`. */
 function panelIn(projectPath: string, fromPanel = false): string | null {
@@ -1366,17 +1377,35 @@ function setFiles(projectPath: string, files: OpenFile[]): void {
 
 export const diffKey = (projectPath: string, id: string): string => `${projectPath}\0${id}`
 
-/** A diff tab's id within its panel: optional repo root, the commit, then the file. */
-export const diffId = (target: Pick<DiffTarget, 'path' | 'ref' | 'repoPath'>): string =>
-  target.repoPath
-    ? `${target.repoPath}\0${target.ref ?? ''}:${target.path}`
-    : `${target.ref ?? ''}:${target.path}`
+/** A diff tab's id within its panel: optional repo root, the commit or span, then the file. */
+export const diffId = (
+  target: Pick<DiffTarget, 'path' | 'ref' | 'baseRef' | 'repoPath' | 'toWorkingTree'>,
+): string => {
+  const span =
+    target.toWorkingTree && target.ref
+      ? `${target.ref}..wt`
+      : target.baseRef
+        ? `${target.baseRef}..${target.ref ?? ''}`
+        : (target.ref ?? '')
+  return target.repoPath ? `${target.repoPath}\0${span}:${target.path}` : `${span}:${target.path}`
+}
 
 /** Forgets what a closed tab read, unless another panel of the project still has the tab. */
-function release(panel: string, projectPath: string, tab: DocTab): void {
+function release(
+  panel: string,
+  projectPath: string,
+  tab: DocTab,
+  options: { allowDirty?: boolean } = {},
+): void {
   if (tab.kind === 'artifact' || tab.kind === 'plugin') return
-  if (heldElsewhere(projectPath, docKey(tab), panel)) return
+  if (heldElsewhere(projectPath, docKey(tab), panel)) {
+    if (tab.kind === 'file' && hasUnsavedEdits(findFile(projectPath, tab.id))) {
+      pinFileAcrossPanels(projectPath, tab.id)
+    }
+    return
+  }
   if (tab.kind === 'file') {
+    if (!options.allowDirty && hasUnsavedEdits(findFile(projectPath, tab.id))) return
     clearFileReadGen(projectPath, tab.id)
     dropBuffer(projectPath, tab.id)
     setFiles(
@@ -1397,7 +1426,7 @@ function release(panel: string, projectPath: string, tab: DocTab): void {
 /** Takes a file or diff tab off the panel's row, with what it read. */
 export function closeFileDoc(panel: string, projectPath: string, tab: DocTab): void {
   closeDoc(panel, docKey(tab))
-  release(panel, projectPath, tab)
+  release(panel, projectPath, tab, { allowDirty: true })
 }
 
 function hasFileTabInPanel(panel: string, path: string): boolean {
@@ -1423,8 +1452,26 @@ function canPromptClose(item: PendingClose): boolean {
 function closeOneFileTab(panel: string, projectPath: string, path: string): boolean {
   const closed = closeFileTabInView(panel, `file:${path}`)
   if (!closed) return false
-  release(panel, projectPath, closed)
+  release(panel, projectPath, closed, { allowDirty: true })
   return true
+}
+
+/**
+ * Closes a single file tab safely: auto-saves non-conflicted dirty edits first, re-checks the
+ * buffer identity and unsaved state before releasing, and asks when closing the last dirty tab.
+ */
+export function requestCloseFileTab(panel: string, projectPath: string, path: string): void {
+  const open = findFile(projectPath, path)
+  if ((open?.dirty || open?.saving) && !open.changedOnDisk && !open.agent) {
+    const askedBuffer = getBuffer(projectPath, path)
+    void autoSaveFile(projectPath, path).then(() => {
+      if (!hasFileTabInPanel(panel, path)) return
+      if (askedBuffer && getBuffer(projectPath, path) !== askedBuffer) return
+      if (!asksBeforeClose(panel, projectPath, path)) closeFileTab(panel, projectPath, path)
+    })
+    return
+  }
+  if (!asksBeforeClose(panel, projectPath, path)) closeFileTab(panel, projectPath, path)
 }
 
 /** Closes an open file tab inside the panel's unified Files workspace. */
@@ -1488,7 +1535,7 @@ export async function closeFileTabsBatch(
         await autoSaveFile(projectPath, path)
         if (!stillAsked(path)) return
         const latest = findFile(projectPath, path)
-        if (!latest?.dirty || heldElsewhere(projectPath, `file:${path}`, panel)) {
+        if (!hasUnsavedEdits(latest) || heldElsewhere(projectPath, `file:${path}`, panel)) {
           if (closeOneFileTab(panel, projectPath, path)) closed.push(path)
           return
         }
@@ -1587,11 +1634,16 @@ export function openFile(
   if (!panel) return
   notePanel(panel, projectPath)
   const { agent, sessionId, preview, fromPanel } = options
+  const id = resolved ? resolved.tabId : path
+  // A file with unsaved edits (including disk conflicts) is pinned in every panel that opens it.
+  const effectivePreview = preview === true && !hasUnsavedEdits(findFile(projectPath, id))
+  if (effectivePreview) {
+    pinUnsavedPreviewTab(panel, id, (tabId) => hasUnsavedEdits(findFile(projectPath, tabId)))
+  }
   const place: OpenDocOptions = {
-    ...(preview !== undefined && { preview }),
+    ...(preview !== undefined && { preview: effectivePreview }),
     ...(fromPanel !== undefined && { fromPanel }),
   }
-  const id = resolved ? resolved.tabId : path
   const replaced = openFileTab(
     panel,
     {
@@ -1679,7 +1731,6 @@ export function showOpenFile(projectPath: string, tab: Extract<DocTab, { kind: '
 }
 
 const WINDOWS_ROOT_PATH = /^(?:[a-z]:(?:[\\/]|$)|\\\\)/i
-const DRAFT_NO_PROJECT_PREFIX = `${DRAFT_BROWSER_PREFIX}no-project:`
 
 type ResolvedClipboardHost = { ok: true; hostId: string | null } | { ok: false }
 
@@ -1785,21 +1836,6 @@ export function resolveFileTargetPlatform(
   }
 
   return inferPlatformFromPath(projectPath) ?? localPlatform
-}
-
-function resolvePanelProject(panel: string): string | undefined {
-  const noted = panelProjects.get(panel)
-  if (noted) return noted
-  const summary = useSessionsStore.getState().byId[panel]
-  if (summary) {
-    const folder = sessionFolder(summary)
-    if (folder) return folder
-  }
-  if (panel.startsWith(DRAFT_BROWSER_PREFIX) && !panel.startsWith(DRAFT_NO_PROJECT_PREFIX)) {
-    const path = panel.slice(DRAFT_BROWSER_PREFIX.length)
-    if (path) return path
-  }
-  return undefined
 }
 
 export interface FilePathSyncOptions {
@@ -1917,13 +1953,7 @@ export function followMoves(
 
   followFileReviewMoves(projectPath, moves, { platform, resolvePanelProject })
 
-  const panelOwners = new Map<string, string>(panelProjects)
-  for (const panel of Object.keys(useViewStore.getState().sideDocs)) {
-    if (panelOwners.has(panel)) continue
-    const owner = resolvePanelProject(panel)
-    if (owner) panelOwners.set(panel, owner)
-  }
-  for (const [panel, owner] of panelOwners) {
+  for (const [panel, owner] of panelProjectMap()) {
     changeDocs(panel, (tab) =>
       tab.kind === 'file' ? movedFileTab(owner, projectPath, tab, moved) : tab,
     )
@@ -2037,13 +2067,7 @@ export function closeRemoved(
   pruneRemovedFileReviews(projectPath, paths, { platform, resolvePanelProject })
 
   const { sideDocs } = useViewStore.getState()
-  const panelOwners = new Map<string, string>(panelProjects)
-  for (const panel of Object.keys(sideDocs)) {
-    if (panelOwners.has(panel)) continue
-    const owner = resolvePanelProject(panel)
-    if (owner) panelOwners.set(panel, owner)
-  }
-  for (const [panel, owner] of panelOwners) {
+  for (const [panel, owner] of panelProjectMap()) {
     for (const tab of sideDocs[panel] ?? []) {
       if (tab.kind === 'file' && isFileTabRemoved(owner, projectPath, tab, gone)) {
         closeFileTabInView(panel, docKey(tab))
@@ -2089,8 +2113,11 @@ let pendingGen = 0
  * panel's tab would keep. Asks "Save changes?" when it does.
  */
 export function asksBeforeClose(panel: string, projectPath: string, path: string): boolean {
-  if (!findFile(projectPath, path)?.dirty) return false
-  if (heldElsewhere(projectPath, `file:${path}`, panel)) return false
+  if (!hasUnsavedEdits(findFile(projectPath, path))) return false
+  if (heldElsewhere(projectPath, `file:${path}`, panel)) {
+    pinFileAcrossPanels(projectPath, path)
+    return false
+  }
   pendingGen += 1
   useFilesStore.setState({ pending: { projectPath, panel, path }, pendingQueue: [] })
   return true
@@ -2157,7 +2184,7 @@ export function setDirty(projectPath: string, path: string, dirty: boolean): voi
     }),
   })
   // A file with unsaved edits is never the preview tab, which the next click would replace.
-  if (dirty) for (const panel of panelsOf(projectPath)) keepDoc(panel, `file:${path}`)
+  if (dirty) pinFileAcrossPanels(projectPath, path)
 }
 
 /** Shows a Markdown file rendered instead of its source, from the top. */
@@ -2717,6 +2744,9 @@ export async function saveAll(): Promise<boolean> {
 
 /** Lists the files and reads what the shown tab has again, after a change on disk or on focus. */
 export function refreshFiles(projectPath: string): void {
+  useFilesStore.setState((s) => ({
+    refreshTick: { ...s.refreshTick, [projectPath]: (s.refreshTick[projectPath] ?? 0) + 1 },
+  }))
   invalidateLinkChecks(projectPath, { keepExisting: true, recheckExisting: true })
   const view = useViewStore.getState()
   const shown = new Map<string, { owner: string; tab: DocTab }>()
@@ -2744,7 +2774,7 @@ export function refreshFiles(projectPath: string): void {
   }
   for (const { owner, tab } of shown.values()) {
     // The working tree's side of a diff changes with the files.
-    if (tab.kind === 'diff' && tab.ref === null) void readDiff(owner, tab)
+    if (tab.kind === 'diff' && (tab.ref === null || tab.toWorkingTree)) void readDiff(owner, tab)
     else if (tab.kind === 'file') void readOpenFile(owner, tab.id)
   }
   if (useFilesStore.getState().byProject[projectPath] || inFlight.has(projectPath)) {
@@ -2763,13 +2793,15 @@ async function readDiff(projectPath: string, target: DiffTarget): Promise<void> 
     )
   }
   try {
-    const { path, oldPath, ref, repoPath } = target
+    const { path, oldPath, ref, baseRef, repoPath, toWorkingTree } = target
     settle({
       result: await host('git.fileDiff', {
         projectPath: repoPath ?? projectPath,
         path,
         oldPath,
         ref,
+        ...(baseRef ? { baseRef } : {}),
+        ...(toWorkingTree ? { toWorkingTree: true } : {}),
       }),
       error: null,
     })
@@ -2787,18 +2819,43 @@ export function showOpenDiff(projectPath: string, target: DiffTarget): void {
   void readDiff(projectPath, target)
 }
 
+/** Reloads an open diff tab and resolves once the updated diff is stored. */
+export function reloadOpenDiff(projectPath: string, target: DiffTarget): Promise<void> {
+  const key = diffKey(projectPath, diffId(target))
+  if (!useFilesStore.getState().diffs[key]) {
+    useFilesStore.setState((s) => ({ diffs: { ...s.diffs, [key]: { result: null, error: null } } }))
+  }
+  return readDiff(projectPath, target)
+}
+
 /**
  * Shows a file's change in a diff tab of the side panel in view: the tab it has, or for a
  * `preview` open the preview tab's place, else a new tab.
  */
 export function openDiff(projectPath: string, target: DiffTarget, options?: OpenDocOptions): void {
-  const { path, oldPath, ref, projectFile, repoPath } = target
+  const {
+    path,
+    oldPath,
+    ref,
+    baseRef,
+    prUrl,
+    prBase,
+    prHead,
+    projectFile,
+    repoPath,
+    toWorkingTree,
+  } = target
   const tab: Extract<DocTab, { kind: 'diff' }> = {
     kind: 'diff',
     id: diffId(target),
     path,
     oldPath,
     ref,
+    ...(toWorkingTree ? { toWorkingTree: true } : {}),
+    ...(baseRef && { baseRef }),
+    ...(prUrl && { prUrl }),
+    ...(prBase && { prBase }),
+    ...(prHead && { prHead }),
     projectFile,
     ...(repoPath && { repoPath }),
     preview: options?.preview ?? false,

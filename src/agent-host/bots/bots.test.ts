@@ -46,7 +46,7 @@ import { RoutinesManager } from '../routines/manager'
 import { routinesFile } from '../storage'
 import { parseStoredAvatarRig } from '@shared/avatar-rig'
 import { AvatarPackStore } from './avatar-packs'
-import { BotManager } from './manager'
+import { QuietBotManager as BotManager } from '../testing/bot-manager'
 import { legacyView } from './grants'
 import type { BotManagerDeps, BotSessionBridge } from './manager-deps'
 import { BotStorage } from './storage'
@@ -475,27 +475,29 @@ describe('BotManager & BotTools', () => {
 
     // Custom avatar upload (valid PNG) and read-back.
     const tinyPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64')
-    const updated = await manager.uploadAvatar(bot.id, 'image/png', tinyPng)
+    const updated = await manager.avatars.upload(bot.id, 'image/png', tinyPng)
     expect(updated.avatar.kind).toBe('image')
-    const dataUrl = await manager.readAvatar(bot.id)
+    const dataUrl = await manager.avatars.read(bot.id)
     expect(dataUrl?.dataUrl).toMatch(/^data:image\/png;base64,/)
 
     // Devices keep an image by its file's name, so another image of the same type has another name.
     const before = (updated.avatar as { file: string }).file
-    const second = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0b]).toString('base64')
-    const changed = await manager.uploadAvatar(bot.id, 'image/png', second)
+    const second = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01]).toString(
+      'base64',
+    )
+    const changed = await manager.avatars.upload(bot.id, 'image/png', second)
     const after = (changed.avatar as { file: string }).file
     expect(after).not.toBe(before)
     // A device that still asks for the old file gets the new image, and the old one is gone.
-    expect(await manager.readAvatar(bot.id, before)).toEqual({
+    expect(await manager.avatars.read(bot.id, before)).toEqual({
       dataUrl: `data:image/png;base64,${second}`,
     })
     const dir = path.join(tmpDir, 'bots', bot.id)
     const kept = (await readdir(dir)).filter((name) => name.startsWith('avatar'))
     expect(kept).toEqual([after])
     // The same image again keeps its file.
-    await manager.uploadAvatar(bot.id, 'image/png', second)
-    expect((await manager.readAvatar(bot.id))?.dataUrl).toBe(`data:image/png;base64,${second}`)
+    await manager.avatars.upload(bot.id, 'image/png', second)
+    expect((await manager.avatars.read(bot.id))?.dataUrl).toBe(`data:image/png;base64,${second}`)
   })
 
   it('applies desktop-installed avatar pack bundles to a remote/WSL2 Bot without local pack installation (#8209)', async () => {
@@ -550,14 +552,14 @@ describe('BotManager & BotTools', () => {
 
       // Target host has no packs installed, so applying without a bundle fails with not_found.
       expect(await manager.avatarPacks.list()).toEqual([])
-      await expect(manager.applyPackAvatar(bot.id, 'micah', 'alex', 'amber')).rejects.toMatchObject(
-        { code: 'not_found' },
-      )
+      await expect(
+        manager.avatars.applyPack(bot.id, 'micah', 'alex', 'amber'),
+      ).rejects.toMatchObject({ code: 'not_found' })
 
       // Transferring the bundle from desktop host writes self-contained state files to the Bot dir.
       const bundle = await desktopPacks.readAvatarBundle('micah', 'alex')
       expect(bundle).not.toBeNull()
-      const applied = await manager.applyPackAvatar(bot.id, 'micah', 'alex', 'amber', bundle!)
+      const applied = await manager.avatars.applyPack(bot.id, 'micah', 'alex', 'amber', bundle!)
       expect(applied.avatar).toEqual({
         kind: 'pack',
         packId: 'micah',
@@ -575,8 +577,8 @@ describe('BotManager & BotTools', () => {
 
       // Even after uninstalling the pack on the desktop host, the target Bot serves every state.
       await desktopPacks.remove('micah')
-      const idleRead = await manager.readAvatar(bot.id, states.idle)
-      const workingRead = await manager.readAvatar(bot.id, states.working)
+      const idleRead = await manager.avatars.read(bot.id, states.idle)
+      const workingRead = await manager.avatars.read(bot.id, states.working)
       expect(idleRead?.dataUrl).toMatch(/^data:image\/svg\+xml;base64,/)
       expect(workingRead?.dataUrl).toMatch(/^data:image\/svg\+xml;base64,/)
       expect(idleRead?.dataUrl).not.toBe(workingRead?.dataUrl)
@@ -631,7 +633,7 @@ describe('BotManager & BotTools', () => {
       const rigBundle = await desktopPacks.readAvatarBundle('rig-pack', 'ghost')
       expect(rigBundle).not.toBeNull()
 
-      const rigged = await manager.applyPackAvatar(
+      const rigged = await manager.avatars.applyPack(
         bot.id,
         'rig-pack',
         'ghost',
@@ -653,16 +655,16 @@ describe('BotManager & BotTools', () => {
         name.startsWith('avatar'),
       )
       expect(left).not.toContain(states.working)
-      const rigData = await manager.readAvatar(bot.id, rigFile)
+      const rigData = await manager.avatars.read(bot.id, rigFile)
       expect(rigData?.dataUrl).toMatch(/^data:application\/json;base64,/)
       const parsedRig = parseStoredAvatarRig(rigData!.dataUrl)
       expect(parsedRig?.body.shapes[0]).toMatchObject({ k: 'sprite', asset: rigAssets[0] })
-      const spriteData = await manager.readAvatar(bot.id, rigAssets[0]!)
+      const spriteData = await manager.avatars.read(bot.id, rigAssets[0]!)
       expect(spriteData?.dataUrl).toMatch(/^data:image\/svg\+xml;base64,/)
 
       // Reject unsafe transferred bundles directly in BotManager without clobbering existing avatar.
       await expect(
-        manager.applyPackAvatar(bot.id, 'rig-pack', 'ghost', undefined, {
+        manager.avatars.applyPack(bot.id, 'rig-pack', 'ghost', undefined, {
           mode: 'fullBleed',
           files: {
             idle: {
@@ -1923,6 +1925,23 @@ describe('BotManager & BotTools', () => {
       expect(remoteCalls.some((c) => c.kind === 'work_delivery' && c.op === 'clean')).toBe(true),
     )
 
+    // That computer knows better whether the session works; its refusal leaves the card as it was.
+    const answering = remoteHook
+    remoteHook = (call) =>
+      call.kind === 'work_delivery' && call.op === 'clean'
+        ? { ok: true, data: { result: 'kept', refused: 'running' } }
+        : undefined
+    await expect(manager.deliveryAction(work.id, 'discard')).rejects.toMatchObject({
+      why: 'running',
+    })
+    const refused = (await manager.workOf(bot.id)).find((w) => w.id === work.id)!
+    expect(refused.delivery?.choice).toBeUndefined()
+    remoteHook = answering
+    remoteCalls.splice(
+      remoteCalls.findLastIndex((c) => c.kind === 'work_delivery' && c.op === 'clean'),
+      1,
+    )
+
     const done = await manager.deliveryAction(work.id, 'discard')
     expect(done.delivery).toMatchObject({ choice: 'discard' })
     expect(done.delivery?.cleanedAt).toBeDefined()
@@ -2074,7 +2093,8 @@ describe('BotManager & BotTools', () => {
     expect(syncCalls()).toHaveLength(2)
     failRollbackSync = false
 
-    // 6. A concurrent terminal action (`discard`) must not be clobbered when an earlier send fails.
+    // 6. While an answer is on its way to the session, a `discard` is refused here, without asking
+    //    that computer, which may be too old to check; the failed send leaves the card as it was.
     sendGate = new Promise<void>((resolve) => {
       releaseSendGate = resolve
     })
@@ -2082,15 +2102,16 @@ describe('BotManager & BotTools', () => {
     syncCount = 0
     const pendingContinue = manager.deliveryAction(work.id, 'continue')
     await vi.waitFor(() => expect(remoteCalls.some((c) => c.kind === 'send_session')).toBe(true))
-    const discarded = await manager.deliveryAction(work.id, 'discard')
-    expect(discarded.delivery?.choice).toBe('discard')
-    expect(discarded.delivery?.cleanedAt).toBeDefined()
+    await expect(manager.deliveryAction(work.id, 'discard')).rejects.toMatchObject({
+      why: 'running',
+    })
+    expect(remoteCalls.some((c) => c.kind === 'work_delivery' && c.op === 'clean')).toBe(false)
     releaseSendGate!()
     await expect(pendingContinue).rejects.toThrow(/Remote session send timeout/)
     const finalWork = (await manager.workOf(bot.id)).find((w) => w.id === work.id)!
-    expect(finalWork.delivery?.choice).toBe('discard')
-    expect(finalWork.delivery?.cleanedAt).toBeDefined()
-    expect(syncCalls().map((c) => c.delivery.choice)).toEqual([undefined, 'discard'])
+    expect(finalWork.delivery?.choice).toBeUndefined()
+    expect(finalWork.delivery?.held).toBe(true)
+    expect(syncCalls().map((c) => c.delivery.choice)).toEqual([undefined, undefined])
   })
 
   it('settles direct-reply handoffs on first main turn and cleans up persisted tracking (#3214)', async () => {
@@ -6156,8 +6177,8 @@ describe('Bot work waits for offline computers and resumes cut-off work (#3695)'
           }
         }
         if (call.kind === 'move_bot') {
-          await target!.moveIn(call.bundle, 'macbook')
-          return { ok: true, data: null }
+          const moved = await target!.moveIn(call.bundle, 'macbook')
+          return { ok: true, data: moved }
         }
         return { ok: true, data: null }
       },
@@ -6359,8 +6380,8 @@ describe('Bot work waits for offline computers and resumes cut-off work (#3695)'
         }
         if (call.kind === 'move_bot') {
           if (!allowMove) return { ok: false, code: 'failed', message: 'target rejected move' }
-          await target.moveIn(call.bundle, 'macbook')
-          return { ok: true, data: null }
+          const moved = await target.moveIn(call.bundle, 'macbook')
+          return { ok: true, data: moved }
         }
         return { ok: true, data: null }
       },
@@ -12918,7 +12939,7 @@ describe('Bot read-only mode worktree bypass and handoff full-access preservatio
     }
   })
 
-  it('preserves cached paired hosts as offline on bridge discovery timeout and recovers without losing writer-queue work (#5862)', async () => {
+  it('keeps cached paired hosts as stale on bridge discovery timeout and recovers without losing writer-queue work (#5862)', async () => {
     const tmp = await mkdtemp(path.join(os.tmpdir(), 'kettu-bots-5862-'))
     const localSessions = makeFakeSessionBridge()
     let nowMs = 50_000
@@ -12997,14 +13018,15 @@ describe('Bot read-only mode worktree bypass and handoff full-access preservatio
         load: { workingSessions: 2 },
       })
 
-      // 2. When bridge list_targets times out (ok: false), preserve cached paired hosts as offline
-      //    with preserved projects and cleared load, and do NOT mark the cache fresh.
+      // 2. When bridge list_targets times out (ok: false), keep cached paired hosts as stale
+      //    with their projects and cleared load, and do NOT mark the cache fresh.
       listTargetsMode = 'timeout'
       const degraded = await mgr.listTargets()
       expect(degraded.find((t) => t.hostId === 'remote-linux')).toMatchObject({
         hostId: 'remote-linux',
         name: 'Office Linux',
-        online: false,
+        online: true,
+        stale: true,
         projects: [{ path: '/srv/api', name: 'api' }],
         load: null,
       })
@@ -13013,7 +13035,8 @@ describe('Bot read-only mode worktree bypass and handoff full-access preservatio
       const degradedForBot = await mgr.listTargetsForBot(bot.id)
       expect(degradedForBot.authorized.find((t) => t.hostId === 'remote-linux')).toMatchObject({
         hostId: 'remote-linux',
-        online: false,
+        online: true,
+        stale: true,
         projects: [{ path: '/srv/api', name: 'api' }],
       })
 

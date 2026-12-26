@@ -24,7 +24,7 @@ const CHOICE_KEYS = new Set([
 ])
 const ID_KEY = /(?:^id|Id)$/
 const IDS_KEY = /Ids$/
-const SECRET_KEY = /key|token|secret|passw|credential/i
+const SECRET_KEY = /key|token|secret|passw|credential|cookie|bearer|^(?:x[_-])?auth$/i
 const MAX_ID_CHARS = 128
 const MAX_LISTED_IDS = 20
 
@@ -36,10 +36,12 @@ const READS = new Set([
   'branches',
   'changes',
   'check',
+  'checkFailures',
   'checkFolder',
   'checkOpen',
   'collect',
   'comments',
+  'commitAuthorAvatars',
   'complete',
   'consents',
   'content',
@@ -52,6 +54,7 @@ const READS = new Set([
   'environment',
   'file',
   'fileDiff',
+  'gatewayModels',
   'get',
   'held',
   'importableTitles',
@@ -70,9 +73,12 @@ const READS = new Set([
   'presets',
   'previewImportable',
   'pullRequest',
+  'pullRequestDiscussions',
+  'pullRequestFiles',
   'read',
   'readFirstOptions',
   'readOptions',
+  'refreshGateway',
   'refreshOptions',
   'replay',
   'repositories',

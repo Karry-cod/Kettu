@@ -8,6 +8,7 @@ export const SCENARIOS = [
   'parallel-permissions',
   'cancel',
   'long-turn',
+  'quiet-turn',
   'crash',
   'error',
   'auth-required',
@@ -37,6 +38,7 @@ export const SCENARIOS = [
   'artifacts',
   'report',
   'tables',
+  'cards',
   'open-site',
   'browser',
   'device',
@@ -69,6 +71,9 @@ export const SCENARIO_DESCRIPTIONS: Record<ScenarioName, { description: string; 
   cancel: { description: 'A long turn that honors cancellation', hint: '--ignore-cancel' },
   'long-turn': {
     description: 'Thinks, reads, runs commands and edits until you cancel, as the context grows',
+  },
+  'quiet-turn': {
+    description: 'One command that runs until you cancel the turn, with nothing new coming in',
   },
   crash: { description: 'Exits mid-turn with a non-zero code', hint: '--code <n> --silent' },
   error: {
@@ -144,7 +149,7 @@ export const SCENARIO_DESCRIPTIONS: Record<ScenarioName, { description: string; 
     hint:
       '--read <artifact id> --site <image in the project> --type <document|slides|sheet> ' +
       '--from <folder in the project>... --until-cancel --child <id> ' +
-      '--meta <session id|none> --execute --write <artifact id> --every <ms a streamed piece waits>',
+      '--meta <session id|none> --execute --write <artifact id> --frame <file|id|name> --every <ms a streamed piece waits>',
   },
   'open-site': {
     description: 'Opens a site through the browser tools, which asks the user for a new one',
@@ -169,6 +174,11 @@ export const SCENARIO_DESCRIPTIONS: Record<ScenarioName, { description: string; 
   report: { description: 'Short Chinese notes between runs of work, then a report' },
   tables: {
     description: 'Five tables: long, wide, long paths and a URL, many columns, and Chinese',
+  },
+  cards: {
+    description:
+      'Every card an agent can draw in its reply, only the ones named, or one it makes with save',
+    hint: 'chart choice ... | save',
   },
   content: {
     description:
@@ -211,6 +221,7 @@ export interface ScenarioOptions {
   meta: string | null // artifacts: the session id the calls name instead; none names none
   execute: boolean // artifacts: the calls run inside one tool call, as OpenCode's Code Mode runs them
   write: string | null // artifacts: the artifact to change with one write whose arguments stream
+  frame: string | null // artifacts: canvas frame file, id or name to target with --write or --read
   everyMs: number // artifacts: how long each streamed piece of a write's arguments waits
   silent: boolean // error, crash: fails before writing anything
   summaries: boolean // reasoning: short summaries in place of the raw reasoning
@@ -296,7 +307,16 @@ export function chooseScenario(prompt: string, env: Env): ScenarioChoice {
   }
   if (!scenario) {
     const fallback = env.FAKE_AGENT_SCENARIO
-    scenario = fallback && isScenario(fallback) ? fallback : 'basic-turn'
+    if (fallback && isScenario(fallback)) {
+      scenario = fallback
+    } else if (
+      /\bart_[0-9A-HJKMNP-TV-Z]{26}\b/.test(trimmed) &&
+      /\bthr_[0-9A-HJKMNP-TV-Z]{26}\b/.test(trimmed)
+    ) {
+      scenario = 'artifacts'
+    } else {
+      scenario = 'basic-turn'
+    }
   }
 
   const withdraw = flagValue(args, 'withdraw')
@@ -326,6 +346,7 @@ export function chooseScenario(prompt: string, env: Env): ScenarioChoice {
     meta: flagValue(args, 'meta') || null,
     execute: flagValue(args, 'execute') !== undefined,
     write: flagValue(args, 'write') || null,
+    frame: flagValue(args, 'frame') || null,
     everyMs: parseNumber(flagValue(args, 'every')) ?? 90,
     silent: flagValue(args, 'silent') !== undefined,
     summaries: flagValue(args, 'summaries') !== undefined,

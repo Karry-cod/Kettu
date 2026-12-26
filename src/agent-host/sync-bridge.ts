@@ -3,6 +3,7 @@
 // optional.routines、optional.providers），保证内存态、磁盘落盘与渲染层广播实时一致，
 // 且任一子模块异常时优雅降级，绝不拖垮其他已就绪域。
 
+import { append } from '@shared/append'
 import type { Project, ProjectGroup } from '@shared/agent-host'
 import {
   disambiguatedPortableProjectKey,
@@ -49,7 +50,8 @@ export interface AgentHostSyncBridgeDeps {
   bots: Pick<BotManager, 'exportPersonasForSync' | 'syncUpsertPersona' | 'syncDeletePersona'> &
     Partial<Pick<BotManager, 'hasSyncableBot'>>
   routines: Pick<RoutinesManager, 'listRawForSync' | 'syncUpsertTemplate' | 'syncDeleteTemplate'>
-  providers: Pick<ProviderLibrary, 'list' | 'syncUpsertStructure' | 'syncRemoveStructure'>
+  providers: Pick<ProviderLibrary, 'list' | 'syncUpsertStructure' | 'syncRemoveStructure'> &
+    Partial<Pick<ProviderLibrary, 'isUnread' | 'listComplete'>>
   /** 可选：工作流库（提供插件工作流过滤列表，并在同步写入/删除工作流后刷新广播）。 */
   workflows?: Pick<WorkflowLibrary, 'pluginWorkflowIds' | 'syncRefresh'>
   /** Optional memory service: builtin layers sync under `memory`; routing config syncs under `settings`. */
@@ -60,7 +62,7 @@ export interface AgentHostSyncBridgeDeps {
   /** 返回当前本机已打开/登记的项目列表，用于 Routine、Memory 与项目元数据按项目名自动关联。 */
   listProjects: () => readonly Pick<
     Project,
-    'path' | 'name' | 'archivedAt' | 'icon' | 'scripts' | 'pinnedAt' | 'groupId'
+    'path' | 'name' | 'archivedAt' | 'icon' | 'scripts' | 'pinnedAt' | 'pinScope' | 'groupId'
   >[]
   /** 可选：返回当前本机的侧栏项目分组列表，用于跨机同步项目所属分组名。 */
   listProjectGroups?: () => readonly ProjectGroup[]
@@ -99,7 +101,7 @@ export {
 
 type SyncProjectInput = Pick<
   Project,
-  'path' | 'name' | 'archivedAt' | 'icon' | 'scripts' | 'pinnedAt' | 'groupId'
+  'path' | 'name' | 'archivedAt' | 'icon' | 'scripts' | 'pinnedAt' | 'pinScope' | 'groupId'
 >
 
 type ProjectIdentity = PortableProjectIdentity<SyncProjectInput>
@@ -181,9 +183,14 @@ export class AgentHostSyncBridge {
       botPersonasRead,
       parts.read('optional.routines', 'routines', () => this.deps.routines.listRawForSync()),
       // What a plugin added comes and goes with it, on the computer it is installed on.
-      parts.read('optional.modelProviders', 'model providers', async () =>
-        this.deps.providers.list().filter(({ id }) => pluginProvider(id) === null),
-      ),
+      this.deps.providers.isUnread || this.deps.providers.listComplete === false
+        ? (() => {
+            parts.skip('optional.modelProviders')
+            return Promise.resolve(null)
+          })()
+        : parts.read('optional.modelProviders', 'model providers', async () =>
+            this.deps.providers.list().filter(({ id }) => pluginProvider(id) === null),
+          ),
       readMemory('global', () => this.readMemories({ layer: 'global' }, { layer: 'global' })),
       readMemory('project', async (signal) => {
         const identities = await getProjectIdentities()
@@ -199,8 +206,8 @@ export class AgentHostSyncBridge {
               ...(rawFolder ? { folderName: rawFolder } : {}),
             },
           )
-          read.memories.push(...memories)
-          read.deleted.push(...deleted)
+          append(read.memories, memories)
+          append(read.deleted, deleted)
         }
         return { ...read, projects: identities.map(memoryProject) }
       }),
@@ -217,8 +224,8 @@ export class AgentHostSyncBridge {
               { layer: 'bot', botId: bot.id },
               { layer: 'bot', botId: bot.id },
             )
-            read.memories.push(...memories)
-            read.deleted.push(...deleted)
+            append(read.memories, memories)
+            append(read.deleted, deleted)
           }
           return read
         })
@@ -304,6 +311,9 @@ export class AgentHostSyncBridge {
           ? (groupNameById.get(project.groupId) ?? null)
           : undefined
         : null
+      // Global ('sidebar') pins stay on this computer alone: omit `pinnedAt` so other computers
+      // keep whatever pin state they have; computer-level pins and unpinned state travel as before.
+      const isGlobalPin = project.pinnedAt != null && project.pinScope === 'sidebar'
       const scripts = project.scripts ? project.scripts.map((script) => ({ ...script })) : []
       projectMetas.push({
         kind: 'project_meta',
@@ -313,7 +323,7 @@ export class AgentHostSyncBridge {
         ...(identity.repoId ? { repoId: identity.repoId } : {}),
         ...(syncIcon !== undefined ? { icon: syncIcon } : {}),
         scripts,
-        ...(project.pinnedAt !== undefined ? { pinnedAt: project.pinnedAt } : {}),
+        ...(!isGlobalPin && project.pinnedAt !== undefined ? { pinnedAt: project.pinnedAt } : {}),
         ...(resolvedGroupName !== undefined ? { groupName: resolvedGroupName } : {}),
       })
     }
@@ -731,11 +741,18 @@ export class AgentHostSyncBridge {
           try {
             const incomingIcon =
               meta.icon?.kind === 'image' && !meta.icon.dataUrl ? undefined : meta.icon
+            const localProject = projectIdentities.find(
+              (identity) => identity.project.path === matchedPath,
+            )?.project
+            const locallyGlobalPinned =
+              localProject?.pinnedAt != null && localProject.pinScope === 'sidebar'
             await this.deps.applyProjectMeta(matchedPath, {
               name: meta.name,
               ...(incomingIcon !== undefined ? { icon: incomingIcon } : {}),
               ...(meta.scripts !== undefined ? { scripts: meta.scripts } : {}),
-              ...(meta.pinnedAt !== undefined ? { pinnedAt: meta.pinnedAt } : {}),
+              ...(!locallyGlobalPinned && meta.pinnedAt !== undefined
+                ? { pinnedAt: meta.pinnedAt }
+                : {}),
               ...(meta.groupName !== undefined ? { groupName: meta.groupName } : {}),
             })
             projectMetaOutcomes.push({ status: 'applied' })

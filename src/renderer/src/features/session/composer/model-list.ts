@@ -1,4 +1,5 @@
 import { MAX_PINNED_MODELS } from '@shared/agent-host'
+import { modelIdNamespace } from '@shared/provider-model-display'
 import type { ConfigOption } from '@shared/thread'
 import { splitName } from './levels'
 
@@ -7,6 +8,8 @@ type Choices = readonly Choice[]
 
 // The main list holds this many models, each with a number key, before More models.
 export const MAIN_MODELS = 4
+/** New models lead the list, but only this many, so they never push out the usual ones. */
+export const LEADING_NEW_MODELS = 2
 
 /** The value whose row stands for the current model: the one it is shown as, else its own. */
 export function shownValue(choices: Choices, current: string | undefined): string | undefined {
@@ -17,6 +20,15 @@ export function shownValue(choices: Choices, current: string | undefined): strin
 export function shownChoice(choices: Choices, current: string | undefined): Choice | undefined {
   const value = shownValue(choices, current)
   return choices.find((c) => c.value === value)
+}
+
+/** The name an agent's own model option shows. */
+export function nameOfModel(
+  model: { value: unknown; choices: Choices } | undefined,
+): string | null {
+  if (!model) return null
+  const value = String(model.value)
+  return shownChoice(model.choices, value)?.name ?? value
 }
 
 /** The kept values, such as favorites, as the rows that stand for them now, each once. */
@@ -227,6 +239,13 @@ function sortByFamily<T>(items: readonly T[], readOf: (item: T) => ModelRead): T
   return [...items].sort((a, b) => compareVersions(key(a), key(b)))
 }
 
+const isNewModel = (read: ModelRead): boolean => read.choice.isNew === true
+
+const newFirst = (reads: readonly ModelRead[]): ModelRead[] => [
+  ...reads.filter(isNewModel),
+  ...reads.filter((read) => !isNewModel(read)),
+]
+
 /** Marks the models below the newest version of their provider's family as older. */
 function markOlder(reads: ModelRead[]): void {
   const families = new Map<string, ModelRead[]>()
@@ -311,6 +330,7 @@ export function modelLists(
     picked.push(...featured)
   } else if (picked.length === 0) {
     const currentModels = all.filter((r) => !r.older)
+    currentModels.filter(isNewModel).slice(0, LEADING_NEW_MODELS).forEach(take)
     if (several)
       for (const value of shownValues(choices, kept.recent ?? [])) take(byValue.get(value))
     else
@@ -323,7 +343,7 @@ export function modelLists(
     if (picked.length === 0) all.forEach(take)
   }
   const hasExplicit = favorites.length > 0 || featured.length > 0
-  const main = hasExplicit ? picked : sortByFamily(picked, self)
+  const main = hasExplicit ? picked : newFirst(sortByFamily(picked, self))
   const chosenValue = shownValue(choices, current)
   const chosen = all.find((r) => r.value === chosenValue) ?? null
   const shownAs = choices.find((c) => c.shownAs && isDefaultChoice(c))?.shownAs ?? null
@@ -401,9 +421,12 @@ export function familyGroups(models: readonly ModelRead[]): ProviderGroup<Family
   }))
 }
 
-/** More models in one list, as their families show them: by provider, each family's newest first. */
+/**
+ * More models in one list, as their families show them: by provider, each family's newest first,
+ * after the models that are new.
+ */
 export function moreInOrder(more: readonly ModelRead[]): ModelRead[] {
-  return familyGroups(more).flatMap((group) => group.items.flatMap((row) => row.models))
+  return newFirst(familyGroups(more).flatMap((group) => group.items.flatMap((row) => row.models)))
 }
 
 /** What a search of the models looks in: the provider, the name and the id. */
@@ -480,4 +503,18 @@ export function resolveProviderModelName(
     if (match) return match.name
   }
   return modelId
+}
+
+/**
+ * A model's name and what qualifies it, without the upstream a gateway writes after the name:
+ * "GLM-5.4 · opencode" of `opencode/glm-5.4` is GLM-5.4.
+ */
+export function nameParts(read: ModelRead): { name: string; short: string; qualifier: string } {
+  if (read.isDefault) return { name: read.name, short: read.name, qualifier: '' }
+  const [short, qualifier] = splitQualifier(read.name)
+  const upstream = modelIdNamespace(rawChoiceModelId(read.choice))?.toLowerCase()
+  const [first = '', ...rest] = qualifier.split(/\s+(?=\()/)
+  if (!upstream || first.toLowerCase() !== upstream) return { name: read.name, short, qualifier }
+  const left = rest.join(' ').replace(/^\((.*)\)$/, '$1')
+  return { name: left ? `${short} (${left})` : short, short, qualifier: left }
 }

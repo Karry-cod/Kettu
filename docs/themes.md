@@ -109,10 +109,10 @@ When `blur-surface`, `blur-sidebar`, or `blur-overlay` is greater than `0px`, Ke
 | `line-height-heading`    | `number` | `1.05` .. `1.7`   | `1.4`    | Section and Markdown heading line height                              |
 | `line-height-title`      | `number` | `1.05` .. `1.6`   | `1.2`    | Display and page title line height                                    |
 | `line-height-tight`      | `number` | `1` .. `1.6`      | `1.35`   | Compact dialog and card title line height                             |
-| `letter-spacing-ui`      | `number` | `-0.04` .. `0.08` | `-0.003` | UI text tracking in `em`                                              |
+| `letter-spacing-ui`      | `number` | `-0.04` .. `0.08` | `0`      | UI text tracking in `em`                                              |
 | `letter-spacing-prose`   | `number` | `-0.04` .. `0.08` | `0`      | Prose tracking in `em`                                                |
-| `letter-spacing-heading` | `number` | `-0.05` .. `0.08` | `-0.008` | Heading tracking in `em`                                              |
-| `letter-spacing-title`   | `number` | `-0.06` .. `0.08` | `-0.015` | Page title tracking in `em`                                           |
+| `letter-spacing-heading` | `number` | `-0.05` .. `0.08` | `0`      | Heading tracking in `em`                                              |
+| `letter-spacing-title`   | `number` | `-0.06` .. `0.08` | `0`      | Page title tracking in `em`                                           |
 | `letter-spacing-code`    | `number` | `-0.04` .. `0.1`  | `0`      | Code tracking in `em`                                                 |
 | `weight-normal`          | `number` | `300` .. `500`    | `400`    | Normal font weight                                                    |
 | `weight-medium`          | `number` | `400` .. `650`    | `500`    | Medium font weight                                                    |
@@ -481,7 +481,7 @@ Each side-panel pane kind exposes a `data-kettu-pane` attribute on `[data-kettu-
 | `[data-kettu-pane="artifacts"]` | Session and project artifacts list pane                      |
 | `[data-kettu-pane="artifact"]`  | Artifact viewer opened in the side panel                     |
 | `[data-kettu-pane="swarm"]`     | Swarm lanes and board pane (side panel and Bot swarm drawer) |
-| `[data-kettu-pane="side-chat"]` | Side chat rail                                               |
+| `[data-kettu-pane="side-chat"]` | Side chat window                                             |
 | `[data-kettu-pane="requests"]`  | Requests inspector pane                                      |
 | `[data-kettu-pane="devices"]`   | Devices simulator and emulator pane                          |
 | `[data-kettu-pane="computer"]`  | Computer use live window pane                                |
@@ -569,6 +569,14 @@ In addition to `data-kettu-*`, these scoped attributes identify named sections a
 [data-kettu-slot='subagent-result'][data-state='failed'] {
   border-left: 2px solid var(--subagent-failed);
 }
+```
+
+## Measuring a Theme
+
+[`tools/theme-bench`](../tools/theme-bench/README.md) runs the same work in an installed Kettu with the built-in theme and with yours, and shows what yours adds at rest, while typing, opening sessions, streaming and scrolling. It names the slowest selectors and lists the usual causes. It is one file without dependencies:
+
+```sh
+node tools/theme-bench/run.mjs path/to/my-theme
 ```
 
 ## Selector Renames and Changelog

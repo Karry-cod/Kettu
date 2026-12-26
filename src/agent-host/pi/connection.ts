@@ -9,7 +9,7 @@
 
 import type { ChildProcess } from 'node:child_process'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { watch as watchFs, type FSWatcher } from 'node:fs'
+import type { FSWatcher } from 'node:fs'
 import { readFile, realpath, rm, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -47,12 +47,14 @@ import {
   type SessionOptions,
   type SessionSetup,
   type SessionTarget,
+  steersInEveryWay,
 } from '../connection'
 import type { HostedContext } from '../driver'
 import { t } from '../i18n'
 import { pathKey, samePath } from '../paths'
 import {
   addTokenTotals,
+  isAheadOnly,
   toolEntryId,
   type MapperContext,
   type MapperOutput,
@@ -69,6 +71,7 @@ import {
   statsMessage,
   type ParsedCommand,
 } from './commands'
+import { readBefore, writtenBefore, type Before } from './before'
 import { buildPiBranches, readPiSessionEntries, resolveEffectiveLeaf } from './branches'
 import { dialogOf } from './dialogs'
 import { PiExtensionUi } from './extension-ui'
@@ -92,13 +95,12 @@ import {
   PROVIDERS_VARIABLE,
   piAutoAllowTools,
   piExtension,
-  piServers,
   SCOPE_STATUS,
   SCOPE_VARIABLE,
-  SERVERS_VARIABLE,
   SKILL_ROOTS_FILE_VARIABLE,
   writePiSkillRootsFile,
 } from './extension'
+import { handMcpServers } from './mcp-extension'
 import {
   checkWindowsCommandLineBudget,
   resolvePiWindowsCommand,
@@ -190,6 +192,7 @@ import {
   type InspectReply,
   type SubagentDiffItem,
 } from './subagents'
+import { watchUntilGone } from '../watch-until-gone'
 
 const START_TIMEOUT_MS = 60_000
 const STATS_TIMEOUT_MS = 2_000
@@ -203,8 +206,6 @@ const PENDING_EVENTS = 2_000
 const STDERR_TAIL = 2_000
 const PAGE_SIZE = 50
 const CHANGELOG_CHARS = 20_000
-/** A file larger than this is not read to show what a `write` replaced. */
-const BEFORE_BYTES = 1024 * 1024
 const RESOURCE_NOT_FOUND = -32002
 const MAX_TIMER_MS = 2 ** 31 - 1
 export const PI_SIGN_IN_METHOD = 'pi_terminal_login'
@@ -355,9 +356,6 @@ interface PendingGate {
   pluginChecked: boolean
   rechecking: boolean
 }
-
-/** The text a file held before a `write` call: null for a new file, undefined when unknown. */
-type Before = string | null | undefined
 
 /** Original payload of a steered message waiting in Pi's steering queue. */
 interface PendingSteer {
@@ -724,7 +722,7 @@ export class PiConnection implements AgentConnection {
         branches: true,
         ownTitles: null,
         logout: false,
-        steering: this.since(STEERING_SINCE),
+        ...steersInEveryWay(this.since(STEERING_SINCE)),
         // Pi takes MCP servers through Kettu's extension, which registers them with its own MCP.
         mcpHttp: tools,
         mcpSse: false,
@@ -758,6 +756,11 @@ export class PiConnection implements AgentConnection {
   }
 
   // Sessions.
+
+  /** Whether its tools go past the host before they run. */
+  private watchesTools(session: Session): boolean {
+    return session.options.watchTools === true || this.context.toolPlugins?.() === true
+  }
 
   /** Maps `SessionOptions.enforcePermissions` / `enforcedPermissionMode` to Pi's policy tier. */
   private enforcedModeOf(options: SessionOptions): PiMode | null {
@@ -1766,6 +1769,7 @@ export class PiConnection implements AgentConnection {
     const command = (await this.context.currentCli?.(this.cli)) ?? this.cli
     this.cli = command
     const args = [...spec.args, '--no-themes']
+    const own = { ...env, ...spec.env }
     const extra: Record<string, string> = {}
     let permissionNonce: string | null = null
     const skillRoots = dedupeSkillRoots(session.options.skillRoots)
@@ -1841,14 +1845,13 @@ export class PiConnection implements AgentConnection {
         extra[PERMISSION_ENFORCED_VARIABLE] = '1'
         if (session.mode !== null) extra[PERMISSION_MODES_VARIABLE] = '1'
         extra[PERMISSION_NONCE_VARIABLE] = nonce
-        if (this.context.toolPlugins?.()) extra[TOOL_CHECK_VARIABLE] = '1'
+        if (this.watchesTools(session)) extra[TOOL_CHECK_VARIABLE] = '1'
         extra[PERMISSION_AUTO_ALLOW_VARIABLE] = JSON.stringify(
           piAutoAllowTools(session.options.mcpServers ?? []),
         )
         extra[SCOPE_VARIABLE] = '1'
         extra[NAVIGATE_VARIABLE] = '1'
-        const servers = piServers(session.options.mcpServers ?? [])
-        if (servers.length > 0) extra[SERVERS_VARIABLE] = JSON.stringify(servers)
+        await handMcpServers(session.options.mcpServers, own, this.platform, args, extra)
         if (piProvider) {
           extra[PROVIDERS_VARIABLE] = JSON.stringify([piProvider])
         }
@@ -1880,11 +1883,7 @@ export class PiConnection implements AgentConnection {
               piAutoAllowTools(session.options.mcpServers ?? []),
             )
           }
-          if (
-            !session.hidden &&
-            this.since(EXTENSION_SINCE) &&
-            this.context.toolPlugins?.() === true
-          ) {
+          if (!session.hidden && this.since(EXTENSION_SINCE) && this.watchesTools(session)) {
             permissionNonce ??= randomBytes(32).toString('hex')
             extra[PERMISSION_NONCE_VARIABLE] = permissionNonce
             extra[TOOL_CHECK_VARIABLE] = '1'
@@ -1892,8 +1891,7 @@ export class PiConnection implements AgentConnection {
           if (session.options.projectTrusted === true) {
             extra[PROJECT_TRUST_VARIABLE] = 'yes'
           }
-          const servers = piServers(session.options.mcpServers ?? [])
-          if (servers.length > 0) extra[SERVERS_VARIABLE] = JSON.stringify(servers)
+          await handMcpServers(session.options.mcpServers, own, this.platform, args, extra)
           if (piProvider) {
             extra[PROVIDERS_VARIABLE] = JSON.stringify([piProvider])
           }
@@ -1916,7 +1914,6 @@ export class PiConnection implements AgentConnection {
       if (session.hidden && start.kind !== 'fork') args.push('--no-session')
       else {
         // Where the user's own settings keep them, never where the folder's `.pi` says.
-        const own = { ...env, ...spec.env }
         args.push('--session-dir', await piSessionDir(own, this.platform, session.cwd))
         if (start.kind === 'fork') args.push('--fork', start.file)
         else if (start.kind === 'resume') {
@@ -3022,7 +3019,7 @@ export class PiConnection implements AgentConnection {
     for (const text of followUp) {
       items.push({ text, images: [], acked: true })
     }
-    return items
+    return items.filter((item) => !isAheadOnly(item.text))
   }
 
   /**
@@ -3175,7 +3172,7 @@ export class PiConnection implements AgentConnection {
     const args = session.mapper.call(callId)?.args
     const file = toolPath(args, session.cwd)
     const content = (args as { content?: unknown } | undefined)?.content
-    const text: Before = name === 'write' && typeof content === 'string' ? content : undefined
+    const text: Before = name === 'write' ? writtenBefore(content) : undefined
     for (const [id, noted] of proc.befores) {
       if (id !== callId && (file === null || noted.file === file)) {
         proc.befores.set(id, { file: noted.file, text: Promise.resolve(text) })
@@ -4294,7 +4291,7 @@ export class PiConnection implements AgentConnection {
   private attachSubagentFsWatcher(tail: LiveSubagentTail): void {
     if (!tail.file || tail.watcher) return
     try {
-      const watcher = watchFs(tail.file, () => {
+      const watcher = watchUntilGone(tail.file, {}, () => {
         if (tail.debounce) clearTimeout(tail.debounce)
         tail.debounce = setTimeout(() => {
           tail.debounce = null
@@ -4663,16 +4660,6 @@ function sameNonce(expected: string, actual: string): boolean {
   const a = Buffer.from(expected, 'utf8')
   const b = Buffer.from(actual, 'utf8')
   return a.length === b.length && timingSafeEqual(a, b)
-}
-
-async function readBefore(file: string): Promise<Before> {
-  try {
-    const info = await stat(file)
-    if (!info.isFile() || info.size > BEFORE_BYTES) return undefined
-    return await readFile(file, 'utf8')
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? null : undefined
-  }
 }
 
 /** Pi's changelog, in the package the program belongs to; null when it is not found there. */

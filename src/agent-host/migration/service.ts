@@ -4,6 +4,7 @@
 // Memory, Routines, and ProjectScripts — without ever mutating external tool directories or
 // executing repo init scripts.
 
+import { append } from '@shared/append'
 import { randomUUID } from 'node:crypto'
 import { stat } from 'node:fs/promises'
 import path from 'node:path'
@@ -50,11 +51,7 @@ import {
   type ProjectScript,
 } from '@shared/project-scripts'
 import type { RoutineDraft, RoutineView } from '@shared/routines'
-import type {
-  ImportReplicaTurn,
-  SessionImportParams,
-  SessionImportTier,
-} from '@shared/session-import'
+import { opensInAnyFolder, type SessionImportTier } from '@shared/session-import'
 import type { Project, SessionSummary } from '@shared/agent-host'
 import { configLocations } from '../agent-details'
 import { notFound } from '../errors'
@@ -63,6 +60,8 @@ import { t } from '../i18n'
 import { cut, hasEntryHeader, parseEntry } from '../memory/entry-file'
 import { canonicalPath, normalizeLocalPath, pathKey } from '../paths'
 import { canonicalizeConfigDir, primaryConfigDirFor } from '../session-import/config-dirs'
+import type { DiskReplicaTurn } from '../session-import/reader-types'
+import type { TitledImportParams } from '../sessions/imports'
 import { detectExternalWorkbenches } from './detect'
 import { MigratorRunner } from './migrator-runner'
 import {
@@ -100,13 +99,13 @@ export interface MigrationServiceDeps {
     nativeSessionId: string
     remoteSessionId?: string | null
   }) => { sessionId: string; projectPath: string } | null
-  importSession: (params: SessionImportParams) => Promise<SessionSummary>
+  importSession: (params: TitledImportParams) => Promise<SessionSummary>
   /** Reads a session's turns, read-only, from the files its harness keeps in `configDir`. */
   readSessionTurns?: (source: {
     harnessId: HarnessId
     configDir: string | null
     nativeSessionId: string
-  }) => Promise<ImportReplicaTurn[]>
+  }) => Promise<DiskReplicaTurn[]>
   listBots: () => Promise<BotView[]>
   createBot: (draft: BotDraft) => Promise<BotView>
   writeBotWorkspaceFiles?: (botId: string, files: readonly BotMoveFile[]) => Promise<void>
@@ -150,6 +149,21 @@ function mapTier(tier: MigratedSession['tier']): SessionImportTier {
   if (tier === 'A') return 'native'
   if (tier === 'B') return 'resumable'
   return 'replica'
+}
+
+/**
+ * How a session comes in. One whose folder is gone would not be found by most harnesses from
+ * anywhere else, so it comes as a copy of its history.
+ */
+function importTierOf(
+  session: MigratedSession,
+  target: SessionTarget,
+  cwdExists: boolean,
+): SessionImportTier {
+  if (target.forceReplica) return 'replica'
+  if (!cwdExists && !(target.knownHarness && opensInAnyFolder(target.knownHarness)))
+    return 'replica'
+  return mapTier(session.tier)
 }
 
 /** Checks whether a 5-field cron expression looks structurally valid before passing to RoutinesManager. */
@@ -565,7 +579,7 @@ export class MigrationService {
         sessionsAlreadyImported += 1
         continue
       }
-      const effectiveTier = target.forceReplica ? 'replica' : mapTier(session.tier)
+      const effectiveTier = importTierOf(session, target, await dirExists(session.cwd))
       if (effectiveTier === 'replica') sessionsReplicaCount += 1
       else sessionsNativeCount += 1
     }
@@ -735,11 +749,7 @@ export class MigrationService {
           continue
         }
 
-        const effectiveTier: SessionImportTier = target.forceReplica
-          ? 'replica'
-          : mapTier(session.tier)
-
-        let turns: ImportReplicaTurn[] = (session.transcript ?? []).map((turn) => {
+        let turns: DiskReplicaTurn[] = (session.transcript ?? []).map((turn) => {
           const parsedTs = turn.timestamp ? Date.parse(turn.timestamp) : NaN
           return {
             role: turn.role,
@@ -753,20 +763,13 @@ export class MigrationService {
 
         const cwdExists = await dirExists(session.cwd)
         const rootExists = await dirExists(session.projectRoot)
-        if (!cwdExists && !rootExists) {
-          warnings.push({
-            source: session.source,
-            code: 'session_cwd_missing',
-            label,
-            message: t('migration.folderMissing', { path: session.cwd }),
-            path: session.cwd,
-          })
-          sessionsFailed += 1
-          continue
-        }
+        // Its history is worth keeping also when its project was deleted or moved: it goes into
+        // the repository around the folder, or else into No project.
+        const noProject = !cwdExists && !rootExists
+        const effectiveTier = importTierOf(session, target, cwdExists)
 
         // Only sessions with no native history come with a transcript; the others' is on disk.
-        if (target.isolated && turns.length === 0) {
+        if (effectiveTier === 'replica' && turns.length === 0) {
           const nativeSessionId = session.nativeSessionId?.trim()
           const stored =
             nativeSessionId && target.knownHarness
@@ -779,23 +782,35 @@ export class MigrationService {
                   .catch(() => [])
               : undefined
           turns = (stored ?? []).filter((turn) => !scanMigrationTextForSecrets(turn.text))
+          if (stored?.[0]?.olderOmitted && turns[0]) {
+            turns = [{ ...turns[0], olderOmitted: true }, ...turns.slice(1)]
+          }
           if (turns.length === 0) {
             // An empty copy would only keep a later run from bringing the real session.
-            failSession(t('migration.isolatedHistoryMissing', { path: target.sourceDir }))
+            failSession(
+              target.isolated
+                ? t('migration.isolatedHistoryMissing', { path: target.sourceDir })
+                : t('migration.historyMissing'),
+            )
             continue
           }
         }
 
-        const importParams: SessionImportParams = {
+        const importParams: TitledImportParams = {
           agentId: target.agentId,
           acpSessionId: target.importId,
-          projectPath: rootExists ? session.projectRoot : session.cwd,
-          overrideCwd: cwdExists ? session.cwd : session.projectRoot,
+          ...(noProject
+            ? { projectPath: null }
+            : {
+                projectPath: rootExists ? session.projectRoot : session.cwd,
+                overrideCwd: cwdExists ? session.cwd : session.projectRoot,
+              }),
           ...(target.sourceHarness ? { sourceHarnessId: target.sourceHarness } : {}),
           ...(target.configDir !== null ? { configDir: target.configDir } : {}),
           tier: effectiveTier,
-          autoAddProject: options.importProjects,
-          ...(session.externalWorktree ? { externalWorktree: true } : {}),
+          ...(session.title ? { title: session.title } : {}),
+          autoAddProject: options.importProjects && !noProject,
+          ...(session.externalWorktree && cwdExists ? { externalWorktree: true } : {}),
           ...(effectiveTier === 'replica'
             ? {
                 replica: {
@@ -936,7 +951,23 @@ export class MigrationService {
             createdBotIds.push(created.id)
             if (workspace) {
               offlinePackage?.onRestored()
-              skippedItems.push(...workspace.skipped)
+              const seen = new Set(
+                skippedItems.map((item) =>
+                  item.path && item.label.includes('/space/')
+                    ? `${item.category}\0space\0${item.path}`
+                    : `${item.category}\0${item.label}\0${item.path ?? ''}`,
+                ),
+              )
+              const fresh = workspace.skipped.filter((item) => {
+                const key =
+                  item.path && item.label.includes('/space/')
+                    ? `${item.category}\0space\0${item.path}`
+                    : `${item.category}\0${item.label}\0${item.path ?? ''}`
+                if (seen.has(key)) return false
+                seen.add(key)
+                return true
+              })
+              append(skippedItems, fresh)
             }
 
             if (workspace && workspace.files.length > 0) {

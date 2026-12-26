@@ -2,6 +2,7 @@
 // user clicked, the lines an entry shows, what one of its views is shown for, and the rows and files
 // a script gives. The slots themselves are in `plugin-slots.ts`.
 
+import type { Locale } from './locale'
 import type {
   PluginBadges,
   PluginIcon,
@@ -10,6 +11,7 @@ import type {
   PluginUiRequest,
 } from './plugin-slots'
 import type {
+  PluginAsker,
   PluginViewActionResult,
   PluginViewError,
   PluginViewIcon,
@@ -61,8 +63,8 @@ export type PluginSlotSubject =
   | { kind: 'text'; text: string; cut?: boolean }
   | { kind: 'artifact'; id: string }
   | { kind: 'page'; url: string; title: string }
-  /** What the composer holds, which may be nothing. */
-  | { kind: 'draft'; text: string; cut?: boolean }
+  /** What the composer holds, which may be nothing; `projectPath` is New session's chosen project. */
+  | { kind: 'draft'; text: string; cut?: boolean; projectPath?: string }
   | { kind: 'session'; id: string }
   | { kind: 'project'; path: string }
   /** One of the lines the entry shows, by the id its script gave it. */
@@ -86,7 +88,10 @@ export interface PluginSlotRunRequest {
   cut?: boolean
   artifact?: { id: string; title: string; type: string }
   page?: { url: string; title: string }
-  /** The project whose menu it was, with its folder for a plugin with `projects.paths`. */
+  /**
+   * The project whose menu it was, or New session's chosen project for a composer action (with
+   * `workspace.read` or `sessions.summary`); `projectPath` only with `projects.paths`.
+   */
   project?: { projectKey: string; projectName: string | null; projectPath?: string }
   /** The id of the item or the result that was clicked. */
   item?: string
@@ -214,6 +219,9 @@ export type PluginViewAbout =
   | { kind: 'tool'; entry: string; sessionId: string; callId: string }
 
 /** What a view is shown for, as its script is told on `view.data` and `view.action`. */
+/** A file as plugins' `files.*` calls name it: a path in a project or in a session's folder. */
+export type PluginFilePlace = { project: string; path: string } | { session: string; path: string }
+
 export interface PluginViewSubject {
   slot: PluginSlotId
   /** The entry that holds the view. */
@@ -222,6 +230,8 @@ export interface PluginViewSubject {
     name: string
     /** Relative to the project. */
     path: string
+    /** The same file for `files.*`, where they can reach it. */
+    at?: PluginFilePlace
     size: number
     /** A text file's content, as text; a longer one is cut at its end, and `cut` says so. */
     text?: string
@@ -252,19 +262,19 @@ export interface PluginClickContract {
   // Runs an action a plugin declares for Search. Its answer may open a pane of the plugin; like a
   // view's, a failure is `ok: false` with why, never an error.
   'plugins.actionRun': {
-    params: { pluginId: string; actionId: string } & PluginViewPlace
+    params: { pluginId: string; actionId: string } & PluginViewPlace & PluginAsker
     result: PluginViewActionResult
   }
   // Runs what the user clicked of a plugin's entry in a content slot. A failure is `ok: false`
   // with why, never an error.
   'plugins.slotRun': {
-    params: EntryAsk & { subject: PluginSlotSubject; sessionId?: string }
+    params: EntryAsk & { subject: PluginSlotSubject; sessionId?: string } & PluginAsker
     result: PluginSlotRunResult
   }
   // What an entry of items shows, in a session or everywhere: what its script set last, else what
   // it answers now. `fresh` asks the script again.
   'plugins.slotItems': {
-    params: EntryAsk & { sessionId?: string; fresh?: boolean }
+    params: EntryAsk & { sessionId?: string; fresh?: boolean } & PluginAsker
     result: PluginSlotItemsResult
   }
   // The entries of a slot for the menu bar's panel or the island; what each shows is asked for by
@@ -274,7 +284,10 @@ export interface PluginClickContract {
     result: { entries: PluginPlacedEntry[] }
   }
   // The results of a source for what the user searches.
-  'plugins.slotSearch': { params: EntryAsk & { query: string }; result: PluginSlotSearchResult }
+  'plugins.slotSearch': {
+    params: EntryAsk & { query: string } & PluginAsker
+    result: PluginSlotSearchResult
+  }
   // Makes a file of a conversation or an artifact in the entry's format.
   'plugins.slotExport': {
     params: EntryAsk & {
@@ -282,7 +295,7 @@ export interface PluginClickContract {
       title: string
       type?: string
       text: string
-    }
+    } & PluginAsker
     result: PluginSlotExportResult
   }
   // The badges plugins have on their pages now; `plugins.badges` events tell of every change.
@@ -305,6 +318,8 @@ export type PluginUiEvent =
   | { type: 'plugins.badges'; badges: PluginBadges }
   // What an entry shows changed, in one session or, without one, everywhere. `shows` is null when
   // its script no longer says, so it is asked for the next time it is shown, or at once with `again`.
+  // `locale` is the language of an answer, which goes only to the apps in that language; what a script
+  // set by itself has none and is for all of them.
   | {
       type: 'plugins.items'
       pluginId: string
@@ -312,4 +327,5 @@ export type PluginUiEvent =
       sessionId: string | null
       shows: PluginSlotItems | null
       again?: true
+      locale?: Locale
     }

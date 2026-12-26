@@ -41,6 +41,12 @@ import {
   type PublishableKind,
   type VersionFile,
 } from '@shared/market-publish'
+import type {
+  MarketAuthor,
+  MarketCountKind,
+  MarketPeopleAnswer,
+  MarketPeopleCall,
+} from '@shared/market-people'
 import type { CatalogServer } from '@shared/marketplace'
 import {
   WORKFLOW_FILE_BYTES,
@@ -54,7 +60,7 @@ import { replaceFolder } from '../replace-folder'
 import type { LogFn } from '../storage'
 import { parseWorkflow, problemText, workflowHash } from '../workflow/format'
 import type { CommunityOrigin } from '../workflow/library'
-import { NEEDS_FILE_BYTES, neededKettu, needsFile } from './listing-needs'
+import { NEEDS_FILE_BYTES, neededKettu, neededVersion, needsFile } from './listing-needs'
 import { WORKFLOW_FILE, publishLimitsFor, utf8 } from './publish-check'
 import { MarketCallError } from './publish-tools'
 import { catalogServer } from './registry'
@@ -62,6 +68,8 @@ import { catalogServer } from './registry'
 const DIRECTORY_MS = 5 * 60_000
 const STANDING_MS = 10 * 60_000
 const DIRECTORIES = 30
+// A search has someone waiting for it, and main gives a call minutes.
+const SEARCH_MS = 20_000
 const MAX_PATH = 512
 const PARALLEL = 4
 const SHA256 = /^[0-9a-f]{64}$/
@@ -137,6 +145,9 @@ export function checkFileList(
     const key = file.path.toLowerCase()
     if (seen.has(key)) throw refuse(t('marketCommunity.badPath', { path: file.path }))
     seen.add(key)
+    if (!Number.isInteger(file.size) || file.size < 0) {
+      throw refuse(t('marketCommunity.mismatch', { path: file.path }))
+    }
     if (!SHA256.test(file.sha256.toLowerCase())) {
       throw refuse(t('marketCommunity.mismatch', { path: file.path }))
     }
@@ -270,6 +281,8 @@ function itemOf(listing: MarketListing): CommunityItem {
     version: listing.version,
     installs: listing.visibility === 'private' ? null : listing.installs,
     updatedAt: listing.updatedAt,
+    ...(listing.publisher ? { publisher: listing.publisher } : {}),
+    ...(listing.tips ? { tips: listing.tips } : {}),
     ...(listing.kind === 'workflow' ? flowOf(listing) : {}),
     ...(listing.kind === 'agent-plugin' && listing.adds ? { adds: listing.adds } : {}),
     ...(listing.kind === 'agent-plugin' && listing.native ? { native: listing.native } : {}),
@@ -277,6 +290,7 @@ function itemOf(listing: MarketListing): CommunityItem {
     ...(listing.kind === 'avatar-pack' && listing.avatarPack
       ? { avatarPack: listing.avatarPack }
       : {}),
+    ...(listing.kind === 'card' && listing.card ? { card: listing.card } : {}),
   }
 }
 
@@ -298,6 +312,7 @@ function mineItem(listing: MineListing): CommunityItem {
     ...(listing.kind === 'avatar-pack' && listing.avatarPack
       ? { avatarPack: listing.avatarPack }
       : {}),
+    ...(listing.kind === 'card' && listing.card ? { card: listing.card } : {}),
   }
 }
 
@@ -354,6 +369,18 @@ export function urlBundle(server: Record<string, unknown> | undefined): BundleRe
     return { from: 'url', url: url.toString(), sha256: fileSha256.toLowerCase() }
   }
   return null
+}
+
+/** The call's answer, or a failure once a search has waited long enough for it. */
+function inSearchTime<T>(call: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(t('marketCommunity.timeout', { seconds: SEARCH_MS / 1000 }))),
+      SEARCH_MS,
+    )
+  })
+  return Promise.race([call, late]).finally(() => clearTimeout(timer))
 }
 
 export class MarketCommunityService {
@@ -456,18 +483,21 @@ export class MarketCommunityService {
     const hit = this.directories.get(key)
     if (hit && !refresh && this.now() - hit.at < DIRECTORY_MS) return hit.result
     // Public directory queries work while signed out; skip only personal `mine` requests.
+    const answer = <T>(call: Promise<T>): Promise<T> => (query.q ? inSearchTime(call) : call)
     const [page, mine] = await Promise.allSettled([
-      this.deps.call({
-        kind: 'directory',
-        ...(query.q ? { q: query.q } : {}),
-        ...(query.kind ? { listingKind: query.kind } : {}),
-        ...(query.category ? { category: query.category } : {}),
-        ...(query.publisher ? { publisher: query.publisher } : {}),
-        ...(query.sort ? { sort: query.sort } : {}),
-        ...(query.runtimeTier !== undefined ? { runtimeTier: query.runtimeTier } : {}),
-        ...(query.cursor ? { cursor: query.cursor } : {}),
-      }),
-      signedIn && !query.cursor ? this.deps.call({ kind: 'mine' }) : Promise.resolve(null),
+      answer(
+        this.deps.call({
+          kind: 'directory',
+          ...(query.q ? { q: query.q } : {}),
+          ...(query.kind ? { listingKind: query.kind } : {}),
+          ...(query.category ? { category: query.category } : {}),
+          ...(query.publisher ? { publisher: query.publisher } : {}),
+          ...(query.sort ? { sort: query.sort } : {}),
+          ...(query.runtimeTier !== undefined ? { runtimeTier: query.runtimeTier } : {}),
+          ...(query.cursor ? { cursor: query.cursor } : {}),
+        }),
+      ),
+      signedIn && !query.cursor ? answer(this.deps.call({ kind: 'mine' })) : Promise.resolve(null),
     ])
     const pageFailure = page.status === 'rejected' ? (page.reason as unknown) : null
     const mineFailure = mine.status === 'rejected' ? (mine.reason as unknown) : null
@@ -480,9 +510,9 @@ export class MarketCommunityService {
     ) {
       return { signedIn: false, items: [], next: null, yours: [], error: null }
     }
-    // Services that have not added kind=theme or kind=avatar-pack yet answer 400; show empty state.
+    // Services that have not added one of these kinds yet answer 400; show the empty state.
     const unsupportedOptionalKind =
-      (query.kind === 'theme' || query.kind === 'avatar-pack') &&
+      (query.kind === 'theme' || query.kind === 'avatar-pack' || query.kind === 'card') &&
       pageFailure instanceof MarketCallError &&
       (pageFailure.failure.status === 400 || pageFailure.failure.code === 'invalid')
     const reason = unsupportedOptionalKind ? mineFailure : (pageFailure ?? mineFailure)
@@ -523,6 +553,7 @@ export class MarketCommunityService {
       next: page.status === 'fulfilled' ? page.value.next : null,
       ...(total !== null ? { total } : {}),
       yours,
+      ...(page.status === 'fulfilled' && page.value.authors ? { authors: page.value.authors } : {}),
       error: reason ? (reason as Error).message : null,
     }
     if (!reason) {
@@ -818,19 +849,38 @@ export class MarketCommunityService {
     return this.api(() => this.deps.call({ kind: 'shared', address }))
   }
 
-  /** Whether this Kettu is too old for a listing's current version, from its manifest alone. */
+  /** Whether this Kettu is too old for a listing's current version, from its metadata or manifest. */
   async needs(id: string): Promise<CommunityNeeds> {
     const current = this.deps.appVersion ?? ''
     const listing = await this.listed(id)
+    if (current === '') return { kettu: null, current }
+    const fromListing = neededVersion(listing.minKettuVersion, current)
+    if (fromListing !== null) return { kettu: fromListing, current }
     const name = needsFile(listing.kind)
-    if (name === null || current === '') return { kettu: null, current }
+    if (name === null) return { kettu: null, current }
     const { version } = listing
     const { files } = await this.api(() => this.deps.call({ kind: 'version', id, version }))
     const file = files.find((item) => item.path === name)
-    if (!file || file.size > NEEDS_FILE_BYTES) return { kettu: null, current }
-    const answer = await this.api(() =>
-      this.deps.call({ kind: 'file', id, version, path: file.path }),
-    )
+    if (!file || !Number.isInteger(file.size) || file.size < 0 || file.size > NEEDS_FILE_BYTES) {
+      return { kettu: null, current }
+    }
+    let answer: MarketResults['file']
+    try {
+      answer = await this.api(() =>
+        this.deps.call({
+          kind: 'file',
+          id,
+          version,
+          path: file.path,
+          maxBytes: Math.min(file.size, NEEDS_FILE_BYTES),
+        }),
+      )
+    } catch (error) {
+      if (error instanceof HostError && error.code === 'invalid_params') {
+        return { kettu: null, current }
+      }
+      throw error
+    }
     const text = utf8(Buffer.from(answer.data, 'base64'))
     return { kettu: text === null ? null : neededKettu(listing.kind, text, current), current }
   }
@@ -872,10 +922,22 @@ export class MarketCommunityService {
     const file = listed.files.find((item) => item.path === WORKFLOW_FILE)
     if (!file) return null
     if (file.size > WORKFLOW_FILE_BYTES) throw refuse(t('marketCommunity.tooLarge'))
-    const answer = await this.api(
-      () => this.deps.call({ kind: 'file', id, version, path: file.path }),
-      apiOptions,
-    )
+    const answer = await this.api(async () => {
+      try {
+        return await this.deps.call({
+          kind: 'file',
+          id,
+          version,
+          path: file.path,
+          maxBytes: Math.min(file.size, WORKFLOW_FILE_BYTES),
+        })
+      } catch (error) {
+        if (error instanceof MarketCallError && error.failure.code === 'too_large') {
+          throw refuse(t('marketCommunity.mismatch', { path: file.path }))
+        }
+        throw error
+      }
+    }, apiOptions)
     const data = Buffer.from(answer.data, 'base64')
     if (!matches(file, data, answer.sha256)) {
       throw refuse(t('marketCommunity.mismatch', { path: file.path }))
@@ -910,7 +972,7 @@ export class MarketCommunityService {
   ): Promise<CommunityWorkflow> {
     const text = await this.workflowText(id, version, { anonymousNotFoundAsAuth })
     if (text === null) return { version, workflow: null, problem: t('marketCommunity.noWorkflow') }
-    const read = parseWorkflow(text)
+    const read = parseWorkflow(text, this.deps.log)
     return read.workflow
       ? { version, workflow: read.workflow, problem: null }
       : { version, workflow: null, problem: read.problems[0] ? problemText(read.problems[0]) : '' }
@@ -932,6 +994,7 @@ export class MarketCommunityService {
       { anonymousNotFoundAsAuth: true },
     )
     checkFileList(version.files, kind)
+    const maxKindBytes = publishLimitsFor(kind).bytes
     const files: DownloadedFile[] = new Array<DownloadedFile>(version.files.length)
     let next = 0
     const worker = async (): Promise<void> => {
@@ -939,13 +1002,22 @@ export class MarketCommunityService {
         const at = next++
         const file = version.files[at]!
         const answer = await this.api(
-          () =>
-            this.deps.call({
-              kind: 'file',
-              id: listing.id,
-              version: listing.version,
-              path: file.path,
-            }),
+          async () => {
+            try {
+              return await this.deps.call({
+                kind: 'file',
+                id: listing.id,
+                version: listing.version,
+                path: file.path,
+                maxBytes: Math.min(file.size, maxKindBytes),
+              })
+            } catch (error) {
+              if (error instanceof MarketCallError && error.failure.code === 'too_large') {
+                throw refuse(t('marketCommunity.mismatch', { path: file.path }))
+              }
+              throw error
+            }
+          },
           { anonymousNotFoundAsAuth: true },
         )
         const data = Buffer.from(answer.data, 'base64')
@@ -971,6 +1043,12 @@ export class MarketCommunityService {
     const file = files.find((item) => item.path === WORKFLOW_FILE)
     const text = file ? utf8(file.data) : null
     if (text === null) throw refuse(t('marketCommunity.noWorkflow'))
+    const current = this.deps.appVersion ?? ''
+    const needed =
+      neededVersion(listing.minKettuVersion, current) ?? neededKettu('workflow', text, current)
+    if (needed !== null) {
+      throw refuse(t('marketCommunity.needsKettu', { needed, current }))
+    }
     const entry = await this.addWorkflowVersion(listing, text)
     if (
       options?.approve &&
@@ -1055,6 +1133,44 @@ export class MarketCommunityService {
         `Could not count an ${reason} of ${id} ${version}: ${(error as Error).message}`,
       )
     }
+  }
+
+  /**
+   * Publishers, feedback, counts and tips. A failure is an answer: a client leaves out a part the
+   * service has not, and says why another could not be read.
+   */
+  async people(call: MarketPeopleCall): Promise<MarketPeopleAnswer> {
+    if (!this.isCatalogEnabled()) {
+      return {
+        error: { code: 'catalog_off', status: null, message: t('marketCommunity.signedOut') },
+      }
+    }
+    try {
+      const result = await this.deps.call({ kind: 'people', call })
+      if (call.do !== 'author') return { result } as MarketPeopleAnswer
+      const { author, listings } = result as { author: MarketAuthor; listings: MarketListing[] }
+      const shown = listings.filter(
+        (listing) => listing.visibility === 'public' && listing.kind !== 'plugin',
+      )
+      return {
+        result: {
+          author,
+          listings: await this.withIcons(
+            shown.map((listing) => [itemOf(listing), listing.icon, listing.theme?.image] as const),
+          ),
+        },
+      }
+    } catch (error) {
+      if (error instanceof MarketCallError) return { error: error.failure }
+      return { error: { code: 'failed', status: null, message: (error as Error).message } }
+    }
+  }
+
+  /** Counts a connected server of the Registry or a skill of GitHub, once a day per account. */
+  async countNamed(kind: MarketCountKind, name: string, how: 'connect' | 'install'): Promise<void> {
+    if (!this.isCatalogEnabled() || !this.deps.account()) return
+    // A service without counts answers 404, which is nothing to tell anyone.
+    await this.people({ do: 'count', kind, name, how })
   }
 
   /** Sends a report of a listing, or of a plugin that has none, as the signed-in account. */

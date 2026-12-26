@@ -81,6 +81,7 @@ import { dismissedReferenceKeys, githubReferenceKey } from './pull-requests'
 import { workDir } from './worktree-records'
 import { storedContext, storedMetrics, modelOf } from './usage-values'
 import type { BotTargetCards } from './bot-target-cards'
+import type { SubagentRecord } from '../claude/subagent-record'
 import type { FolderQuestions } from './folder-questions'
 
 /** What it needs of the session manager. */
@@ -110,6 +111,7 @@ export interface ThreadPagesHost {
   hydratePage<T extends ThreadPage>(sessionId: string, page: T | null): Promise<T | null>
   isCurrent(record: SessionRecord, head: StoredThread['head']): boolean
   refreshLocalizedOmpConfig(live: Live): void
+  applySubagentRecord(live: Live, read: SubagentRecord): void
   closedView(record: SessionRecord): SessionView
   saveIndex(dirtyIds?: string | readonly string[], options?: JsonFileSaveOptions): void
   recordCachedCommands(
@@ -193,6 +195,13 @@ export class ThreadPages {
     if (live) {
       this.host.botTargets.reconcileBotTargetAccess(live)
       this.host.refreshLocalizedOmpConfig(live)
+      if (!live.childRunning) {
+        const read = await this.subagentRecord(live.record, live.thread.session)
+        if (read) this.host.applySubagentRecord(live, read)
+        if (this.host.live.get(sessionId) !== live) {
+          return this.snapshot(sessionId, from, images, digest)
+        }
+      }
       if (this.reachesBack(live, from)) {
         const page = await this.readBack(live, (store) =>
           from === undefined
@@ -230,10 +239,35 @@ export class ThreadPages {
     }
     const hydrated = await this.host.hydratePage(sessionId, page)
     await this.host.botTargets.persistStaleBotTargetCards(record, hydrated?.entries)
+    // A subagent stored before Kettu kept its effort, or unloaded before it was read.
+    const read = await this.subagentRecord(record, hydrated?.session)
     if (this.host.live.has(sessionId) || !this.host.has(sessionId)) {
       return this.snapshot(sessionId, from, images, digest)
     }
-    return this.storedSnapshot(record, hydrated)
+    const snapshot = this.storedSnapshot(record, hydrated)
+    const { session } = snapshot
+    if (!read || !session.subagent) return snapshot
+    const effort = read.effort ? { effort: read.effort } : {}
+    const speed = session.speed ?? read.speed
+    return {
+      ...snapshot,
+      session: {
+        ...session,
+        subagent: { ...session.subagent, ...effort },
+        ...(speed ? { speed } : {}),
+      },
+    }
+  }
+
+  /** What the agent's own record tells of a subagent whose effort is unknown; else null. */
+  private async subagentRecord(
+    record: SessionRecord,
+    session: Pick<SessionView, 'subagent'> | undefined,
+  ): Promise<SubagentRecord | null> {
+    const info = record.origin === 'subagent' ? session?.subagent : null
+    if (!info?.model || info.effort) return null
+    const read = this.host.deps.subagentRecord?.(this.requestsTarget(record.id))
+    return (await read?.catch(() => null)) ?? null
   }
 
   /**
@@ -741,10 +775,13 @@ export class ThreadPages {
   // The requests to the model, read from the agent's own record when the Requests pane asks; none
   // of it is kept or logged.
 
-  private requestsTarget(sessionId: string): RequestsTarget {
+  requestsTarget(sessionId: string): RequestsTarget {
     const record = this.host.recordOf(sessionId)
-    const parent =
-      record.origin === 'subagent' && record.parentId ? this.host.recordOf(record.parentId) : null
+    // Claude Code keeps every subagent's record with its session, a nested one's too.
+    let parent = record.origin === 'subagent' ? record : null
+    while (parent?.origin === 'subagent') {
+      parent = parent.parentId ? this.host.recordOf(parent.parentId) : null
+    }
     return {
       agentId: record.agentId,
       cwd: workDir(record),
@@ -825,11 +862,13 @@ export class ThreadPages {
 
   /**
    * The messages of one session that hold every word of `query`, oldest first. A live session
-   * writes its pending entries first, so a reply that has just ended is found.
+   * writes its pending entries first, so a reply that has just ended is found. `messagesOnly`
+   * leaves out tool calls, thoughts and cards.
    */
   async find(
     sessionId: string,
     query: string,
+    messagesOnly = false,
   ): Promise<{ matches: SessionFindMatch[]; capped: boolean; indexing: SearchIndexing | null }> {
     const words = queryWords(query)
     const threads = this.host.deps.threads
@@ -839,7 +878,12 @@ export class ThreadPages {
       return { matches: [], capped: false, indexing: null }
     }
     if (live) await this.host.flushed(live)
-    const { matches, capped, indexing } = await threads.find(sessionId, words, FIND_MESSAGES)
+    const { matches, capped, indexing } = await threads.find(
+      sessionId,
+      words,
+      FIND_MESSAGES,
+      messagesOnly,
+    )
     return { matches, capped, indexing }
   }
 
@@ -849,6 +893,8 @@ export class ThreadPages {
    * user sessions, Bot main/sibling chats, routines, workflow tasks, and active sessions stay indexed.
    */
   isSearchIndexExcluded(record: SessionRecord): boolean {
+    // A side chat is found with the session it belongs to, which shows it.
+    if (record.side) return true
     return isBotWorkSearchExcluded(record, {
       excludeArchivedBotWork: shouldExcludeArchivedBotWorkFromSearch(
         this.host.deps.settings().bots,
@@ -952,6 +998,7 @@ export class ThreadPages {
         text: outlineText(entry.content),
         title: titles.get(pos) ?? null,
         ...(entry.at !== undefined && { at: entry.at }),
+        ...(entry.steered === true && { steered: true }),
       })
     }
     return { rows, model: modelOf(current.thread.session.config) }

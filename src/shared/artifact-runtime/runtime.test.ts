@@ -249,12 +249,12 @@ describe('artifact runtime select-pick behavior', () => {
     })
     flushRaf()
 
-    // Clicking the parent element's body (away from the 20x20 pins at top-right) opens its latest open thread.
+    // Clicking the parent element's body (away from the 22x22 pins at top-right) opens its latest open thread.
     postDrive({ v: RUNTIME_VERSION, kind: 'select-pick', x: 110, y: 200 })
     expect(sent.at(-1)).toMatchObject({ kind: 'select', selection: null, pin: 2 })
 
-    // Clicking pin #1's exact corner box (stacked at right-10 = 290, top-10 = 90) still opens pin #1 specifically.
-    postDrive({ v: RUNTIME_VERSION, kind: 'select-pick', x: 295, y: 95 })
+    // Clicking pin #1's exact corner box (right-3 = 297, top-20 = 80) still opens pin #1 specifically.
+    postDrive({ v: RUNTIME_VERSION, kind: 'select-pick', x: 305, y: 90 })
     expect(sent.at(-1)).toMatchObject({ kind: 'select', selection: null, pin: 1 })
 
     // Clicking a distinct child element reports a selection so the user can create a new thread on that child.
@@ -695,6 +695,43 @@ describe('artifact runtime select-pick behavior', () => {
     })
 
     nowSpy.mockRestore()
+  })
+
+  it('passes the mode keys on from an editable element only where the page takes no typing', () => {
+    const at = { left: 0, top: 0, right: 10, bottom: 10, width: 10, height: 10 }
+    const child = makeFakeElement('p', 'm:25', '', at)
+    const { sent, postDrive, listeners } = mountRuntime({
+      parent: child,
+      child,
+      hitAt: () => null,
+    })
+    const channel = 'channel-0001'
+    postDrive({ v: RUNTIME_VERSION, kind: 'select-keys', on: true, modes: true, channel })
+    /** The keys passed on when `key` is pressed in an element inside ones that match `inside`. */
+    const passed = (key: string, inside: string[]) => {
+      const was = sent.length
+      const target = {
+        closest: (selector: string) =>
+          selector.split(', ').some((part) => inside.some((each) => part.startsWith(each))) || null,
+      }
+      const code = key.length === 1 ? `Key${key.toUpperCase()}` : key
+      const taken = { preventDefault: vi.fn(), stopImmediatePropagation: vi.fn() }
+      const event = { key, code, isTrusted: true, target, ...taken }
+      for (const fn of listeners.get('keydown') ?? []) fn(event)
+      const keys = sent.slice(was).map((message) => message.key)
+      // What the element would type is not typed as well once the window has it.
+      const typing = inside.length > 0 && keys.length > 0 ? 1 : 0
+      expect(taken.preventDefault).toHaveBeenCalledTimes(typing)
+      expect(taken.stopImmediatePropagation).toHaveBeenCalledTimes(typing)
+      return keys
+    }
+    const marked = '[data-kettu-mode-keys]'
+    expect(passed('v', [])).toEqual(['v'])
+    expect(passed('v', ['[contenteditable]'])).toEqual([])
+    expect(passed('v', ['[contenteditable]', marked])).toEqual(['v'])
+    expect(passed('e', ['[contenteditable]', marked])).toEqual(['e'])
+    expect(passed('ArrowLeft', ['[contenteditable]', marked])).toEqual([])
+    expect(passed('e', ['input', marked])).toEqual([])
   })
 
   it('keeps in-place text edits across preview-reset cycles and ends typing on blur', () => {

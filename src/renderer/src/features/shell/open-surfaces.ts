@@ -111,19 +111,14 @@ export function reopenSidePanel(panel: string, projectPath: string | null): bool
         kind === 'files' ||
         kind === 'file' ||
         kind === 'diff' ||
-        kind === 'git' ||
-        kind === 'gitGraph')
+        kind === 'git')
     ) {
       return false
     }
     if (kind === 'board' && !sessionId && !projectPath) return false
     if (
       !sessionId &&
-      (kind === 'devices' ||
-        kind === 'sideChat' ||
-        kind === 'requests' ||
-        kind === 'computer' ||
-        kind === 'swarm')
+      (kind === 'devices' || kind === 'requests' || kind === 'computer' || kind === 'swarm')
     ) {
       return false
     }

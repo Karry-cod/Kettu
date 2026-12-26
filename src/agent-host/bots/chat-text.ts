@@ -9,6 +9,7 @@ import {
   type BotGrantLevel,
 } from '@shared/bots'
 import type { BotChannelReplyLength } from '@shared/plugin-bot-channels'
+import { withoutReplyCards } from '@shared/reply-cards'
 import type { UserContent } from '@shared/thread'
 import { cutText } from '@shared/whole-text'
 import { HostError, invalidParams } from '../errors'
@@ -54,7 +55,7 @@ export function formatExternalReply(
   mode: BotChannelReplyLength,
   empty: boolean,
 ): string {
-  const clean = (text ?? '').trim()
+  const clean = withoutReplyCards(text ?? '').trim()
   if (!clean) return wordlessReply(empty)
   const limit = mode === 'full' ? 3_800 : 1_200
   if (clean.length <= limit) return clean
@@ -86,6 +87,10 @@ export function chatTitleForAgent(chat: BotChat): string {
 /** Told where a reply goes back to the chat app, so the agent knows it can carry files. */
 const REPLY_FILES_LINE =
   'To send files or images with such a reply, call `attach_reply_files` with their paths before you finish.'
+
+/** What a Bot is told of how long files stay in its folder, as `sweepTempFolder` goes by it. */
+export const TEMP_FOLDER_LINE =
+  'Kettu removes an item from tmp/ on its own once nothing in it has changed for 7 days, however large it is; it leaves Git repositories with uncommitted or unpushed work or with single ignored files such as .env (ignored folders such as node_modules do not count), and clears nothing while work of yours is unfinished. Put clones, worktrees and build caches in a folder of your own outside tmp/, such as repos/ or cache/: nothing there is removed on its own, so remove them yourself once they are no longer needed.'
 
 /** What a chat that holds a channel conversation tells its agent about where it talks. */
 export function channelChatLines(bot: Bot, chat: BotChat, level: BotGrantLevel): string {

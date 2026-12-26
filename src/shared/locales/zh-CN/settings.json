@@ -1,6 +1,7 @@
 {
   "numberField": {
     "typeRange": "可输入 {{min}}–{{max}}",
+    "outOfRange": "请输入 {{range}}",
     "defaultBadge": "默认",
     "noLimit": "无限制",
     "openOptions": "选择{{label}}"
@@ -377,6 +378,14 @@
       "description": "提示词缓存过期后开始输入时，在输入框上方的托盘里显示一行提醒和重新读取的代价。关闭后不再显示，底栏的缓存状态仍可查看。",
       "keywords": "提示词 缓存 过期 提醒 托盘 输入框 关闭 静默 不再提示 prompt cache expired reminder notice"
     },
+    "replyCards": {
+      "name": "对话中的卡片",
+      "description": "智能体在回复里画图表、表格、清单、选项这些卡片。“自动”由它判断什么时候画，“要求时”只在你说要时画，“关闭”就只写文字，已有的卡片显示为表格。",
+      "keywords": "卡片 图表 表格 可视化 生成式 界面 回复 cards charts genui",
+      "auto": "自动",
+      "ask": "要求时",
+      "off": "关闭"
+    },
     "autoSwitchAccountOnLimit": {
       "name": "遇限额自动切换同模型备用账号",
       "description": "默认关闭。发送前或触发套餐限额时，若当前账号已知额度耗尽、已停用或凭据失效，仅限同 Harness 且支持相同模型 ID 的就绪备用账号自动接力，并在对话中写入系统提示。",
@@ -504,10 +513,11 @@
       "legacyDockPinTitle": "退出后若恢复默认图标，请重新固定到程序坞",
       "legacyDockPinHint": "当前程序坞固定项来自旧版本，系统未启用图标插件。右键程序坞中的 Kettu → 选项 → 取消勾选「在程序坞中保留」，再重新固定即可生效。",
       "recheckDockPin": "重新检测",
-      "keywords": "应用图标 图标 程序坞 任务栏 窗口 标志 app icon dock taskbar kettu 墨黑 素纸 扁平橙 叠纸黑 叠纸白 折纸 origami 暖杏 雪夜 松青 靛蓝 玫红",
+      "keywords": "应用图标 图标 程序坞 任务栏 窗口 标志 app icon dock taskbar kettu 墨黑 素纸 扁平橙 叠纸黑 叠纸白 折纸 origami 暖杏 雪夜 松青 靛蓝 玫红 卷尾狐 curled 暖橙 夜橙 白狐 墨狐",
       "groups": {
         "classic": "经典",
-        "origami": "折纸"
+        "origami": "折纸",
+        "curled": "卷尾狐"
       },
       "options": {
         "kettu": "Kettu",
@@ -524,7 +534,11 @@
         "origami-night": "折纸雪夜",
         "origami-sage": "折纸松青",
         "origami-indigo": "折纸靛蓝",
-        "origami-rose": "折纸玫红"
+        "origami-rose": "折纸玫红",
+        "curled-warm": "卷尾暖橙",
+        "curled-night": "卷尾夜橙",
+        "curled-snow": "卷尾白狐",
+        "curled-ink": "卷尾墨狐"
       }
     },
     "trayIcon": {
@@ -581,7 +595,8 @@
         "amber": "琥珀金",
         "rose": "玫红",
         "wheel": "自定义色轮",
-        "hex": "十六进制颜色"
+        "hex": "十六进制颜色",
+        "hexInvalid": "请输入 3 位或 6 位十六进制颜色（如 #FA5615）。"
       },
       "contrast": {
         "low": "对比度偏低",
@@ -678,6 +693,11 @@
       "name": "长代码块默认展开",
       "description": "超过 20 行的代码块默认完整展开，不再自动折叠。单个代码块仍可手动收起。",
       "keywords": "代码块 展开 折叠 收起 长代码 显示更多 code block expand collapse fold"
+    },
+    "powerSaving": {
+      "name": "节能模式",
+      "description": "停掉所有动效，回复改为一段一段地显示，减少处理器和显卡的占用。只对这台电脑生效。",
+      "keywords": "节能 省电 低功耗 性能 卡顿 电池 处理器 显卡 动画 动效 power saving battery saver low power performance cpu gpu"
     },
     "reduceMotion": {
       "name": "减弱动态效果",
@@ -975,6 +995,11 @@
       "name": "错误",
       "description": "会话出错或智能体停止。"
     },
+    "subSessions": {
+      "name": "子会话",
+      "description": "智能体派出的子会话结束一轮或出错时提醒。默认关闭，需要授权时仍会提醒。",
+      "keywords": "子会话 子智能体 主会话 静默 静音 subagent sub-session"
+    },
     "botWork": {
       "name": "Bot 工作会话",
       "description": "Bot 后台工作会话结束一轮或出错时提醒。默认关闭，不影响 Bot 主对话与普通会话通知。",
@@ -1009,6 +1034,15 @@
       },
       "sound": "提示音",
       "sameSound": "与“回合完成”相同"
+    },
+    "toastDuration": {
+      "name": "应用内提示停留时间",
+      "description": "窗口在前台时，「会话已结束」「等你处理」等窗口内提示停留多久。操作反馈提示不受影响。",
+      "keywords": "应用内提示 窗口内提示 停留时间 持续时间 通知 提示条 直到手动关闭 toast duration",
+      "6s": "6 秒（默认）",
+      "15s": "15 秒",
+      "30s": "30 秒",
+      "manual": "直到手动关闭"
     },
     "sound": {
       "name": "播放提示音",
@@ -1138,15 +1172,10 @@
       "local": "Kettu 没能在浏览器中打开登录页面。"
     },
     "plainText": "此系统没有钥匙串，登录信息会以不加密的方式保存。",
-    "plan": {
-      "name": "档位",
-      "description": "档位决定能同时登录几台设备、账号有多少云端存储。",
-      "keywords": "档位 套餐 免费 专业版 上限"
-    },
     "devices": {
       "name": "设备",
       "description": "登录着这个账号的应用和 daemon。在官网登出一台，就能在别处登录。",
-      "keywords": "设备 客户端 电脑 登录 上限",
+      "keywords": "设备 客户端 电脑 登录 套餐 上限",
       "used": "{{used}} / {{limit}}",
       "manage": "管理设备"
     },
@@ -1312,7 +1341,7 @@
       "allowedSites": "始终允许的站点"
     },
     "proxy": {
-      "name": "代理",
+      "name": "内置浏览器代理",
       "description": "仅作用于 Kettu 内置浏览器，不影响智能体、npx 和更新。",
       "catalogDescription": "独立设置 Kettu 内置浏览器代理，不影响智能体、npx 与更新。可设为 \"follow\"（跟随全局）、\"direct\"（不使用代理）或自定义代理 URL（如 http://127.0.0.1:8899）。",
       "keywords": "代理 网络 浏览器 内置浏览器 抓包 直连 whistle charles mitmproxy proxy http https socks5 network direct bypass",
@@ -1322,6 +1351,7 @@
       "url": "URL",
       "noProxyFor": "不使用代理的地址",
       "invalid": "请输入 URL，例如 http://127.0.0.1:8899",
+      "pathQueryFragment": "代理地址不能包含路径、查询参数或片段。请只填写协议、主机和端口，例如 http://127.0.0.1:8899。",
       "socksCredentials": "Electron 不支持带用户名密码的 SOCKS 代理。请改用 HTTP/HTTPS 代理、「跟随全局」/「不使用代理」，或本地无认证 SOCKS 桥接。",
       "draftNote": "填入有效代理 URL 后立即生效，仅作用于内置浏览器。",
       "customActiveNote": "仅作用于内置浏览器会话分区，保存后即时生效；本地开发服务器与回环地址仍保持直连。",
@@ -1369,7 +1399,8 @@
       "permissions": "这台电脑",
       "permissions_web": "{{host}}",
       "permissionsRemote": "主机",
-      "allowedApps": "始终允许"
+      "allowedApps": "始终允许",
+      "blockedApps": "禁止操作的应用"
     },
     "state": {
       "on": "已开启",
@@ -1533,6 +1564,25 @@
       "description": "你在会话卡片上选了“始终允许”的应用会显示在这里。",
       "keywords": "始终允许 应用 computer use",
       "remove": "移除"
+    },
+    "blockedApps": {
+      "none": "还没有禁止操作的应用",
+      "description": "智能体永远不能读取或操作的桌面应用。",
+      "pageDescription": "智能体永远不能读取或操作的桌面应用。在内置名单之后、始终允许名单之前生效。",
+      "emptyHint": "选择应用或输入应用标识，阻止智能体读取或操作它。",
+      "keywords": "禁止 禁用 黑名单 应用 computer use blocked deny",
+      "choose": "选择应用…",
+      "add": "添加",
+      "idLabel": "应用标识",
+      "nameLabel": "显示名称",
+      "idPlaceholderMac": "Bundle ID（如 com.example.bank）",
+      "idPlaceholderWin": "可执行文件名（如 bank.exe）",
+      "idPlaceholderLinux": "可执行文件名（如 bank）",
+      "namePlaceholder": "显示名称（可选）",
+      "alreadyBlocked": "该应用已在禁止操作的应用名单中。",
+      "builtinNote": "内置禁止名单（密码管理器、终端、系统设置、浏览器和 Kettu 自己）始终生效且无法移除。将应用加入此处会同时从“始终允许”中移除，并立即停止正在操作它的动作。",
+      "older": "更新 {{host}} 上的 Kettu 后，才能管理禁止操作的应用。",
+      "olderGeneric": "更新这台主机上的 Kettu 后，才能管理禁止操作的应用。"
     }
   },
   "advanced": {
@@ -1547,16 +1597,17 @@
       "wrongRanges": "以下网段写法有误，不会生效：{{entries}}",
       "applyToBrowser": {
         "name": "应用到内置浏览器",
-        "description": "让 Kettu 内置浏览器也使用此代理及绕过规则，本地开发服务器仍保持直连。如需单独配置，请前往<link>浏览器 › 代理</link>。",
-        "overriddenDirect": "内置浏览器当前已单独设为「不使用代理」，此开关暂不生效。前往<link>浏览器 › 代理</link>调整。",
-        "overriddenCustom": "内置浏览器当前已使用独立自定义代理（{{url}}），此开关暂不生效。前往<link>浏览器 › 代理</link>调整。"
+        "description": "让 Kettu 内置浏览器也使用此代理及绕过规则，本地开发服务器仍保持直连。如需单独配置，请使用下方的<link>内置浏览器代理</link>。",
+        "overriddenDirect": "内置浏览器当前已单独设为「不使用代理」，此开关暂不生效。可在下方的<link>内置浏览器代理</link>中调整。",
+        "overriddenCustom": "内置浏览器当前已使用独立自定义代理（{{url}}），此开关暂不生效。可在下方的<link>内置浏览器代理</link>中调整。"
       },
       "invalid": "请输入 URL，例如 http://proxy.example.com:8080",
+      "pathQueryFragment": "代理地址不能包含路径、查询参数或片段。请只填写协议、主机和端口，例如 http://proxy.example.com:8080。",
       "socksCredentials": "Electron 不支持带用户名密码的 SOCKS 代理，会导致账号登录态刷新失败与手机远程中继断连。请改用「跟随环境与系统」、HTTP/HTTPS 代理，或本地无认证 SOCKS 桥接。",
       "environmentNote": "填入 URL 前，将优先使用环境变量代理，未设置时跟随系统代理。",
-      "browserFollowNote": "内置浏览器默认跟随系统代理；如需单独指定或关闭浏览器代理，请前往<link>浏览器 › 代理</link>。",
-      "browserOverriddenDirectNote": "内置浏览器当前已单独设为「不使用代理」，不受此处设置与系统代理影响。前往<link>浏览器 › 代理</link>调整。",
-      "browserOverriddenCustomNote": "内置浏览器当前已使用独立自定义代理（{{url}}），不受此处设置与系统代理影响。前往<link>浏览器 › 代理</link>调整。",
+      "browserFollowNote": "内置浏览器默认跟随系统代理；如需单独指定或关闭浏览器代理，请使用下方的<link>内置浏览器代理</link>。",
+      "browserOverriddenDirectNote": "内置浏览器当前已单独设为「不使用代理」，不受此处设置与系统代理影响。可在下方的<link>内置浏览器代理</link>中调整。",
+      "browserOverriddenCustomNote": "内置浏览器当前已使用独立自定义代理（{{url}}），不受此处设置与系统代理影响。可在下方的<link>内置浏览器代理</link>中调整。",
       "test": {
         "button": "测试连接",
         "testing": "正在测试代理连接…",
@@ -1633,6 +1684,12 @@
         "action": "重启",
         "warning": "本机任何程序（包括会话里的智能体）都能操控 Kettu、替你回答授权请求，也能连上内置浏览器里已登录的网站。"
       }
+    },
+    "restart": {
+      "name": "重启 Kettu",
+      "description": "退出并重新打开 Kettu，保留窗口、会话、草稿和所有数据。",
+      "keywords": "重启 重新启动 重开 restart relaunch reboot kettu",
+      "button": "重启 Kettu"
     },
     "scratchRoot": {
       "name": "无项目会话默认目录",
@@ -1744,6 +1801,7 @@
       "inherited": "继承自 Kettu 的启动方式。",
       "fallback": "正在使用备用 PATH。",
       "reload": "重新加载环境",
+      "reloaded": "已重新加载环境",
       "keywords": "环境 环境变量 PATH shell node npm"
     },
     "cli": {
@@ -1861,6 +1919,7 @@
       "url": "URL",
       "noProxyFor": "不使用代理的地址",
       "invalid": "请输入 URL，例如 http://proxy.example.com:8080",
+      "pathQueryFragment": "代理地址不能包含路径、查询参数或片段。请只填写协议、主机和端口，例如 http://proxy.example.com:8080。",
       "socksCredentials": "不支持带用户名密码的 SOCKS 代理。请改用 HTTP/HTTPS 代理、「跟随全局」/「不使用代理」，或本地无认证 SOCKS 桥接。",
       "draftNote": "填入有效代理 URL 后保存，在该智能体下次启动时生效。",
       "customActiveNote": "仅作用于这个智能体，在下次启动时生效；本机回环地址始终保持直连。",
@@ -1899,8 +1958,12 @@
         "window": "{{harness}} 按多大的上下文（token）工作，快到时压缩对话。Auto 由 {{harness}} 自己决定。项目自己的设置在该项目里优先，改动从下一个会话起生效。",
         "trigger": "对话累积到多少 token 时，{{harness}} 开始压缩它。Auto 由 {{harness}} 自己决定。项目自己的设置在该项目里优先，改动从下一个会话起生效。",
         "percent": "上下文窗口用到多少时，{{harness}} 开始压缩对话。Auto 由 {{harness}} 自己决定。项目自己的设置在该项目里优先，改动从下一个会话起生效。",
-        "reserve": "{{harness}} 在上下文窗口里留出多少 token 不用，剩下的不够时就压缩对话。Auto 由 {{harness}} 自己决定。项目自己的设置在该项目里优先，改动从下一个会话起生效。"
+        "reserve": "{{harness}} 在上下文窗口里留出多少 token 不用，剩下的不够时就压缩对话。Auto 由 {{harness}} 自己决定。项目自己的设置在该项目里优先，改动从下一个会话起生效。",
+        "kettuIdle": "会话空闲时，上下文窗口用到多少由 Kettu 主动发送 /compact（默认 85%）；选关闭则不再自动触发。这是由 Kettu 发起的压缩，与 agy 自己的压缩无关。"
       },
+      "off": "关闭",
+      "older": "{{host}} 需要升级到 Kettu {{version}} 或更高版本才能修改此项。",
+      "olderGeneric": "这台电脑需要升级到 Kettu {{version}} 或更高版本才能修改此项。",
       "perModel": "可以给所有模型设一个，也可以给某个模型另设。",
       "range": "范围是 {{min}} 到 {{max}}",
       "use": "使用 {{value}}",
@@ -1986,7 +2049,9 @@
       "doneBody": "{{name}} 下次启动时使用新版本。"
     },
     "task": {
-      "dismiss": "关闭"
+      "dismiss": "关闭",
+      "tryAgain": "重试",
+      "proxySettings": "代理设置"
     },
     "install": {
       "button": "安装",
@@ -2012,6 +2077,11 @@
     "onHarness": "运行于 {{harness}}",
     "openHarness": "到 Harness 里打开 {{harness}}",
     "mcpServers": {
+      "limit": {
+        "copy": "{{agent}} 可能还会运行自己配置里的服务器，Kettu 关不掉：如果那里也有同一个服务器，你在市场里关掉的工具仍能从那一份用到。",
+        "alias": "如果 {{agent}} 自己的配置里用别的名字也配了同一个服务器，Kettu 关不掉那一份，你在市场里关掉的工具仍能从那里用到。",
+        "extension": "如果 {{agent}} 装了别的 MCP 扩展，Kettu 关不掉它自己配置里的服务器，你在市场里关掉的工具仍能从那一份用到。"
+      },
       "name": "MCP 服务器",
       "description": "Kettu 自带的服务器，以及你安装的服务器。在市场中管理。",
       "open": "打开市场"
@@ -2473,6 +2543,13 @@
       "body": "它和 Antigravity 应用、CLI 共用一份登录，三处会一起退出。",
       "confirm": "退出登录"
     },
+    "gateway": {
+      "title": "自定义模型网关",
+      "unlisted": "还没读到网关的模型列表，菜单里先用 {{agent}} 自带的模型。",
+      "fromFile": "地址和 key 读自 {{file}}。",
+      "fromFileUntouched": "地址和 key 读自 {{file}}，Kettu 不改这个文件。",
+      "fromEnvironment": "地址和 key 来自环境变量。"
+    },
     "modelProviders": {
       "models_other": "{{count}} 个模型",
       "unread": "{{name}} 启动过一次后显示。",
@@ -2727,7 +2804,8 @@
       "stopSkipping": "取消跳过",
       "skippedNote": "已跳过，有更新的版本时再提醒",
       "skippedVersion": "已跳过 {{version}}",
-      "skippedInstalls": "已跳过，但系统已准备好这个更新，退出 Kettu 时仍会安装"
+      "skippedInstalls": "已跳过，但系统已准备好这个更新，退出 Kettu 时仍会安装",
+      "discardedInstalls": "系统已准备好 {{version}}，无法撤销，退出 Kettu 时仍会安装"
     },
     "channel": {
       "name": "更新模式",
@@ -2805,6 +2883,7 @@
   "pages": {
     "general": "界面语言、Kettu 怎么启动，以及窗口的行为。",
     "conversation": "输入框、消息怎么显示、会话标题、看板和问答。",
+    "conversation_web": "输入框、消息怎么显示、会话标题、看板和问答。标题、建议、回复卡片、思考翻译和自动归档作用于 {{host}}。",
     "appearance": "主题、颜色模式、缩放和文字大小。改动立即生效。",
     "shortcuts": "自定义高频核心操作的快捷键。录制时自动暂停全局热键，并在内置终端与输入框内严格隔离，防止劫持常规输入。",
     "notifications": "什么时候提醒你、怎么提醒，以及会话里的提醒横幅。",
@@ -2836,6 +2915,7 @@
     "memory_web": "智能体记下的关于你和各个项目的事，存在 {{host}} 上，交给那里的每个智能体。",
     "hosts": "这台电脑连接的、运行 Kettu 的其他电脑。它们的会话会显示在侧边栏中。",
     "hostsWeb": "这个页面连着的电脑。会话、项目和智能体都在那台电脑上，这里只管这个浏览器怎么连它。",
+    "hostsWebSeveral": "这个网页连接的电脑，会一起显示在侧边栏里。会话、项目和智能体都留在各自的电脑上，这里只管这个浏览器怎么连到它们。",
     "devices": "智能体不用先问就能使用的模拟器和手机。",
     "ssh-servers": "智能体能登录上去执行命令的服务器。",
     "computer-use": "让智能体读取并操作这台电脑上的桌面应用，同一时间只用一个应用、只给一个会话。",
@@ -3106,6 +3186,7 @@
       "openRemote": "前往远程控制"
     },
     "away": {
+      "connect": "连接",
       "reconnect": "重新连接",
       "switchAccount": "切换账号",
       "wakeWsl": "唤醒并连接"
@@ -3121,7 +3202,6 @@
     },
     "hostname": "主机名：{{hostname}}",
     "version": "Kettu {{version}}",
-    "versionOlder": "Kettu {{version}}（较旧）",
     "via": {
       "direct": "直连",
       "directAt": "直连 · {{address}}",
@@ -3148,7 +3228,6 @@
       "communityAt": "赞助中继池 · {{region}}",
       "communityShort": "赞助池 · {{region}}",
       "ownRelayShort": "自建 · {{name}}",
-      "multiRelayBadge": "{{count}} 个中继",
       "multiRelayCount": "已配置 {{count}} 个中继"
     },
     "relayNodes": {
@@ -3251,9 +3330,12 @@
         "idle": "待唤醒",
         "disconnected": "已手动断开",
         "stopped_externally": "已在外部停止"
+      },
+      "ssh": {
+        "idle": "待机"
       }
     },
-    "note": "要从手机或其他电脑连接这台电脑，请点击上方「连接手机…」或前往<link>远程控制</link>。「添加电脑…」仅用于粘贴配对链接或 SSH 添加。",
+    "note": "要从手机或其他电脑连接这台电脑，请前往<link>远程控制</link>。「添加电脑…」仅用于粘贴配对链接或 SSH 添加。",
     "plainTextKey": "这台电脑连别的电脑用的密钥存在只有当前用户能读的文件里，因为系统没有钥匙串。",
     "otherAccount": {
       "title_other": "另一个账号的 {{count}} 台电脑",
@@ -3283,7 +3365,7 @@
       "signed_out": "这个配对码要经 Kettu 中继连那台电脑，需要 Kettu 账号。先在设置 › 账号里登录，再试一次。",
       "self": "这是本机自己的配对码。要让别的设备连这台电脑，在那台设备上扫码或粘贴。",
       "other_host": "这个配对链接属于另一台电脑，不是 {{name}}。请在 {{name}} 上打开添加设备，粘贴那里的链接。",
-      "device_limit": "这个账号的设备数已达上限。请先登出一台不再使用的设备或升级套餐，然后再试。",
+      "device_limit": "这个账号的设备数已达上限。请先登出一台不再使用的设备，然后再试。",
       "update_client": "这台电脑的 Kettu 太旧，连不了那台电脑。更新 Kettu 后再试。",
       "update_host": "那台电脑上的 Kettu 太旧，这台电脑连不了。在那台电脑上更新 Kettu 后再试。",
       "retry": "重试",
@@ -3428,21 +3510,20 @@
       "channelOwn": "自建中继 · {{host}}",
       "channelOwnPinned": "自建中继 · {{host}}（证书固定）",
       "relayPreference": {
-        "name": "中继偏好",
-        "description": "该电脑同时配置了 Kettu 中继与自建中继，可按需指定默认连接方式",
-        "auto": "自动择优",
-        "own": "优先自建",
+        "name": "连接线路",
+        "description": "这台电脑同时开启了 Kettu 中继和自建中继，可以选择连接它时走的线路。",
+        "auto": "自动选最快的",
         "official": "仅 Kettu 中继",
-        "noteAuto": "直连优先；无直连时在 Kettu 中继与自建中继间按实测延迟自动择优并无缝热备。",
-        "noteOwn": "优先使用 {{name}} 的自建中继；自建节点不可达时自动回退至 Kettu 中继（局域网直连始终优先）。",
+        "noteAuto": "经常换网络、想始终走延迟最低的线路时选这项。当前中继连不上或明显变慢时会自动换到最快的可用中继，全部连不上时会自动重试（局域网直连始终优先）。",
+        "noteOwn": "优先使用 {{name}} 的自建中继；自建中继连不上时自动改走 Kettu 中继（局域网直连始终优先）。",
         "noteOfficial": "仅通过 Kettu 中继连接此电脑，跳过其自建中继（遵循「远程控制 › 连接其他电脑的区域节点」的区域偏好）。",
-        "descriptionMulti": "这台电脑配置了多个中继。可选择遵循宿主机优先级、自动择优，或为本机指定偏好的中继。",
-        "follow": "跟随宿主机",
-        "prefer": "指定偏好",
-        "preferList": "为这台电脑选择偏好的中继",
-        "preferTarget": "优先 {{target}}",
-        "noteFollow": "严格遵循 {{name}} 上设定的中继优先级与自动故障切换顺序（局域网直连始终优先）。",
-        "notePrefer": "连接 {{name}} 时优先走「{{target}}」，不可用时自动故障切换到其他已配置中继（局域网直连始终优先）。"
+        "descriptionMulti": "这台电脑开启了多个中继。可以按那台电脑的设置连接、自动选最快的，或优先用指定的中继。",
+        "follow": "按那台电脑的设置",
+        "prefer": "优先用指定的中继",
+        "preferList": "选择要优先使用的中继",
+        "noteFollow": "想直接沿用 {{name}} 上排好的线路顺序时选这项。优先中继连不上时会自动改走它开启的其他中继，全部连不上时会自动重试（局域网直连始终优先）。",
+        "notePrefer": "想固定优先走「{{target}}」时选这项。它连不上时会自动改走 {{name}} 开启的其他中继，恢复后再切回来，全部连不上时会自动重试（局域网直连始终优先）。",
+        "notePreferGeneric": "想固定优先走某一条中继时选这项。所选中继连不上时会自动改走 {{name}} 开启的其他中继，恢复后再切回来，全部连不上时会自动重试（局域网直连始终优先）。"
       },
       "dualRelayNote": "若全局关闭 Kettu 中继，本机的自建中继通道仍会独立保持连接，不会被误断开。",
       "addresses": "局域网直连地址",
@@ -3551,7 +3632,26 @@
         "confirmTerminate": "更新"
       },
       "ssh": {
+        "connect": "连接",
+        "disconnect": "断开",
         "reconnect": "立即重连",
+        "startup": {
+          "name": "连接方式",
+          "on_launch": "随 Kettu 启动",
+          "on_demand": "连接时唤醒",
+          "manual": "仅手动",
+          "hint": {
+            "on_launch": "打开 Kettu 时自动建立 SSH 连接，断线后自动重试重连。",
+            "on_demand": "启动时不主动连接，避免唤醒自动休眠的主机；交互、切换或跨机派发任务时自动唤醒，空闲后自动断开回到待机。",
+            "manual": "不自动连接；始终保持待机直到手动点击「连接」，仅在有活跃任务时断线才短暂自动重连。"
+          }
+        },
+        "idleTimeout": {
+          "name": "空闲自动断开",
+          "description": "无运行中 Agent 回合、前台终端命令或端口转发且持续空闲超过该时长后，自动关闭 SSH 隧道并进入待机。",
+          "off": "关闭",
+          "minutes": "{{count}} 分钟"
+        },
         "change": "修改…",
         "targetPort": "{{target}} · 端口 {{port}}",
         "changeTitle": "{{name}} 的 SSH 地址",
@@ -3575,6 +3675,9 @@
           "update": "没能更新 {{name}} 上的 Kettu。",
           "address": "没能登录 {{target}}，地址没有改。",
           "reconnect": "连不上 {{name}}。",
+          "disconnect": "没能断开 {{name}}。",
+          "startup": "没能保存 {{name}} 的连接方式。",
+          "idleTimeout": "没能保存 {{name}} 的空闲自动断开设置。",
           "uninstall": "没能从 {{name}} 卸载 Kettu。"
         }
       },
@@ -3618,24 +3721,31 @@
       "self": "这个浏览器在 {{name}} 上",
       "nameDescription": "{{name}} 的设备列表里显示这个名字。",
       "nameOffline": "{{name}} 的设备列表里显示这个名字，页面连着时才能改。",
+      "relayAway": "离线 · 连不上中继",
+      "outdated": {
+        "state": "要刷新这个页面",
+        "title": "要刷新这个页面",
+        "body": "{{name}} 上的 Kettu 不再接受这个页面的版本。刷新页面即可用上最新版。",
+        "action": "刷新"
+      },
       "forget": {
         "name": "从这个浏览器移除 {{name}}",
         "description": "清掉这个浏览器连 {{name}} 用的东西，回到配对页；{{name}} 上的会话和项目不受影响。",
+        "descriptionSeveral": "清除这个浏览器用来连接 {{name}} 的数据，网页继续使用其他电脑；{{name}} 上的会话和项目不受影响。",
         "keywords": "忘记 移除 断开 重新配对 forget remove disconnect",
         "button": "移除…",
         "title": "从这个浏览器移除 {{name}}？",
         "body": "这个浏览器连 {{name}} 用的东西会清掉，页面回到配对页。",
+        "bodySeveral": "清除这个浏览器里 {{name}} 的连接数据，网页会继续使用其他电脑。",
         "confirm": "移除",
         "keepsList": "{{name}} 设备列表里的这个浏览器，直到那边移除"
       },
       "others": {
         "name": "其他电脑",
-        "description": "这个浏览器为这个账号配对过的其他电脑。打开一台，就在这里用它，代替 {{name}}。",
+        "description": "这个浏览器配对过的其他电脑，和 {{name}} 一起显示在侧边栏里。",
         "keywords": "电脑 主机 切换 打开 其他 添加 配对 computers hosts switch",
-        "open": "打开",
         "add": "添加电脑…",
         "addDescription": "让这个浏览器和另一台登录这个账号的电脑配对。",
-        "descriptionRelay": "这个浏览器经这台中继配对过的其他电脑。打开一台就在这里用它，代替 {{name}}。",
         "addDescriptionRelay": "把这个浏览器和另一台用这台中继的电脑配对。"
       }
     },
@@ -4503,13 +4613,18 @@
         "headingWeb": "这个浏览器连接时"
       },
       "overrides": {
-        "name": "按电脑覆盖",
-        "none": "配对电脑开启多个中继后可在这里单独设置。",
-        "allFollow_other": "全部 {{count}} 台电脑都跟随各自的中继顺序。",
-        "customized": "{{total}} 台电脑中有 {{count}} 台用了单独设置。",
+        "name": "单独设置每台电脑的连接线路",
+        "none": "还没有开启多个中继的已配对电脑；配对电脑并开启两个及以上中继后，就可以在这里单独设置它的连接线路。",
+        "singleRoute": "已配对的电脑目前都只有一条连接线路，没有其他中继可选；在对应电脑开启两个及以上中继后，就可以在这里单独设置。",
+        "hostSingleRoute": "{{name}} 目前只有一条连接线路，没有其他中继可选。",
+        "allFollowSingle": "这台电脑按它自己的设置连接。",
+        "allFollow_other": "全部 {{count}} 台电脑都按各自的设置连接。",
+        "customizedSingle": "已为这台电脑单独设置连接线路。",
+        "customized": "{{total}} 台电脑中有 {{count}} 台单独设置了连接线路。",
         "manage_other": "{{count}} 台电脑",
-        "dialogTitle": "按电脑覆盖中继路线",
-        "dialogDescription": "当配对电脑开启了多个中继时，可以覆盖这台电脑连接它们的方式。"
+        "dialogTitle": "单独设置每台电脑的连接线路",
+        "dialogDescription": "配对电脑开启了多个中继时，可以单独指定这台电脑连接它时走哪条线路。这项设置只影响这台电脑，不会修改对方电脑的设置。",
+        "keywords": "按电脑覆盖 覆盖 中继 路线 线路 连接线路 宿主机 跟随宿主机 自动择优 择优 偏好 override per-computer host follow auto prefer"
       }
     },
     "discoverable": {
@@ -5279,6 +5394,12 @@
       "changePassword": "改密码…",
       "changeSignIn": "换登录方式…"
     },
+    "syncedKey": {
+      "title": "另一台电脑上的主机密钥不一样",
+      "body": "本机信任 <code1>{{here}}</code1>，{{device}} 信任 <code2>{{there}}</code2>。两边都保持原样，在你选择之前这台服务器不会同步。请先向服务器核对哪个是对的。",
+      "keep": "保留本机的",
+      "take": "改用另一个"
+    },
     "edit": {
       "hostKeyUnchecked": "尚未检测。",
       "trustedInKnownHosts": "已在 {{path}} 中信任。",
@@ -5412,6 +5533,7 @@
       "addressPlaceholder": "IP 或域名",
       "addressHint": "也可以直接粘贴 root@1.2.3.4:2222，会自动拆开。",
       "split": "从 {{source}} 拆出了用户名和端口。",
+      "schemeAddress": "请勿包含协议前缀（如 ssh://），直接填写 IP、域名或 user@host:port。",
       "invalidAddress": "这不是 IP 或域名。",
       "port": "端口",
       "portError": "端口要在 1 到 65535 之间",
@@ -5620,6 +5742,8 @@
       "authInvalidDetail": "返回 401 Unauthorized。可能复制时少了几位，或这个 key 已在{{console}}删除。",
       "authForbiddenTitle": "API key 无权限",
       "authForbiddenDetail": "返回 403。key 可能只开了部分模型，或账号还没在{{console}}开通 API 权限。",
+      "regionBlockedTitle": "当前地区不可用",
+      "regionBlockedDetail": "返回 {{status}}，因为{{name}}不接受你当前网络所在的地区，和 API key 无关。换一个代理节点，或在代理设置里让这个地址不走代理。",
       "insufficientBalanceTitle": "余额不足",
       "insufficientBalanceDetail": "key 是对的，但余额不足，调用会被拒绝。可以先添加保存，充值后再重新测试或使用。",
       "rateLimitedTitle": "请求被限流",
@@ -5665,12 +5789,23 @@
       "gone": "上游已下架",
       "show": "显示",
       "showPrice": "价格",
-      "showPriceHint": "输入 / 输出，每百万 token",
+      "showPriceHint": "输入 / 输出，每百万 token；≈ 是原厂参考价",
       "showContext": "上下文长度",
-      "perMillion": "{{amount}} / 百万 token",
       "context": "上下文",
       "inputPrice": "输入",
       "outputPrice": "输出",
+      "maxOutput": "最大输出",
+      "reasoning": "推理",
+      "levelSeparator": "、",
+      "images": "图片输入",
+      "supported": "支持",
+      "notSupported": "不支持",
+      "price": "价格",
+      "listPrice": "原厂参考价",
+      "perMillionTokens": "每百万 token",
+      "listPriceHint": "实际价格以服务商为准",
+      "cacheReadPrice": "缓存读取",
+      "cacheWritePrice": "缓存写入",
       "editNamed": "编辑 {{model}}",
       "otherMakers": "其他",
       "matches_other": "{{count}} 个匹配",
@@ -6046,6 +6181,7 @@
     "problem": {
       "keyUnconfirmed": "key 待确认",
       "keyInvalid": "key 异常",
+      "regionBlocked": "地区不可用",
       "outOfBalance": "余额不足",
       "rateLimited": "请求被限流",
       "notRunning": "未运行",
@@ -6061,9 +6197,6 @@
   },
   "sync": {
     "keywords": "云同步 端到端 加密 e2ee 恢复码 主密钥 门禁 冲突 快照 回滚 配置 主题 skills mcp workflows 命令 角色 插件 bot routines ssh API sync recovery vault",
-    "badges": {
-      "pro": "Pro"
-    },
     "age": {
       "justNow": "刚刚",
       "minutesAgo": "{{count}} 分钟前",
@@ -6108,6 +6241,9 @@
       "conflictSummary": "{{title}} 在本机与“{{remote}}”同时被修改",
       "unnamedComputer": "另一台电脑",
       "compareConflicts": "对比处理",
+      "pausedTitle_other": "{{count}} 项内容已暂停自动同步：{{names}}",
+      "badgePaused": "已暂停",
+      "pausedDesc": "它在几台电脑之间反复来回改动。请先在其中一台上改成想要的样子，再点“立即同步”。其他内容照常同步。",
       "handoffTitle": "收到新设备的同步主密钥转交请求",
       "handoffSummary": "来自 {{device}} · 安全核对码 {{code}}",
       "verifyHandoff": "核对安全码"
@@ -6215,9 +6351,9 @@
     },
     "backend": {
       "group": "存储后端与在线热推",
-      "description": "默认内置官方零知识加密云库（Free 免费 1 GB / Pro 20 GB），也可直接选用你自己的自建 Relay 或第三方存储插件。",
+      "description": "默认内置官方零知识加密云库（所有账号免费使用），也可直接选用你自己的自建 Relay 或第三方存储插件。",
       "storageName": "离线密文存储后端",
-      "storageDesc": "官方零知识加密 R2 存储，Free（1 GB）与 Pro（20 GB）账号均免费开放使用。",
+      "storageDesc": "官方零知识加密 R2 存储，所有账号均可免费使用。",
       "ownRelayStorageDesc": "将端到端加密密文直接存到你自己的自建 kettu-relay，无需登录官方账号，完全本地自主。",
       "manageRelay": "中继设置",
       "pluginStorageDesc": "使用已选第三方存储后端插件保存端到端加密密文，不依赖官方云端存储。",
@@ -6275,10 +6411,8 @@
     },
     "free": {
       "heroGroup": "登录或选择存储后端",
-      "proTitle": "端到端加密云同步现已向所有账号免费开放",
-      "proDesc": "登录即可启用 Kettu Cloud 零知识加密云库（Free 1 GB / Pro 20 GB），也可直接使用下方的自建 Relay 或第三方存储后端插件。",
       "signedOutTitle": "登录免费启用 Kettu Cloud 云同步，或选用自建存储后端",
-      "signedOutDesc": "配置同步需要先启用存储后端：登录 Kettu 账号即可免费使用 Kettu Cloud 端到端加密云同步（Free 1 GB / Pro 20 GB），或在本地模式下配置自建 Relay、第三方存储后端插件（Git / WebDAV / S3）。",
+      "signedOutDesc": "配置同步需要先启用存储后端：登录 Kettu 账号即可免费使用 Kettu Cloud 端到端加密云同步，或在本地模式下配置自建 Relay、第三方存储后端插件（Git / WebDAV / S3）。",
       "signInAction": "登录 Kettu 账号",
       "useOwnRelay": "使用自建 Relay 同步",
       "upgradePro": "管理存储空间",
@@ -6420,6 +6554,7 @@
       "sessions": "会话",
       "composer": "输入框",
       "terminal": "终端",
+      "git": "Git",
       "inApp": "应用内"
     },
     "global": {
@@ -6513,11 +6648,27 @@
       },
       "sideChat": {
         "name": "开关侧聊",
-        "description": "打开、聚焦或收起当前会话的侧聊栏。"
+        "description": "打开侧聊小窗，已打开时收起。"
       },
       "toggleTerminal": {
         "name": "显示或隐藏终端",
         "description": "展开或收起当前工作区的内置终端。"
+      },
+      "gitCommit": {
+        "name": "提交",
+        "description": "Git 窗格获得焦点时，提交已勾选的改动。"
+      },
+      "gitCommitAndPush": {
+        "name": "提交并推送",
+        "description": "Git 窗格获得焦点时，提交已勾选的改动并推送。"
+      },
+      "gitNextChange": {
+        "name": "下一处改动",
+        "description": "在打开的对比标签页跳到下一处改动，到头后切到下一个文件。"
+      },
+      "gitPreviousChange": {
+        "name": "上一处改动",
+        "description": "在打开的对比标签页跳到上一处改动，到头后切到上一个文件。"
       }
     },
     "builtin": {
@@ -6659,10 +6810,10 @@
     },
     "cache": {
       "catalogName": "按需迁移器缓存",
-      "sha256Verified": "SHA-256 已校验",
-      "cachedDescription": "按需下载并在执行前经 SHA-256 严格校验，迁移完成后自动清理。",
+      "sha256Verified": "签名已校验",
+      "cachedDescription": "按需下载，运行前校验签名，迁移完成后自动清理。",
       "emptyTitle": "暂无本地缓存",
-      "emptyDescription": "仅在点击迁移时按需下载（~30 KB），迁移完成后会自动清理。",
+      "emptyDescription": "仅在点击迁移时按需下载（约 50 KB），迁移完成后会自动清理。",
       "unavailableDescription": "迁移功能开放前不会下载任何内容。",
       "clearButton": "清理缓存",
       "clearedToast": "已清理迁移器缓存"
@@ -6674,8 +6825,8 @@
       "preparingSubtitle": "正按需获取轻量只读脚本，主程序本身不内置第三方解析代码。",
       "stepDownload": "正在下载 kettu-migrate.mjs…",
       "stepDownloadDone": "已下载 kettu-migrate.mjs v{{version}}（{{size}}）",
-      "stepVerify": "正在校验 SHA-256 摘要…",
-      "stepVerifyDone": "SHA-256 校验通过（{{hash}}…）",
+      "stepVerify": "正在校验签名…",
+      "stepVerifyDone": "签名校验通过（{{hash}}…）",
       "stepScan": "正在隔离 Node 只读子进程中扫描 {{tool}} 数据与 Bot 目录…",
       "scanFailedTitle": "迁移扫描失败",
       "readOnlyFooterNote": "只读模式 · 不修改原目录",
@@ -6683,6 +6834,8 @@
       "reviewSubtitle": "只读扫描完成，不会改动 {{tool}} 原目录、数据库或已有账户配置。",
       "emptyTitle": "未在 {{tool}} 中发现可迁移内容",
       "emptyDescription": "所选目录中没有检测到项目、历史会话、Bot 或仓库初始化脚本。",
+      "unreadableTitle": "读不出 {{tool}} 的数据",
+      "unreadableDescription": "这个版本的 {{tool}} 可能换了存储方式。Kettu 不用升级就能获得新的支持，过几天再试一次。详情：{{reason}}",
       "willMigrateHeading": "将迁移（开关决定要带来的内容）",
       "autoDeduplicated": "已自动去重",
       "projectsCount_other": "{{count}} 个项目",
@@ -6705,7 +6858,7 @@
       "offByDefaultPill": "默认关闭",
       "initScriptsDesc": "{{preview}} · 开启后仅保存配置，迁移期间不会运行",
       "initScriptsToggleLabel": "保存仓库初始化脚本",
-      "skippedSensitiveSummary": "已自动跳过 {{count}} 项敏感内容：{{items}}。",
+      "skippedSensitiveSummary": "有 {{count}} 项不会带过来：{{items}}。",
       "autoClearFooter": "完成后自动清理迁移器缓存",
       "autoClearFooterWithSize": "完成后自动清理迁移器缓存（{{size}}）",
       "confirmMigration": "确认迁移",
@@ -6720,8 +6873,8 @@
       "receiptBotsPaused": "{{count}} 个（定时规则保持暂停）",
       "receiptInitScripts": "保存初始化脚本",
       "receiptInitScriptsValue": "{{count}} 份（仅保存配置，未运行）",
-      "receiptSkipped": "跳过敏感项",
-      "receiptSkippedValue": "{{count}} 项（凭据与疑似密钥记忆）",
+      "receiptSkipped": "没有带过来",
+      "receiptSkippedValue": "{{count}} 项",
       "receiptCount": "{{count}} 个",
       "receiptNotImported": "{{count}} 个未导入",
       "receiptExisting": "{{count}} 个已在 Kettu 中",
@@ -6786,8 +6939,9 @@
       "titleTooLong": "角色名称不能超过 {{max}} 个字符。",
       "slugLabel": "标识（slug）",
       "slugPlaceholder": "例如：code-reviewer",
-      "slugHint": "保存路径：marketplace/roles/{{file}}",
+      "slugHint": "保存路径：{{path}}",
       "slugRequired": "请填写角色标识（slug）。",
+      "slugInvalidStart": "标识（slug）要以字母或数字开头。",
       "slugInvalid": "仅支持 1–64 位字母、数字、点、下划线或连字符，且不能包含“..”。",
       "slugExists": "已存在同名 slug 的自定义角色。",
       "descriptionLabel": "简介",

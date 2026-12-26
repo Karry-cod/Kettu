@@ -71,7 +71,11 @@ function stepState(task: TaskRecord, stepId: string): StepState {
     case 'starting':
     case 'working':
     case 'picking':
-      return round.pausedByCircuitBreaker || round.asking || round.limited || round.awaitingUser
+      return round.pausedByCircuitBreaker ||
+        round.asking ||
+        round.limited ||
+        round.awaitingUser ||
+        round.question !== undefined
         ? 'needs_you'
         : 'running'
     case 'reviewing':
@@ -102,6 +106,10 @@ export function needsOf(task: TaskRecord): TaskNeed[] {
       stepId: focusStepId,
       reason: tripped.kind,
       rounds: tripped.rounds,
+      ...(tripped.effectiveRounds !== undefined
+        ? { effectiveRounds: tripped.effectiveRounds }
+        : {}),
+      ...(tripped.stoppedRounds !== undefined ? { stoppedRounds: tripped.stoppedRounds } : {}),
       elapsedMs: tripped.elapsedMs,
       limit: tripped.limit,
       maxRounds: task.circuitBreaker.maxRounds,
@@ -138,7 +146,7 @@ export function needsOf(task: TaskRecord): TaskNeed[] {
             : {}),
         },
       })
-    } else if (WORKING.has(round.state) && round.asking && round.sessionId) {
+    } else if (WORKING.has(round.state) && (round.asking || round.question) && round.sessionId) {
       needs.push({
         kind: 'asking',
         stepId: round.stepId,
@@ -147,6 +155,7 @@ export function needsOf(task: TaskRecord): TaskNeed[] {
         ...(round.hostId ? { hostId: round.hostId } : {}),
         ...(round.hostName ? { hostName: round.hostName } : {}),
         ...(round.projectPath !== undefined ? { projectPath: round.projectPath } : {}),
+        ...(round.question ? { question: round.question } : {}),
       })
     }
   }
@@ -187,6 +196,7 @@ export function summaryOf(task: TaskRecord): TaskSummary {
       mode: stepModeOf(step),
       ...(generatedTitle ? { generatedTitle } : {}),
       state: stepState(task, step.id),
+      ...(task.status === 'running' && last?.question ? { question: last.question } : {}),
       rounds: rounds.length,
       agentId: last?.by?.agentId ?? latestWithSession?.agentId ?? null,
       sessionId: effectiveSessionId,
@@ -218,7 +228,7 @@ export function summaryOf(task: TaskRecord): TaskSummary {
     steps,
     at: started.length > 0 ? Math.max(...started) + 1 : null,
     needsYou: needs.length > 0,
-    needKinds: [...new Set(needs.map((need) => need.kind))],
+    needKinds: [...new Set(needs.map((need) => ('question' in need ? 'question' : need.kind)))],
     error: needs.some((need) => need.kind === 'stuck' || need.kind === 'end_merge'),
     running:
       task.circuitBreaker?.tripped == null &&
@@ -227,6 +237,7 @@ export function summaryOf(task: TaskRecord): TaskSummary {
           (WORKING.has(round.state) &&
             !round.limited &&
             !round.awaitingUser &&
+            !round.question &&
             !round.pausedByCircuitBreaker) ||
           round.state === 'queued',
       ),
@@ -234,6 +245,14 @@ export function summaryOf(task: TaskRecord): TaskSummary {
     worktreePath: main?.worktree?.path ?? null,
     agents,
     pinnedAt: task.pinnedAt,
+    ...(task.pinnedAt !== null
+      ? {
+          pinScope:
+            task.pinScope === 'project' || task.pinScope === 'sidebar'
+              ? task.pinScope
+              : ('global' as const),
+        }
+      : {}),
     archivedAt: task.archivedAt,
     unread: task.unread,
     ...(task.manualUnread ? { manualUnread: true as const } : {}),
@@ -268,12 +287,14 @@ function roundView(task: TaskRecord, round: RoundRecord): RoundView {
     deliverables: (round.deliverables ?? []).map((item) => ({ ...item })),
     sentBack: round.sentBack ? structuredClone(round.sentBack) : null,
     stuck: round.stuck ? { ...round.stuck } : null,
-    asking: round.asking,
-    ...(round.awaitingUser ? { awaitingUser: true } : {}),
+    asking: round.asking || round.question !== undefined,
+    ...(round.awaitingUser || round.question ? { awaitingUser: true } : {}),
+    ...(round.question ? { question: round.question } : {}),
     ...(round.pausedByCircuitBreaker ? { pausedByCircuitBreaker: true } : {}),
     ...(round.userInput ? { userInput: structuredClone(round.userInput) } : {}),
     ...(round.generatedTitle !== undefined ? { generatedTitle: round.generatedTitle } : {}),
     ...(round.titleLocked ? { titleLocked: true } : {}),
+    ...(round.missingTools?.length ? { missingTools: [...round.missingTools] } : {}),
     merge: round.merge
       ? {
           branches: round.merge.lanes.map((id) => laneOf(task, id)?.worktree?.branch ?? id),
@@ -402,6 +423,9 @@ export function viewOf(task: TaskRecord, pullRequests: readonly string[] = []): 
       : {}),
     deliverables: deliverablesOf(task, pullRequests),
     ...(kept.length > 0 ? { keptWorktrees: kept } : {}),
+    ...(task.pendingRemoteStops?.length
+      ? { pendingRemoteStops: task.pendingRemoteStops.map((s) => ({ ...s })) }
+      : {}),
   }
 }
 

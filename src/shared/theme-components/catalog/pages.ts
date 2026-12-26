@@ -291,7 +291,9 @@ export const PAGES_COMPONENTS = {
       room: text('`wide`, `medium` or `narrow`'),
       version: optional(number('The version shown')),
       versionText: optional(text('The version in words, with its age')),
-      versionTone: optional(text('`earlier` for an older version, `new` when a newer one came')),
+      versionTone: optional(
+        text('`earlier` for an older version, `new` when it changed since the user last looked'),
+      ),
       history: flag('Whether the list of versions is open'),
       view: text('`view`, `comment` or `edit`: what the user does with it'),
       comments: number('Open comments'),
@@ -300,12 +302,12 @@ export const PAGES_COMPONENTS = {
     },
     actions: { history: 'Shows or hides the versions' },
     parts: {
-      name: 'Its mark and title, which switches artifacts; in the side panel, where in it you are',
-      files: 'The files of a web page',
-      mode: 'Switch between looking, commenting and editing',
+      name: 'Its mark and title, which switches artifacts, in the main area; the button of its contents, and where in it you are',
+      files: 'Always empty: the files of a web page are in `name` and in its contents',
+      mode: 'Switch between looking, commenting and editing, with the open comments',
       people: 'Who is here',
-      page: 'Width and errors of a web page',
-      ask: 'Asks the agent about it',
+      page: 'Always empty: the width and errors of a web page are among the tools at its foot',
+      ask: 'Always empty: asking the agent is the last tool at its foot',
       share: 'Share, with its dialog',
       export: 'Export, with its menu',
       plugins: 'The buttons plugins add here',
@@ -314,13 +316,15 @@ export const PAGES_COMPONENTS = {
   },
   'market.card': {
     about:
-      'Something to add, in the Marketplace: a plugin, a skill, an MCP server, a workflow, a theme or an avatar pack. A press on it opens its page, where it has one.',
+      'Something to add, in the Marketplace: a plugin, a skill, an MCP server, a workflow, a theme, an avatar pack or a card for replies. A press on it opens its page, where it has one.',
     fields: {
       place: text(
-        '`row` in the lists of Discover, `card` in a grid and among search hits, `featured` at the top of a page',
+        '`card`; Kettu before 0.1.109 also has `row` in lists and `featured` over a page',
       ),
-      kind: text('`plugin`, `skill`, `mcp`, `workflow`, `theme` or `avatarPack`'),
-      kindName: optional(text('The same in the language of the interface, in a mixed list')),
+      kind: text('`plugin`, `skill`, `mcp`, `workflow`, `theme`, `avatarPack` or `card`'),
+      kindName: optional(
+        text('The same in the language of the interface, in a mixed list, or what is new about it'),
+      ),
       name: text('Its name'),
       publisher: optional(text('Who publishes it')),
       verified: flag('Whether Kettu verified the publisher'),
@@ -328,12 +332,12 @@ export const PAGES_COMPONENTS = {
       fact: optional(text('One more fact, such as how often it was installed')),
       used: flag('Whether it is the theme in use'),
       also: optional(text('On how many of the computers it already is, in words')),
-      why: optional(text('What is good about it, for a featured one')),
+      why: optional(text('What is good about it, for a `featured` one')),
     },
     parts: {
       icon: 'Its picture',
       verified: 'The mark of a verified publisher',
-      picture: 'How a theme looks, or the cover of a featured one',
+      picture: 'How a theme, an avatar pack, a workflow or a card for replies looks',
       action: 'Install, Update, Use or that it is installed, with what each asks',
     },
   },
@@ -454,7 +458,7 @@ export const PAGES_COMPONENTS = {
       'Something installed: a row of the Installed lists, and the top of its own page. Plugins, skills, MCP servers and workflows share it. A press on a row opens its page.',
     fields: {
       place: text('`list` or `page`'),
-      kind: text('`plugin`, `skill`, `mcp`, `workflow`, `theme` or `avatarPack`'),
+      kind: text('`plugin`, `skill`, `mcp`, `workflow`, `theme`, `avatarPack` or `card`'),
       kindName: text('The same in the language of the interface'),
       name: text('Its name'),
       publisher: optional(text('Who publishes it')),

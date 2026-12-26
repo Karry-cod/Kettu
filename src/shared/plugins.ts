@@ -22,6 +22,7 @@ import type { PluginActionDecl, PluginViewDecl } from './plugin-views'
 import type { PluginBackgroundDecl, PluginBackgroundInfo } from './plugin-background'
 import type { PluginProvide, PluginRequirement } from './plugin-names'
 import type { FixedPermission } from './plugin-permissions'
+import { allowanceKey, type PluginAllowance } from './plugin-allowances'
 import {
   declaredSettings,
   emptyRequired,
@@ -131,21 +132,15 @@ export interface PluginBase64DecodeResult {
   byteLength: number
 }
 
-const ITEM_PREFIX = 'plugin:'
+import { isPluginStarter, PLUGIN_ITEM_PREFIX, pluginStarter } from './plugin-starter'
+
+export { isPluginStarter, pluginStarter }
+
+const ITEM_PREFIX = PLUGIN_ITEM_PREFIX
 
 /** The id a plugin's skill or MCP server is kept by in the host's settings. */
 export function pluginItemId(pluginId: string, name: string): string {
   return `${ITEM_PREFIX}${pluginId}:${name}`
-}
-
-/** What a session's `startedBy` holds when a plugin started it: not the id of a session. */
-export function pluginStarter(pluginId: string): string {
-  return `${ITEM_PREFIX}${pluginId}`
-}
-
-/** Whether a session's `startedBy` names a plugin rather than a parent session id. */
-export function isPluginStarter(value: string): boolean {
-  return value.startsWith(ITEM_PREFIX)
 }
 
 /** The plugin and name a kept skill's or server's id names; null for any other source. */
@@ -385,6 +380,8 @@ export interface PluginContents extends DeclaredSettings {
   workflows: PluginItem[]
   themes: PluginItem[]
   templates: PluginItem[]
+  /** What its skills and commands let an agent do without asking; absent from older hosts. */
+  allows?: PluginAllowance[]
   /** The script's file inside the package and the plugin API version it asks for; null without one. */
   script: { entry: string; api: number } | null
   /** What the script asks for, as declared. */
@@ -453,7 +450,8 @@ export interface PluginRequiredPlan extends PluginRequirement {
 
 /**
  * Whether two plans of the same source ask the person for the same consent: the same package
- * version, script and permissions, hooks, and the servers, tools and channels it adds. One consent
+ * version, script and permissions, hooks, what its skills and commands allow, and the servers, tools
+ * and channels it adds. One consent
  * given for a plan read on one computer only covers a plan read on another that matches it.
  */
 export function sameConsent(a: PluginPlan, b: PluginPlan): boolean {
@@ -470,6 +468,7 @@ function consentSignature(contents: PluginContents): string {
     permissions: sorted(contents.permissions),
     events: sorted(contents.events),
     servers: contents.servers.map((server) => [server.name, server.type, server.runs]),
+    allows: sorted((contents.allows ?? []).map(allowanceKey)),
     tools: contents.tools,
     channels: contents.channels ?? [],
     botChannels: contents.botChannels ?? [],
@@ -498,11 +497,16 @@ export interface PluginHeldServer extends PluginServer {
   digest?: string
 }
 
-/** A newer version that waits for the user, since it adds a script, permissions, MCP servers, or native access. */
+/**
+ * A newer version that waits for the user, since it adds a script, permissions, MCP servers, native
+ * access, or something an agent may do without asking.
+ */
 export interface PluginHeldUpdate {
   version: string | null
   /** The commit or listing version that names it. */
   revision: string
+  /** True when held from re-parsing the installed local package after a Kettu version change. */
+  local?: true
   script: boolean
   /** The permissions it asks for that the installed version does not have. */
   permissions: string[]
@@ -514,6 +518,10 @@ export interface PluginHeldUpdate {
   native?: boolean
   /** Canonical SHA-256 digest of the update's `native` declaration/files for approval checks. */
   nativeDigest?: string
+  /** What its skills and commands newly let an agent do without asking; absent without any. */
+  allows?: PluginAllowance[]
+  /** Its Bot channels that send messages of the Bot's own; absent without any and from older hosts. */
+  sends?: string[]
   foundAt: number
 }
 
@@ -522,6 +530,8 @@ export interface PluginAvailableUpdate {
   version: string | null
   /** The commit or listing version that names it. */
   revision: string
+  /** Its Bot channels that send messages of the Bot's own; absent without any and from older hosts. */
+  sends?: string[]
   foundAt: number
 }
 

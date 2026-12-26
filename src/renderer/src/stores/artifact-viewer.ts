@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { normalizeWebPageFile } from '@shared/artifact-change-walk'
 import { normalizeArtifactVersionPatch, type ArtifactCompareState } from '@shared/artifact-compare'
+import type { SideCards } from '@shared/artifact-fit'
 import {
   ArtifactScrollStore,
   type ArtifactScrollPosition,
@@ -11,7 +12,7 @@ import {
 export type ViewerMode = 'view' | 'comment' | 'edit'
 
 /** What the right card holds, one at a time; an element picked in Edit shows its look over these. */
-export type RightCard = 'comments' | 'history' | 'tweaks'
+export type RightCard = 'comments' | 'history' | 'tweaks' | 'mermaid' | 'props'
 
 /** What a canvas's Pages card lists: every frame, the changed ones, or those with comments. */
 export type PagesFilter = 'all' | 'changed' | 'comments'
@@ -29,6 +30,10 @@ export interface ViewerCamera {
   z: number
   /** Whether it was fitted to the pages, so it fits them again in another size. */
   fitted: boolean
+  /** The cards its last fit counted, so it goes on fitting the same way. */
+  cards?: SideCards | null
+  /** The view's width it was left in, so another width shows the same middle. */
+  width?: number
 }
 
 /**

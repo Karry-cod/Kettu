@@ -9,6 +9,7 @@ import {
 } from '@shared/markdown-find'
 import { matchSpans, MAX_MATCH_SPANS } from '@shared/search-fold'
 import { BLOCK_SELECTOR, FindHighlights } from '@renderer/lib/find-highlights'
+import { DIFF_SELECTOR, diffMatchesOf } from './find-diffs'
 
 /**
  * What marks searchable text inside a thread entry: agent replies, user bubbles, and explicit
@@ -17,14 +18,18 @@ import { BLOCK_SELECTOR, FindHighlights } from '@renderer/lib/find-highlights'
 export const MESSAGE_BODY = '[data-agent-message], .ks-user__bubble, [data-search-body]'
 
 /**
- * Returns the outermost searchable body elements inside `root` (including `root` itself when it
- * matches `MESSAGE_BODY`), avoiding duplicate ranges from nested markers.
+ * The outermost searchable body elements inside `root` (including `root` itself when it matches
+ * `MESSAGE_BODY`), which nested markers are part of, and every diff, which no body's text holds.
  */
-export function searchBodiesOf(root: Element): Element[] {
-  const out: Element[] = []
-  if (root.matches(MESSAGE_BODY)) return [root]
-  for (const el of root.querySelectorAll(MESSAGE_BODY)) {
-    if (!out.some((parent) => parent.contains(el))) out.push(el)
+function searchPartsOf(root: Element): Element[] {
+  const out: Element[] = root.matches(MESSAGE_BODY) ? [root] : []
+  let body = out[0]
+  for (const el of root.querySelectorAll(`${MESSAGE_BODY}, ${DIFF_SELECTOR}`)) {
+    if (!el.matches(DIFF_SELECTOR)) {
+      if (body?.contains(el)) continue
+      body = el
+    }
+    out.push(el)
   }
   return out
 }
@@ -44,7 +49,7 @@ export function findEntryElement(column: HTMLElement, entryId: string): HTMLElem
   return nested instanceof HTMLElement ? nested : null
 }
 
-/** Whether `node` sits inside an inert, hidden, aria-hidden, or screen-reader-only subtree. */
+/** Whether `node` sits inside an inert, hidden, aria-hidden, screen-reader-only, or MathML subtree. */
 function isSkippedText(node: Text, root: Element): boolean {
   let cur: Node | null = node.parentNode
   while (cur && cur !== root) {
@@ -52,8 +57,9 @@ function isSkippedText(node: Text, root: Element): boolean {
       if (
         cur.hasAttribute('inert') ||
         cur.hasAttribute('hidden') ||
-        cur.getAttribute('aria-hidden') === 'true' ||
-        cur.classList.contains('sr-only')
+        (cur.getAttribute('aria-hidden') === 'true' && !cur.classList.contains('katex-html')) ||
+        cur.classList.contains('sr-only') ||
+        cur.classList.contains('katex-mathml')
       ) {
         return true
       }
@@ -70,11 +76,7 @@ const LINE_SELECTOR = `${BLOCK_SELECTOR}, code > .block`
  * Ranges over each place the folded `words` occur in the text of `root`, in document order. Text
  * runs on through inline formatting and breaks between blocks, as in a file's find.
  */
-export function rangesOf(
-  root: Element,
-  words: readonly string[],
-  limit = MAX_MATCH_SPANS,
-): Range[] {
+function rangesOf(root: Element, words: readonly string[], limit = MAX_MATCH_SPANS): Range[] {
   if (limit <= 0) return []
   const nodes: Text[] = []
   const chunks: MarkdownFindChunk[] = []
@@ -108,19 +110,22 @@ export function rangesOf(
 }
 
 /**
- * Ranges over each occurrence of `words` across all searchable bodies inside `entry`,
- * ordered in document order and capped at `limit`.
+ * Each occurrence of `words` in the text and the diffs inside `entry`, in document order and capped
+ * at `limit`. One is a single range, or two where a side by side diff shows its line in both columns.
  */
-export function entryRangesOf(
+export function entryMatchesOf(
   entry: Element,
   words: readonly string[],
   limit = MAX_MATCH_SPANS,
-): Range[] {
-  const out: Range[] = []
-  for (const body of searchBodiesOf(entry)) {
+): Range[][] {
+  const out: Range[][] = []
+  for (const part of searchPartsOf(entry)) {
     const remaining = limit - out.length
     if (remaining <= 0) break
-    out.push(...rangesOf(body, words, remaining))
+    const matches = part.matches(DIFF_SELECTOR)
+      ? diffMatchesOf(part, (column) => rangesOf(column, words, remaining))
+      : rangesOf(part, words, remaining).map((range) => [range])
+    out.push(...matches.slice(0, remaining))
   }
   return out
 }

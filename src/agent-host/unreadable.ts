@@ -3,6 +3,7 @@
 // again, so those a newer version wrote come back with it, and until then nothing is cleaned up
 // because what they stand for seems to be gone. Only a damaged file ever gets one of these.
 
+import { append } from '@shared/append'
 import { constants } from 'node:fs'
 import { copyFile, link, readdir, readFile, rename, rm, stat } from 'node:fs/promises'
 import path from 'node:path'
@@ -50,6 +51,9 @@ const keyOf = (entry: UnreadableEntry): string => `${entry.list}\n${JSON.stringi
 export class UnreadableEntries {
   private copies: Copy[] = []
   private entries: UnreadableEntry[] = []
+  /** Live notices for files that could not be read and were left untouched this run. */
+  private untouched: UnreadableNotice[] = []
+  private readonly untouchedSeen = new Set<string>()
   /** Written by a newer version, so this one leaves it alone. */
   private newer = false
   private readonly stateFile: string
@@ -104,7 +108,23 @@ export class UnreadableEntries {
   }
 
   private get lost(): boolean {
-    return this.newer || this.copies.some((c) => c.kind === this.kind && c.entries === null)
+    return (
+      this.newer ||
+      this.untouched.length > 0 ||
+      this.copies.some((c) => c.kind === this.kind && c.entries === null)
+    )
+  }
+
+  /** Records that the file itself could not be read and was left untouched this run. */
+  noteUntouched(id = `${path.basename(this.file)}:unreadable`): void {
+    if (this.untouched.some((item) => item.id === id)) return
+    this.untouched.push({ id, kind: this.kind, entries: null, copy: this.file, untouched: true })
+  }
+
+  /** Clears transient untouched notices once a later load reads the file. */
+  clearUntouched(): void {
+    this.untouched = []
+    this.untouchedSeen.clear()
   }
 
   /** Whether the entry with this id, which was not read, may be one of these. */
@@ -139,7 +159,7 @@ export class UnreadableEntries {
     const readNow = this.entries.some((entry) => !still.has(keyOf(entry)))
     if (fresh.length > 0) {
       const copy = await this.keep(fresh.length)
-      this.entries.push(...fresh)
+      append(this.entries, fresh)
       await this.write()
       this.log(
         'error',
@@ -196,17 +216,23 @@ export class UnreadableEntries {
 
   /** What the user has not been told of yet. */
   notices(): UnreadableNotice[] {
-    return this.copies
-      .filter((copy) => !copy.told)
-      .map(({ name, kind, entries }) => ({
-        id: name,
-        kind,
-        entries,
-        copy: path.join(this.dir, name),
-      }))
+    return [
+      ...this.copies
+        .filter((copy) => !copy.told)
+        .map(({ name, kind, entries }) => ({
+          id: name,
+          kind,
+          entries,
+          copy: path.join(this.dir, name),
+        })),
+      ...this.untouched.filter((notice) => !this.untouchedSeen.has(notice.id)),
+    ]
   }
 
   async seen(ids: ReadonlySet<string>): Promise<void> {
+    for (const notice of this.untouched) {
+      if (ids.has(notice.id)) this.untouchedSeen.add(notice.id)
+    }
     const told = this.copies.filter((copy) => !copy.told && ids.has(copy.name))
     if (told.length === 0) return
     for (const copy of told) copy.told = true

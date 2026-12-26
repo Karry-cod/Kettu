@@ -61,7 +61,9 @@ import {
 } from "@hugeicons/core-free-icons";
 import { FilterMenu, type FilterGroup, type FilterValue } from "./filter-menu";
 import { SetupGuide, type SetupGroup } from "./setup-guide";
-import { CommandMenu, defaultGroups, type CommandGroup } from "./command-menu";
+import { lazyPart } from "@renderer/components/lazy-part";
+import { PartBoundary } from "@renderer/components/part-boundary";
+import type { CommandGroup } from "./command-menu";
 import {
   activeElementInRoot,
   applyPopoverLayout,
@@ -82,6 +84,9 @@ import { markHighlight } from "@renderer/components/ui/menu-highlight";
 import { ThemedAnchoredFrame, ThemedAnchoredItem, type MenuEntryProps } from "@renderer/components/ui/themed-anchored-menu";
 import { useThemedSurface } from "@renderer/components/ui/themed-surface";
 import { activateTopLayer, deactivateTopLayer, nextTopLayerId } from "@renderer/lib/top-layer";
+
+// Kettu opens its own search through `onSearch`, so what the shell brings is not read with it.
+const ShellCommandMenu = lazyPart(() => import("./shell-command-menu"));
 
 /*
  * App Shell – the frame every affectUI screen sits in, in a single file.
@@ -543,7 +548,6 @@ export function AppShell({
       icon: <Icon icon={item.icon} size={16} />,
     })),
   };
-  const commandGroups = defaultGroups.map((g) => (g.id === "go" ? goTo : g));
   // closed → open → closing → closed: while closing the guide stays, fades and the card shrinks, then the summary returns
   const [guide, setGuide] = useState<"closed" | "open" | "closing">("closed");
   const guideOpen = guide === "open";
@@ -758,15 +762,14 @@ export function AppShell({
       {/* Search: the Command Menu over a soft scrim – a click outside or Esc in the empty field closes it */}
       {search && (
         <div className="ui-as-cmd" role="dialog" aria-modal="true" aria-label="Search" onPointerDown={(e) => e.target === e.currentTarget && closeSearch()}>
-          {searchContent ? searchContent(closeSearch) : <CommandMenu
-            groups={commandGroups}
-            autoFocus
+          {searchContent ? searchContent(closeSearch) : <PartBoundary><ShellCommandMenu
+            goTo={goTo}
             onClose={closeSearch}
             onRun={(id) => {
               closeSearch();
               if (id.startsWith("go:")) go(id.split(":").slice(2).join(":"));
             }}
-          />}
+          /></PartBoundary>}
         </div>
       )}
       {/* With the sidebar hidden, the same icon sits in the top left corner of the main area to bring it back */}
@@ -1801,6 +1804,8 @@ export type MenuItem = {
   danger?: boolean;
   /** A keyboard shortcut on the right, e.g. "⌥⌘R" */
   shortcut?: string;
+  /** How what it opens stands now, on the right in words, e.g. "Public" */
+  value?: string;
   /** A line above this item, to group the ones after it */
   divider?: boolean;
   /** More choices that open to the side on hover or focus */
@@ -1963,13 +1968,14 @@ export function MenuList({
           const own = <button {...button} className="ui-as-menu__item">{face}</button>;
           if (!themed) return own;
           const check = item.checked === undefined ? undefined : item.checked && <Icon icon={Tick02Icon} size={14} />;
-          return <ThemedAnchoredItem of={themed} button={button} icon={mark} label={label} keys={item.shortcut} check={check} submenu={Boolean(item.submenu)} fallback={own} />;
+          return <ThemedAnchoredItem of={themed} button={button} icon={mark} label={label} keys={item.value ?? item.shortcut} check={check} submenu={Boolean(item.submenu)} fallback={own} />;
         };
         const face = (
           <>
             {mark}
             {label}
-            {item.shortcut && <kbd className="ui-as-menu__kbd">{item.shortcut}</kbd>}
+            {item.value && <span className="ui-as-menu__value">{item.value}</span>}
+            {!item.checked && item.shortcut && <kbd className="ui-as-menu__kbd">{item.shortcut}</kbd>}
             {item.submenu && <Icon icon={ArrowRight01Icon} size={14} />}
             {item.checked && <Icon icon={Tick02Icon} size={14} />}
           </>
@@ -3941,6 +3947,7 @@ a.ui-as-side__item { text-decoration: none; cursor: pointer; }
 .ui-as-menu__item:disabled { opacity: 0.45; cursor: default; background: none; }
 /* Shortcuts, dividers and menus that open to the side */
 .ui-as-menu__kbd { flex: none; margin-left: auto; padding-left: 16px; font: inherit; font-size: calc(12px * var(--ui-scale)); letter-spacing: 0.04em; color: var(--faint); }
+.ui-as-menu__value { flex: none; margin-left: auto; padding-left: 16px; font-size: calc(12px * var(--ui-scale)); color: var(--muted); }
 .ui-as-menu__item > .ui-as-menu__kbd + svg { margin-left: 8px; }
 .ui-as-menu__sep { display: block; height: 1px; margin: 4px 6px; background: var(--line); }
 .ui-as-menu__sub { position: relative; display: block; }

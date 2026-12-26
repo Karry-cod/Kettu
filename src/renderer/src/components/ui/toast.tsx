@@ -12,6 +12,7 @@ import { createPortal } from 'react-dom'
 import { Alert02Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon, type IconSvgElement } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
+import { DEFAULT_EVENT_TOAST_DURATION_MS } from '@shared/attention-toast'
 import {
   Toaster as AffectToaster,
   toast as affectToast,
@@ -35,6 +36,7 @@ import {
   resolveToastAnchorLayout,
   resolveToastFloorTop,
   resolveToastTier,
+  toastAreaUnder,
   type RectBox,
   type ToastAnchorLayout,
   type ToastFloorCandidate,
@@ -284,8 +286,13 @@ export function progressToast(title: string) {
  */
 export function eventToast(
   content: { title: string; description?: string; warning?: boolean },
-  action: { label: string; onClick: () => void },
-  options: { id?: ToastId; onClose?: () => void } = {},
+  action: ToastActionSpec,
+  options: {
+    id?: ToastId
+    duration?: number
+    secondaryAction?: ToastActionSpec
+    onClose?: () => void
+  } = {},
 ): ToastId {
   const id = affectToast(content.title, {
     ...(options.id !== undefined && { id: options.id }),
@@ -300,7 +307,8 @@ export function eventToast(
     ) : undefined,
     tone: content.warning ? 'warning' : undefined,
     action: actionOf(action),
-    duration: 6000,
+    secondaryAction: options.secondaryAction ? actionOf(options.secondaryAction) : undefined,
+    duration: options.duration ?? DEFAULT_EVENT_TOAST_DURATION_MS,
     onDismiss: (closed) => {
       onDismiss(closed)
       options.onClose?.()
@@ -431,6 +439,8 @@ const PHONE_TOAST_INSET = 12
 const PHONE_TOASTER = '(max-width: 600px)'
 // Between the top bar's lower edge and a top toast.
 const TOP_GAP = 8
+
+const centerOf = ({ left, width }: ToastAnchorLayout): number => left + width / 2
 
 function toastInsetNow(): number {
   return window.matchMedia(PHONE_TOASTER).matches ? PHONE_TOAST_INSET : TOAST_INSET
@@ -612,6 +622,7 @@ export function Toaster() {
   const hostRef = useRef<ToastHostRecord | null>(null)
   const frame = useRef<HTMLDivElement>(null)
   const prevLayoutRef = useRef<ToastAnchorLayout | null>(null)
+  const prevUnderDialogRef = useRef(false)
   const floorAnimRef = useRef<Animation | null>(null)
 
   useLayoutEffect(() => {
@@ -690,6 +701,7 @@ export function Toaster() {
         return
       }
       const rect = area.getBoundingClientRect()
+      const tier = resolveToastTier(activeTopLayerTiers())
       const candidates: ToastFloorCandidate[] = []
       for (const el of floorElements) {
         const measured = measureToastFloorCandidate(el)
@@ -702,14 +714,19 @@ export function Toaster() {
         if (measured) ceilingRects.push(measured)
       }
       const resolved = resolveToastAnchorLayout({
-        area: {
-          left: rect.left,
-          top: rect.top,
-          right: rect.right,
-          bottom: rect.bottom,
-          width: rect.width,
-          height: rect.height,
-        },
+        area: toastAreaUnder(
+          {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+            width: rect.width,
+            height: rect.height,
+          },
+          tier,
+          spot.side,
+          window.innerWidth,
+        ),
         floorTop,
         elevatedRects,
         ceilingRects,
@@ -720,6 +737,10 @@ export function Toaster() {
       })
       const prevLayout = prevLayoutRef.current
       prevLayoutRef.current = resolved
+      // A dialog that opens or closes moves the center; a resized area moves its toasts with it.
+      const underDialog = tier !== 'toast'
+      const dialogMoved = prevUnderDialogRef.current !== underDialog
+      prevUnderDialogRef.current = underDialog
       setPlacement((prev) => (prev === resolved.placement ? prev : resolved.placement))
       box.style.inset = `${resolved.anchorTop}px auto auto ${resolved.left}px`
       box.style.width = `${resolved.width}px`
@@ -728,18 +749,22 @@ export function Toaster() {
         shown &&
         prevLayout !== null &&
         prevLayout.placement === resolved.placement &&
-        prevLayout.left === resolved.left &&
-        prevLayout.width === resolved.width &&
-        Math.abs(prevLayout.anchorTop - resolved.anchorTop) > 0.5 &&
+        (dialogMoved ||
+          (prevLayout.left === resolved.left && prevLayout.width === resolved.width)) &&
+        (Math.abs(prevLayout.anchorTop - resolved.anchorTop) > 0.5 ||
+          Math.abs(centerOf(prevLayout) - centerOf(resolved)) > 0.5) &&
         typeof box.animate === 'function' &&
         !prefersReducedMotion()
       if (shouldGlide) {
+        const deltaX = centerOf(prevLayout) - centerOf(resolved)
         const deltaY = prevLayout.anchorTop - resolved.anchorTop
         floorAnimRef.current?.cancel()
         floorAnimRef.current = box.animate(
-          [{ transform: `translateY(${deltaY}px)` }, { transform: 'translateY(0)' }],
+          [{ transform: `translate(${deltaX}px, ${deltaY}px)` }, { transform: 'translate(0, 0)' }],
           { duration: 220, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
         )
+        // A canceled glide rejects this promise, which nothing waits for.
+        floorAnimRef.current.finished?.catch(() => {})
       } else if (
         prevLayout !== null &&
         (prevLayout.placement !== resolved.placement ||

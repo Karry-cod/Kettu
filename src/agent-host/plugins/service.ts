@@ -22,7 +22,6 @@ import {
   pluginText,
   pluginToolName,
   type InstalledKettuPlugin,
-  type PluginHeldServer,
   type PluginPlan,
   type PluginResource,
   type PluginSetting,
@@ -81,6 +80,7 @@ import type { NativePlugin } from '../plugin-runtime/native-programs'
 import { addedAccess, computePackageAccessDigests } from './access'
 import { activationOf } from './activation'
 import { PluginExtensions } from './added'
+import { readAllowances } from './allowances'
 import { changedItems, type ChangedItem } from './changes'
 import {
   changeChannelKinds,
@@ -91,6 +91,13 @@ import {
   recheckApproval,
 } from './controls'
 import { refusal } from './manifest'
+import {
+  applyLocalManifestRefresh,
+  buildHeldUpdate,
+  hasAddedAccess,
+  isUnapprovedAccess,
+  refreshStaleManifests,
+} from './manifest-refresh'
 import { declaresLocalServer } from './local-servers'
 import { serverSpec } from './mcp'
 import { addressOf, requiredPlans, requirementsOf } from './requirements'
@@ -126,6 +133,7 @@ import {
   type PluginRecord,
   type PluginsFile,
 } from './store'
+import { updateSends, updateSendsOf } from './update-channels'
 import { PluginSync, type PluginSyncResult } from './sync'
 
 export { pluginId }
@@ -251,6 +259,8 @@ export interface InstalledBotChannel {
   channel: PluginBotChannelDecl
   permissions: readonly string[]
   missingRequiredSettings: string[]
+  /** Whether an update of the plugin that waits can send where this version only answers. */
+  updateSends?: boolean
 }
 
 /** Installed memory backend declaration paired with its live host-evaluated readiness state. */
@@ -787,6 +797,7 @@ export class PluginsService {
           channel,
           permissions: [...record.contents.permissions],
           missingRequiredSettings,
+          updateSends: updateSends(record, channel.id),
         }))
       })
   }
@@ -1140,7 +1151,7 @@ export class PluginsService {
     }
     const open = [...this.plans].filter(([, plan]) => plan.of === null).map(([key]) => key)
     if (of === null) {
-      for (const key of open.slice(0, open.length - MAX_PLANS + 1)) this.discard(key)
+      for (const key of open.slice(0, Math.max(0, open.length - MAX_PLANS + 1))) this.discard(key)
     }
     this.plans.set(token, { ...fetched, source, at: this.now(), of })
     const { skills } = await this.deps.settings()
@@ -1641,7 +1652,8 @@ export class PluginsService {
   /**
    * Looks for a newer version of each plugin from GitHub or the Kettu Marketplace, or of one.
    * A newer version is installed, and the one before kept to roll back to; one that adds a
-   * script or asks for more permissions waits for the user instead, with what it adds.
+   * script, asks for more permissions or lets agents do more without asking waits for the user
+   * instead, with what it adds.
    */
   async checkUpdates(only?: string): Promise<InstalledKettuPlugin[]> {
     const waiting: { id: string; needed: ProgramNeeded }[] = []
@@ -1696,7 +1708,26 @@ export class PluginsService {
       const record = await this.record(id)
       if (!record.held && !record.availableUpdate)
         throw new HostError('conflict', t('plugins.noUpdate'))
-      await this.update(record, true)
+      if (record.held?.local) {
+        const { appVersion, log, editSettings } = this.deps
+        const had = [record.program, record.previous?.program]
+        await applyLocalManifestRefresh(record, {
+          appVersion,
+          packageDir: this.packageDir(record),
+          now: this.now,
+          save: () => this.save(),
+          touch: (item) => this.touch(item),
+          log,
+          recalls: this.recalls,
+          takeProgram: (contents) => this.takeProgram({ ...record, contents }, had),
+          dropPrograms: (left) => this.dropPrograms(record, left),
+          snapshot: () => this.snapshot(record),
+          apply: (pkg) => this.apply(record, pkg, record.dir),
+          editSettings,
+        })
+      } else {
+        await this.update(record, true)
+      }
       record.updateError = null
       this.save()
       return this.installed(record)
@@ -1810,7 +1841,7 @@ export class PluginsService {
     if (!agreed && !(await this.moved(record))) return
     const fetched = await this.fetch(record.source)
     if (fetched.revision === record.revision) {
-      record.held = null
+      if (!record.held?.local) record.held = null
       record.availableUpdate = null
       return
     }
@@ -1824,42 +1855,16 @@ export class PluginsService {
       after: afterDigests,
     })
     const shown = record.held
-    const waits =
-      added.script || added.permissions.length > 0 || added.servers.length > 0 || added.native
-    const serverApproved = (srv: PluginHeldServer): boolean => {
-      const prev = (shown?.servers ?? []).find((item) => item.name === srv.name)
-      return (
-        prev !== undefined &&
-        prev.type === srv.type &&
-        prev.runs === srv.runs &&
-        prev.change === srv.change &&
-        prev.digest !== undefined &&
-        prev.digest === srv.digest
-      )
-    }
-    const nativeApproved =
-      !added.native ||
-      (shown?.native === true &&
-        shown.nativeDigest !== undefined &&
-        shown.nativeDigest === added.nativeDigest)
-    const unapproved =
-      shown === null ||
-      (added.script && !shown.script) ||
-      added.permissions.some((item) => !shown.permissions.includes(item)) ||
-      added.servers.some((srv) => !serverApproved(srv)) ||
-      !nativeApproved
+    const waits = hasAddedAccess(added)
+    const unapproved = isUnapprovedAccess(added, shown)
     if (waits && (!agreed || unapproved)) {
-      record.held = {
-        version: fetched.pkg.contents.version,
+      record.held = buildHeldUpdate({
+        contents: fetched.pkg.contents,
         revision: fetched.revision ?? '',
-        script: added.script,
-        permissions: added.permissions,
-        declared: [...fetched.pkg.contents.permissions],
-        ...(added.servers.length > 0 ? { servers: added.servers } : {}),
-        ...(added.native ? { native: true } : {}),
-        ...(added.native && added.nativeDigest ? { nativeDigest: added.nativeDigest } : {}),
-        foundAt: shown?.revision === fetched.revision ? shown.foundAt : this.now(),
-      }
+        added,
+        shown,
+        now: this.now(),
+      })
       record.availableUpdate = null
       this.save()
       if (agreed) throw new HostError('conflict', t('plugins.updateChanged'))
@@ -1870,6 +1875,7 @@ export class PluginsService {
       record.availableUpdate = {
         version: fetched.pkg.contents.version,
         revision: fetched.revision ?? '',
+        ...updateSendsOf(fetched.pkg.contents),
         foundAt: prevAvail?.revision === fetched.revision ? prevAvail.foundAt : this.now(),
       }
       record.held = null
@@ -2135,6 +2141,7 @@ export class PluginsService {
         version: contents.version,
         agents: kept ? (kept.agents === 'all' ? 'all' : [...kept.agents]) : 'all',
         on: kept?.on ?? record.enabled,
+        ...(kept?.projects ? { projects: kept.projects } : {}),
       })
     }
     const servers: MarketServer[] = []
@@ -2153,6 +2160,7 @@ export class PluginsService {
         spec: serverSpec(portable, root, data),
         agents: kept ? (kept.agents === 'all' ? 'all' : [...kept.agents]) : 'all',
         on: kept?.on ?? record.enabled,
+        ...(kept?.projects ? { projects: kept.projects } : {}),
       })
     }
     const gone = (before: readonly string[], now: readonly { id: string }[]): string[] =>
@@ -2188,6 +2196,7 @@ export class PluginsService {
     record.contents = contents
     record.accessDigests = computePackageAccessDigests(pkg)
     record.fingerprint = fingerprintOf(pkg.files)
+    record.parsedAppVersion = this.deps.appVersion
     if (restore) {
       record.channelKinds = Object.fromEntries(
         Object.entries(restore.channelKinds).map(([channel, kinds]) => [channel, [...kinds]]),
@@ -2368,7 +2377,18 @@ export class PluginsService {
   load(): Promise<PluginsFile> {
     if (this.data) return Promise.resolve(this.data)
     this.loading ??= this.deps.file.load().then(
-      (file) => (this.data = file),
+      async (file) => {
+        await readAllowances(Object.values(file.plugins), (record) => this.packageDir(record))
+        const refreshed = await refreshStaleManifests(Object.values(file.plugins), {
+          appVersion: this.deps.appVersion,
+          packageDir: (record) => this.packageDir(record),
+          now: this.now,
+          touch: (record) => this.touch(record),
+          log: this.deps.log,
+        })
+        if (refreshed) this.deps.file.save(file)
+        return (this.data = file)
+      },
       (error: unknown) => {
         this.deps.log('warn', `Could not read the installed plugins: ${(error as Error).message}`)
         return (this.data = emptyPluginsFile())

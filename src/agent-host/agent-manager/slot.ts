@@ -198,6 +198,8 @@ export class Slot {
   launched: AgentRun | null = null
   starting: Promise<AgentRuntime> | null = null
   stopping: Promise<void> | null = null
+  /** The stop of a process whose connection closed, shared by the callers that need a new one. */
+  clearing: Promise<void> | null = null
   /** What the running launch ran, which is the command shown while it runs. */
   launchSpec: LaunchSpec | null = null
   /** The harness's preferred interface, while the launch runs on it instead of its protocol. */
@@ -206,6 +208,8 @@ export class Slot {
   preferredFailed: string | null = null
   /** The configuration folder the running launch got, for an agent whose folder can be chosen. */
   launchConfig: RunningConfig | null = null
+  /** Timestamp (epoch ms) when the current runtime finished initializing; 0 while stopped. */
+  startedAt = 0
   /** Cancels in-flight transient spawn retry backoff when the agent or host stops. */
   launchAbort: AbortController | null = null
   intentionalStop = false
@@ -243,6 +247,8 @@ export class Slot {
   runEpoch = 0
   /** The limits of the account switched to were not read yet. */
   limitsPending = false
+  /** The harness's short-lived token ran out, which its next run renews; the limits stay. */
+  limitsAwaitRun = false
   /** The read in flight was for an account no longer used, so it is to be done again. */
   limitsReadVoid = false
   /** Kettu handed the harness an API key for this agent, which it never reads back. */
@@ -530,6 +536,7 @@ export function rememberedEntry(
   slot: Slot,
   officialDisabled = false,
 ): AgentsFile['agents'][AgentId] | null {
+  if (slot.def.external) return null
   const account = slot.account?.kind === 'none' ? null : slot.account
   const limits = officialDisabled ? [] : [...slot.limits.values()]
   const balances = officialDisabled ? [] : slot.balances

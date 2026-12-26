@@ -15,6 +15,7 @@ import { isUpdateSkipped } from '@shared/updates'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/ui/button'
 import { toast } from '@renderer/components/ui/toast'
+import { openComputerSettings } from '@renderer/features/settings/host-sections'
 import { planResetShort } from '@renderer/features/sidebar/plan-usage'
 import { errorMessage, routineHost } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
@@ -33,13 +34,7 @@ import { useSessionsStore } from '@renderer/stores/sessions'
 import { useSignInNotice } from '@renderer/stores/sign-in-notice'
 import { useTasksStore } from '@renderer/stores/tasks'
 import { openUpdateDialog, useUpdatesStore } from '@renderer/stores/updates'
-import {
-  openAgentSettings,
-  openSettings,
-  openSettingsItem,
-  openUsage,
-  THIS_COMPUTER,
-} from '@renderer/stores/view'
+import { openAgentSettings, openSettings, openUsage, THIS_COMPUTER } from '@renderer/stores/view'
 import { matchesOverviewHostFilter, useOverviewUiStore } from './use-overview'
 
 const QUOTA_ALERT_PERCENT = 85
@@ -91,7 +86,13 @@ export function OverviewAlertStrip({ hostFilter }: { hostFilter: string | null }
 
   const offlineHostsWithWork = useMemo(() => {
     const awayRemotes = remotes.filter(
-      (h) => isAway(h.connection) && matchesOverviewHostFilter(h.id, hostFilter),
+      (h) =>
+        isAway(h.connection) &&
+        !(
+          h.connection.state === 'offline' &&
+          (h.connection.disconnected || h.connection.wslPaused || h.connection.sshPaused)
+        ) &&
+        matchesOverviewHostFilter(h.id, hostFilter),
     )
     if (awayRemotes.length === 0) return []
     const busyHostIds = new Set<string>()
@@ -194,7 +195,7 @@ export function OverviewAlertStrip({ hostFilter }: { hostFilter: string | null }
               if (signInAgents.length === 1) openAgentSettings(signInAgents[0]!.agent.id)
               else openSettings('agents')
             } else {
-              openSettingsItem('hosts', onlyHost)
+              openComputerSettings(onlyHost)
             }
           } else if (uniqueHosts.has(null)) {
             openSettings('agents')

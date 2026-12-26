@@ -240,6 +240,25 @@ describe('ACP v2 mapper', () => {
     expect(state.entries()).toMatchObject([{ kind: 'agent', markdown: '' }])
   })
 
+  it('leaves out a reply sent whole again, but not one sent anew once cleared (#10861)', () => {
+    const state = makeTarget()
+    const apply = (update: Parameters<typeof mapV2SessionUpdate>[0]) =>
+      state.target.apply(mapV2SessionUpdate(update, state.context()))
+    const say = (text: string) =>
+      apply({
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm1',
+        content: { type: 'text', text },
+      })
+    say('Hello ')
+    say('there, reader.')
+    say('Hello there, reader.')
+    expect(state.entries()).toMatchObject([{ kind: 'agent', markdown: 'Hello there, reader.' }])
+    apply({ sessionUpdate: 'agent_message', messageId: 'm1', content: null })
+    say('Hello there, reader.')
+    expect(state.entries()).toMatchObject([{ kind: 'agent', markdown: 'Hello there, reader.' }])
+  })
+
   it('handles tool_call_update three-state patches, tool_call_content_chunk, and structured diffs', () => {
     const state = makeTarget()
     state.target.apply(
@@ -5459,6 +5478,112 @@ describe('DualAcpConnection protocol negotiation', () => {
       expect(geminiResult.replay).toEqual([`Replayed text.\n${leaked}`])
     },
   )
+
+  it('strips <USER_SETTINGS_CHANGE> in ACP v2, warns once when empty or > 4 KB, and avoids double-counting full snapshots (#11690)', async () => {
+    const settingsBlock = [
+      '<USER_SETTINGS_CHANGE>',
+      'The user changed setting `Model Selection` from None to Gemini.',
+      '</USER_SETTINGS_CHANGE>',
+    ].join('\n')
+    const mediumFlood = `${settingsBlock}\n`.repeat(25) // ~2.8 KB (< 4 KB; double-counting would exceed 4 KB)
+    const bigFlood = `${settingsBlock}\n`.repeat(60) // > 4 KB
+    expect(Buffer.byteLength(mediumFlood, 'utf8')).toBeGreaterThan(2_100)
+    expect(Buffer.byteLength(mediumFlood, 'utf8')).toBeLessThan(4_096)
+    expect(Buffer.byteLength(bigFlood, 'utf8')).toBeGreaterThan(4_096)
+
+    let promptCalls = 0
+    const app = v2Agent({ name: 'ACP v2 Test Agent' })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'ACP v2 Test Agent', version: '2.0.0' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2Methods.agent.session.new, () => ({ sessionId: 's-v2-11690' }))
+      .onRequest(v2Methods.agent.session.prompt, async (ctx) => {
+        promptCalls += 1
+        const call = promptCalls
+        setTimeout(() => {
+          void (async () => {
+            if (call === 1) {
+              // Stream ~2.8 KB then send a full agent_message snapshot for the SAME messageId.
+              const payload = `Reply 1.\n${mediumFlood}`
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: ctx.params.sessionId,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  messageId: 'm-same',
+                  content: { type: 'text', text: payload },
+                },
+              })
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: ctx.params.sessionId,
+                update: {
+                  sessionUpdate: 'agent_message',
+                  messageId: 'm-same',
+                  content: [{ type: 'text', text: payload }],
+                },
+              })
+            } else if (call === 2) {
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: ctx.params.sessionId,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  messageId: 'm-empty',
+                  content: { type: 'text', text: `${settingsBlock}\n` },
+                },
+              })
+            } else {
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: ctx.params.sessionId,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  messageId: 'm-big',
+                  content: { type: 'text', text: `Reply 3.\n${bigFlood}` },
+                },
+              })
+            }
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: ctx.params.sessionId,
+              update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+            })
+          })()
+        }, 0)
+        return { messageId: `u-${call}` }
+      })
+
+    const state = makeTarget()
+    const { hooks } = makeHooks({ agentId: 'antigravity' })
+    const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+    try {
+      await conn.initialize('2.0.0')
+      const { sessionId } = await conn.newSession('/repo')
+      conn.register(sessionId, state.target)
+
+      const warnings = () =>
+        state
+          .entries()
+          .filter(
+            (e): e is Extract<typeof e, { kind: 'notice' }> =>
+              e.kind === 'notice' && e.severity === 'warning',
+          )
+
+      // Turn 1: ~2.8 KB streamed + replaced by same-messageId snapshot stays quiet (not double-counted).
+      await conn.prompt(sessionId, [{ type: 'text', text: 'turn 1' }])
+      expect(warnings()).toHaveLength(0)
+
+      // Turn 2: stripping leaves nothing -> emits 1 warning notice.
+      await conn.prompt(sessionId, [{ type: 'text', text: 'turn 2' }])
+      expect(warnings()).toHaveLength(1)
+      expect(warnings()[0]!.description).toContain('/compact')
+
+      // Turn 3: > 4 KB flood alongside reply -> emits 1 warning notice.
+      await conn.prompt(sessionId, [{ type: 'text', text: 'turn 3' }])
+      expect(warnings()).toHaveLength(2)
+      expect(warnings()[1]!.description).toContain('/compact')
+    } finally {
+      conn.close()
+    }
+  })
 
   it('preserves full PowerShell hook failure command, exit code, and stderr from rawOutput when ACP v2 omits content (#7029)', () => {
     const state = makeTarget()

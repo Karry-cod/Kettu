@@ -95,7 +95,7 @@ function ModelForm({
   const [levels, setLevels] = useState<readonly ModelReasoningLevel[]>(model?.reasoningLevels ?? [])
   const [input, setInput] = useState(model?.price ? String(model.price.input) : '')
   const [output, setOutput] = useState(model?.price ? String(model.price.output) : '')
-  const [currency, setCurrency] = useState(model?.price?.currency ?? defaultCurrency)
+  const [currency, setCurrency] = useState(model?.price?.currency?.trim() || defaultCurrency)
   const [busy, setBusy] = useState(false)
   const [done, setDone] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -143,6 +143,8 @@ function ModelForm({
       price: model?.price ?? null,
       userModified: true,
     }
+    // Left off where nobody said whether it reasons, it still is not known.
+    if (!reasoning && model && model.reasoning === undefined) delete next.reasoning
     if (name.trim()) next.name = name.trim()
     else delete next.name
     // Automatic before and after: what is known by now stays.

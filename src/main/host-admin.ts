@@ -704,6 +704,12 @@ export class HostAdmin {
         sessionId: message.sessionId,
         title,
         body,
+        ...(message.parts ? { parts: message.parts } : {}),
+        ...(message.agentId !== undefined ? { agentId: message.agentId } : {}),
+        ...(message.changedFiles !== undefined ? { changedFiles: message.changedFiles } : {}),
+        ...(message.backgroundTasks !== undefined
+          ? { backgroundTasks: message.backgroundTasks }
+          : {}),
         ...(message.allowOnce ? { allowOnce: message.allowOnce } : {}),
         ...(message.reminder ? { reminder: message.reminder, soundScenario: 'approval' } : {}),
       }
@@ -833,6 +839,20 @@ export class HostAdmin {
 
   private async run(deviceId: string, method: HostAdminMethod, params: unknown): Promise<unknown> {
     const { settings, agentFolders, platform, remote } = this.deps
+    const isSettingsWrite =
+      (method.startsWith('settings.') && method !== 'settings.get') ||
+      method === 'remote.useOwnRelay' ||
+      method === 'remote.addOwnRelay' ||
+      method === 'remote.updateOwnRelay' ||
+      method === 'remote.removeOwnRelay' ||
+      method === 'remote.reorderRelays' ||
+      method === 'remote.setRelayMode'
+    if (isSettingsWrite && (settings.unread || settings.cannotSaveReason)) {
+      throw new AdminError(
+        'unavailable',
+        settings.unread ? t('hostAdmin.settingsUnread') : settings.cannotSaveReason!,
+      )
+    }
     switch (method) {
       case 'settings.get':
         return this.hostPart()

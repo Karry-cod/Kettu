@@ -13,6 +13,7 @@ import {
   botDefaultChat,
   groupBotAttempts,
   isBotPrivate,
+  isUnseenBotFailure,
   type BotChat,
   type BotRequest,
   type BotView,
@@ -47,6 +48,8 @@ export type BotLine =
   | { kind: 'done'; title: string }
   /** 已暂停：不再接收新活，待当前进行中的收尾。 */
   | { kind: 'paused'; finishing: number }
+  /** An external Bot whose account cannot be talked to now. */
+  | { kind: 'external'; state: 'signed_out' | 'unreachable' }
   | { kind: 'idle' }
 
 /** 空闲态展示的高可读摘要，告别单调的「Idle」。 */
@@ -121,8 +124,7 @@ export function botRowLine(
   live?: BotLiveSidebarState,
   home: string | null = null,
 ): BotLine {
-  const isTodayFailed = (r: BotRequest) =>
-    r.status === 'failed' && sameLocalDay(r.endedAt ?? r.updatedAt, now)
+  const finishedAt = (r: BotRequest) => r.endedAt ?? r.updatedAt
   const isWaitingDelivery = (r: BotRequest) =>
     r.status === 'delivered' && botDeliveryWaits(r.delivery)
 
@@ -142,6 +144,8 @@ export function botRowLine(
 
   const working = activeRows.filter((r) => r.status === 'running' || r.status === 'received')
   if (bot.paused) return { kind: 'paused', finishing: working.length }
+  const account = bot.externalState?.state
+  if (account && account !== 'ready') return { kind: 'external', state: account }
   const queued = activeRows.filter((r) => r.status === 'queued')
   if (working.length > 0 || queued.length > 0 || bot.status === 'running' || live?.isLiveWorking) {
     // 仅当全部进行中的任务都跨机落在同一台非所属电脑上时才附带电脑名。
@@ -164,6 +168,12 @@ export function botRowLine(
   const waitingHost = newest(activeRows.filter((r) => r.status === 'waiting_host'))
   if (waitingHost) return { kind: 'waiting-host', host: hostOf(waitingHost) }
 
+  const latestDeliveredAt = rows.reduce(
+    (max, r) => (r.status === 'delivered' && !r.supersededBy ? Math.max(max, finishedAt(r)) : max),
+    -Infinity,
+  )
+  const isTodayFailed = (r: BotRequest) =>
+    isUnseenBotFailure(r) && sameLocalDay(finishedAt(r), now) && finishedAt(r) >= latestDeliveredAt
   const failed = newest(activeRows.filter(isTodayFailed))
   if (failed) return { kind: 'failed', title: failed.title }
 

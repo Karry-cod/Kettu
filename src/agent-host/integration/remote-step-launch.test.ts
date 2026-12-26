@@ -59,12 +59,15 @@ async function setup() {
   const launches: Launch[] = []
   const fates: Fate[] = []
   let arrived = 0
+  let inspected = 0
+  // The fake agent writes no report of its own.
+  let report: object = { outcome: 'Built', note: 'Did it.' }
 
   const callHost = async (_id: string, method: string, params: unknown): Promise<unknown> => {
     const result = await far.request(method as HostMethod, params as HostParams<HostMethod>)
     if (method !== 'sessions.toolInspect') return result
-    // The fake agent writes no report of its own.
-    const lastReply = '```kettu-step-report\n{"outcome":"Built","note":"Did it."}\n```'
+    inspected++
+    const lastReply = '```kettu-step-report\n' + JSON.stringify(report) + '\n```'
     return { ...(result as RemoteSessionInspect), lastReply }
   }
   const bridge = async (call: HostBridgeCall): Promise<HostBridgeAnswer> => {
@@ -127,6 +130,11 @@ async function setup() {
     start,
     view,
     request: () => window,
+    there: far,
+    reports: (next: object) => {
+      report = next
+    },
+    inspected: () => inspected,
     arrived: (count: number) => vi.waitFor(() => expect(arrived).toBe(count), WAIT),
     sessions: () => far.request('sessions.list', {}),
     /** The prompts the one session there was sent. */
@@ -255,5 +263,54 @@ describe('a step on a paired computer whose start got no answer (#10431)', () =>
     await h.asks(taskId)
     expect(new Set(h.launches.map(({ requestId }) => requestId)).size).toBe(3)
     expect(await h.sessions()).toHaveLength(1)
+  })
+})
+
+describe('a step on a paired computer that waits for the user (#9780)', () => {
+  it('waits through a restart here, and goes on with the answer given there', async () => {
+    const h = await setup()
+    h.reports({ waiting_for_user: 'May I publish 1.2?' })
+    const taskId = await h.start()
+    const waits = () =>
+      vi.waitFor(async () => {
+        expect((await h.view(taskId)).needs).toEqual([
+          expect.objectContaining({ kind: 'asking', question: 'May I publish 1.2?' }),
+        ])
+      }, WAIT)
+    await waits()
+    await h.restart()
+    await waits()
+    expect(await h.prompts()).toHaveLength(1)
+    h.reports({ outcome: 'Built', note: 'Did it.' })
+    const [session] = await h.sessions()
+    await h.there.request('sessions.prompt', {
+      sessionId: session!.id,
+      content: [{ type: 'text', text: 'Yes, publish it.' }],
+    })
+    await h.asks(taskId)
+    expect(await h.prompts()).toHaveLength(2)
+  })
+
+  it('does not take a note on the task for the answer (#10625)', async () => {
+    const h = await setup()
+    h.reports({ waiting_for_user: 'May I publish 1.2?' })
+    const taskId = await h.start()
+    const question = async () => (await h.view(taskId)).rounds[0]!.question
+    await vi.waitFor(async () => expect(await question()).toBe('May I publish 1.2?'), WAIT)
+    h.reports({ outcome: 'Built', note: 'Did it.' })
+    const heard = h.inspected()
+    await h.request().request('tasks.note', { taskId, text: 'Mind the changelog' })
+    await vi.waitFor(async () => expect(await h.prompts()).toHaveLength(2), WAIT)
+    await h.idleThere()
+    await vi.waitFor(() => expect(h.inspected()).toBeGreaterThan(heard), WAIT)
+    const [session] = await h.sessions()
+    expect(session!.userTurnAt ?? 0).toBeLessThan(session!.lastTurn!.endedAt)
+    expect(await question()).toBe('May I publish 1.2?')
+    await h.there.request('sessions.prompt', {
+      sessionId: session!.id,
+      content: [{ type: 'text', text: 'Yes, publish it.' }],
+    })
+    await h.asks(taskId)
+    expect(await question()).toBeUndefined()
   })
 })

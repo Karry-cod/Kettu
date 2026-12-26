@@ -19,6 +19,7 @@ import {
 } from 'react'
 import { lazyPart } from '@renderer/components/lazy-part'
 import { PartBoundary } from '@renderer/components/part-boundary'
+import { useChunkWindow } from './chunk-window'
 import { createCodePlugin } from './code-plugin'
 import { Tick02Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
@@ -36,6 +37,7 @@ import { parseInlineCodeWebUrl } from '@shared/inline-code-url'
 import { fenceBareJson } from '@shared/markdown-bare-json'
 import { resolveMarkdownContainCutoff, syncMarkdownChunkAttributes } from '@shared/markdown-chunks'
 import type { IconGapProps } from '@shared/markdown-icon-link-gap'
+import { remoteImageLabel } from '@shared/markdown-image-label'
 import { shouldPreserveFileLinkLabel } from '@shared/reply-file-link'
 import { isBareThreadRefLabel, parseInlineThreadRef, parseThreadRefLink } from '@shared/thread-refs'
 import {
@@ -289,9 +291,9 @@ export function Link(props: ComponentProps<'a'> & ExtraProps & IconGapProps) {
 
 /**
  * An image: a local file from the media scheme, in the Files pane's preview a project file found
- * from the previewed file's folder, a remote one as a link to it, since the CSP loads nothing
- * remote, one written into the text (inline-images.ts), or a `blob:` picture as it comes. Anything else, such as `//host/x.png`,
- * would resolve against the page, so it stays text.
+ * from the previewed file's folder, a remote one as a link to it named by its alt text, since the
+ * CSP loads nothing remote, one written into the text (inline-images.ts), or a `blob:` picture as
+ * it comes. Anything else, such as `//host/x.png`, would resolve against the page, so it stays text.
  */
 function MarkdownImage(props: ComponentProps<'img'> & ExtraProps) {
   const preview = useContext(PreviewFileContext)
@@ -324,10 +326,8 @@ function MarkdownImage(props: ComponentProps<'img'> & ExtraProps) {
       />
     )
   }
-  const remote = /^https?:/i.test(src) ? URL.parse(src) : null
-  if (remote) {
-    return <ConfirmedLink url={src}>{remote.host}</ConfirmedLink>
-  }
+  const remote = remoteImageLabel(src, props.alt)
+  if (remote !== null) return <ConfirmedLink url={src}>{remote}</ConfirmedLink>
   if (src === TOO_LARGE_IMAGE || src.startsWith('data:')) {
     return (
       <InlineImage
@@ -386,7 +386,7 @@ function InlineCodeRef({ raw, className }: { raw: string; className?: string }) 
  * Inline code: a formula, a project file chip, a full-span web URL, the id of a session or request
  * this window lists, or plain code (plain inside links).
  */
-function InlineCode({ className, children }: ComponentProps<'code'> & ExtraProps) {
+export function InlineCode({ className, children }: ComponentProps<'code'> & ExtraProps) {
   const insideLink = useContext(InsideLink)
   const math = !!className?.includes('language-math')
   if (math) {
@@ -526,6 +526,86 @@ const components: Components = {
   input: TaskCheckbox,
   em: Emphasis,
   kbd: Key,
+}
+
+// Sentinel masking `[` inside an unclosed streaming `\[...` tail while remend's link handler runs,
+// so remend does not append `](streamdown:incomplete-link)` (which would also synthesize `\]` when
+// the first `\` of a closing `\]` streams in).
+const UNCLOSED_BRACKET_MATH_MASK = '\uE003'
+
+function unclosedBracketMathIndex(text: string): number {
+  let lastOpen = -1
+  let unclosedBrackets = 0
+  let unclosedLinkParens = 0
+  let tickRun = 0
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    if (ch === '`') {
+      let run = 1
+      while (text[i + run] === '`') run++
+      if (tickRun === 0) tickRun = run
+      else if (tickRun === run) tickRun = 0
+      i += run - 1
+      continue
+    }
+    if (tickRun > 0) continue
+    if (ch === '\\') {
+      const next = text[i + 1]
+      if (next === '[') {
+        if (lastOpen === -1 && unclosedBrackets === 0 && unclosedLinkParens === 0) lastOpen = i
+        i++
+        continue
+      }
+      if (next === ']') {
+        lastOpen = -1
+        i++
+        continue
+      }
+      if (next !== undefined) i++
+      continue
+    }
+    if (lastOpen === -1) {
+      if (ch === '[') unclosedBrackets++
+      else if (ch === ']') {
+        if (unclosedBrackets > 0) unclosedBrackets--
+        if (text[i + 1] === '(') {
+          unclosedLinkParens++
+          i++
+        }
+      } else if (unclosedLinkParens > 0) {
+        if (ch === '(') unclosedLinkParens++
+        else if (ch === ')') unclosedLinkParens--
+      }
+    }
+  }
+  return lastOpen >= 0 && unclosedBrackets === 0 && unclosedLinkParens === 0 ? lastOpen : -1
+}
+
+// Leave unclosed `$$` and `\[` alone while streaming so partial display/inline formulas stay raw
+// source instead of flashing back and forth between KaTeX and source on every token.
+const REMEND: NonNullable<ComponentProps<typeof Streamdown>['remend']> = {
+  katex: false,
+  handlers: [
+    {
+      name: 'protect-unclosed-bracket-math',
+      priority: 19,
+      handle(text: string): string {
+        if (!text.includes('\\[') || text.includes(UNCLOSED_BRACKET_MATH_MASK)) return text
+        const at = unclosedBracketMathIndex(text)
+        if (at < 0) return text
+        return text.slice(0, at) + text.slice(at).replaceAll('[', UNCLOSED_BRACKET_MATH_MASK)
+      },
+    },
+    {
+      name: 'restore-unclosed-bracket-math',
+      priority: 100,
+      handle(text: string): string {
+        return text.includes(UNCLOSED_BRACKET_MATH_MASK)
+          ? text.replaceAll(UNCLOSED_BRACKET_MATH_MASK, '[')
+          : text
+      },
+    },
+  ],
 }
 
 // The link component opens links itself (web-link.tsx), so Streamdown's own check stays off.
@@ -670,6 +750,7 @@ function MarkdownImpl({
   hardBreaks = true,
   bareJson = false,
   progressive = false,
+  windowed = false,
 }: MarkdownProps) {
   const reducedMotion = usePrefersReducedMotion()
   // Smooth bursty streaming into ~31Hz increments to keep layout and reveal steady.
@@ -750,6 +831,7 @@ function MarkdownImpl({
     }
   }, [progressive, shouldProgressivelyMount, mountedChunks, chunks.length, preprocessed.output])
   const visibleChunks = mountedChunks < chunks.length ? chunks.slice(0, mountedChunks) : chunks
+  const away = useChunkWindow(rootRef, visibleChunks, windowed)
   const themes = useCodeThemes()
   const plugins = useMemo(() => pluginsFor(themes), [themes])
   const [named] = useState(() => new NamedMedia(undefined, projectPath))
@@ -764,7 +846,7 @@ function MarkdownImpl({
     const root = rootRef.current
     if (!root) return
     syncMarkdownChunkAttributes(root.children, containCutoff)
-  }, [containCutoff, visibleChunks.length])
+  }, [containCutoff, visibleChunks.length, away])
   return (
     <div
       ref={rootRef}
@@ -774,6 +856,17 @@ function MarkdownImpl({
       <NamedMediaContext value={named}>
         {visibleChunks.map((chunk, i) => {
           const isTail = i === chunks.length - 1
+          const space = away.get(i)
+          if (space !== undefined) {
+            return (
+              <div
+                key={`away-${i}`}
+                className="markdown-chunk"
+                data-chunk-away=""
+                style={{ height: space }}
+              />
+            )
+          }
           return (
             // By position: when the tail settles, the chunk in its place keeps its rendered blocks.
             // Disable per-word span wrapping at high TPS, with reduced motion, or during concurrent splits.
@@ -870,6 +963,7 @@ const Chunk = memo(function Chunk({
           data-has-display-math={hasDisplayMath ? '' : undefined}
           mode="streaming"
           parseIncompleteMarkdown={live}
+          remend={REMEND}
           parseMarkdownIntoBlocksFn={parseMarkdownBlocks}
           isAnimating={live}
           animated={reveal ? REVEAL : false}

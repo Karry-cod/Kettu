@@ -13,7 +13,6 @@ import {
   decodeSyncItemId,
   DEFAULT_SYNC_OPTIONAL_DOMAINS,
   encodeSyncItemId,
-  SYNC_HASHED_ITEM_ID_PREFIX,
   SYNC_MAX_BACKUPS,
   type ConfigSyncBotTakeoverFallback,
   type ConfigSyncDomain,
@@ -34,7 +33,7 @@ import {
   type SyncStorageBackend,
 } from '@shared/config-sync'
 import { MAX_SESSION_TITLE_CONSTRAINTS_CHARS } from '@shared/settings'
-import { readJsonFile, writeFileAtomic } from '../json-file'
+import { readJsonFile, UnreadFileError, writeFileAtomic } from '../json-file'
 import { SyncBackendError } from './cloud-backend'
 import { buildConflictBothCopy, canKeepBoth, takenCopyIds } from './conflict-copy'
 import {
@@ -61,7 +60,20 @@ import {
   withoutLaterFields,
   type CollectionItemRecord,
 } from './merge'
+import {
+  isPaused,
+  noteAnswer,
+  noteUploaded,
+  noteWritten,
+  pausedKeys,
+  pauseIfRestless,
+  resumeAll,
+  tidyExchanges,
+  type Exchanges,
+} from './back-and-forth'
+import { noteLocalChoices, settleLocalChoices, type LocalAgentChoices } from './local-agents'
 import { deletedChecksum, isProjectLeft, mayStillExist, projectsLeft } from './deletions'
+import { isScopeUnavailable, optionalDomainKeyOf } from './item-scopes'
 import { MemoryVersions, replacedVersions, type KnownMemoryVersions } from './memory-versions'
 import { SyncPayloads, type DeviceNames } from './payloads'
 import { formatQuotaExceededError } from './quota-error'
@@ -97,10 +109,8 @@ import {
   joinTexts,
   losesContent,
   mergeSettings,
-  mergesSetting,
   recordToUpload,
   sameValue,
-  settingDefaults,
   withEntry,
   type EntryPath,
   type HeldEntries,
@@ -109,12 +119,25 @@ import {
   type SettingRecord,
 } from './settings-merge'
 import {
+  carryGroupMetadata,
   cloudFieldsOf,
+  noteWrittenSettings,
+  planPendingSettingsGroup,
+  reconcileSettingsGroups,
+  recordSettingsApplyOutcomes,
   recoverPendingSettings,
+  settlePendingSettingsGroup,
   settingToApply,
   type PersistedSettingsGroupState,
 } from './settings-recovery'
 import { splitRecords, splitSetting } from './split-settings'
+import {
+  openConflicts,
+  portableBookmark,
+  settleAgreedBookmarks,
+  twinConflict,
+  updateKeptBookmarks,
+} from './ssh-bookmarks'
 
 const STATE_FILE_VERSION = 1
 const STATE_FILE_MODE = 0o600
@@ -153,8 +176,16 @@ export interface SyncApplyItemOutcome {
   reason?: string
 }
 
+/** Per-field outcome for a setting inside `SyncApplyBatch.settings`. */
+export interface SyncApplySettingOutcome {
+  key: string
+  status: SyncApplyItemStatus
+  reason?: string
+}
+
 /** Optional per-item result returned by `LocalSyncAdapter.applyRemoteChanges`. */
 export interface SyncApplyResult {
+  settings?: SyncApplySettingOutcome[]
   upserts?: SyncApplyItemOutcome[]
   deletes?: SyncApplyItemOutcome[]
 }
@@ -452,6 +483,8 @@ export interface LocalSyncAdapter {
   readLocalInput(): Promise<LocalSyncInput>
   /** 将经过合并与审批门禁的远端增量变更落盘到本机。 */
   applyRemoteChanges(batch: SyncApplyBatch): Promise<SyncApplyResult | void>
+  /** Previews valid, normalized incoming settings so snapshots skip unapplicable or no-op fields. */
+  previewSettingsApply?(settings: Record<string, unknown>): Record<string, unknown>
   /** The ids of all files of the domain here, also of those that are not exported. */
   listFileIds?(domain: 'commands-roles' | 'workflows'): Promise<string[]>
   /**
@@ -532,6 +565,8 @@ interface PersistedItemState {
    * never persists plaintext secret payloads.
    */
   encryptedValue?: string
+  /** The checksum of what this device made of `record`, see `noteWritten`. */
+  writtenChecksum?: string
   record: CollectionItemRecord
 }
 
@@ -557,6 +592,8 @@ interface PersistedSyncState {
   stagedExecutables: Record<string, StagedExecutableEntry>
   memoryVersions?: KnownMemoryVersions
   deviceNames?: DeviceNames
+  exchanges?: Exchanges
+  localAgents?: LocalAgentChoices
 }
 
 export interface ConfigSyncManagerOptions {
@@ -640,94 +677,6 @@ function isSelfOwnedSingleHostBot(value: unknown, self: LocalBotOwnerScope): boo
   return false
 }
 
-/** 匹配带冒号前缀的逻辑键或其超长哈希截断传输键（`_h1_<stem>-...` / `_h1_<stem>_...`）。 */
-function hasSyncPrefixToken(itemId: string, prefixWithColon: string): boolean {
-  const logical = decodeSyncItemId(itemId) ?? itemId
-  if (logical.startsWith(prefixWithColon)) return true
-  if (itemId.startsWith(SYNC_HASHED_ITEM_ID_PREFIX)) {
-    const stem = prefixWithColon.slice(0, -1).replace(/[^a-zA-Z0-9-]+/g, '-')
-    const rest = itemId.slice(SYNC_HASHED_ITEM_ID_PREFIX.length)
-    return rest.startsWith(`${stem}-`) || rest.startsWith(`${stem}_`)
-  }
-  return false
-}
-
-/** 解析 `optional` 域条目对应的 4 个可选扩展开关之一；无法识别时返回 null。 */
-function optionalDomainKeyOf(itemId: string, value?: unknown): keyof SyncOptionalDomains | null {
-  if (value && typeof value === 'object' && 'kind' in value) {
-    const kind = (value as { kind?: unknown }).kind
-    if (kind === 'bot_persona') return 'botPersonas'
-    if (kind === 'routine') return 'routines'
-    if (kind === 'ssh_bookmark' || kind === 'ssh_credential') return 'sshBookmarks'
-    if (kind === 'model_provider') return 'modelProviders'
-  }
-  if (hasSyncPrefixToken(itemId, 'bot-persona:')) return 'botPersonas'
-  if (hasSyncPrefixToken(itemId, 'routine:')) return 'routines'
-  if (
-    hasSyncPrefixToken(itemId, 'ssh-bookmark:') ||
-    hasSyncPrefixToken(itemId, 'ssh-credential:')
-  ) {
-    return 'sshBookmarks'
-  }
-  if (hasSyncPrefixToken(itemId, 'model-provider:')) return 'modelProviders'
-  return null
-}
-
-/** 判断某集合条目所属托管子域当前是否不可用（如 agent-host 暂未就绪或钥匙串不可读）。 */
-function isScopeUnavailable(
-  domain: Exclude<ConfigSyncDomain, 'settings'>,
-  itemId: string,
-  unavailableScopes: ReadonlySet<SyncUnavailableScope>,
-): boolean {
-  if (unavailableScopes.size === 0) return false
-  if (domain === 'plugins') return unavailableScopes.has('plugins')
-  if (domain === 'skills' && hasSyncPrefixToken(itemId, 'custom:')) {
-    return unavailableScopes.has('skills.custom')
-  }
-  if (domain === 'memory') {
-    if (unavailableScopes.has('memory')) return true
-    if (hasSyncPrefixToken(itemId, 'global:')) return unavailableScopes.has('memory.global')
-    if (hasSyncPrefixToken(itemId, 'project:')) return unavailableScopes.has('memory.project')
-    if (hasSyncPrefixToken(itemId, 'bot:')) return unavailableScopes.has('memory.bot')
-    return false
-  }
-  if (domain === 'tasks-board') return unavailableScopes.has('tasksBoard')
-  if (domain === 'secrets') {
-    if (hasSyncPrefixToken(itemId, 'ssh-secret:')) return unavailableScopes.has('secrets.ssh')
-    const decodedSecretId = decodeSyncItemId(itemId) ?? itemId
-    if (decodedSecretId === 'service:cloudflare-token') {
-      return unavailableScopes.has('secrets.cloudflare')
-    }
-    if (
-      decodedSecretId === 'service:own-relay-key' ||
-      hasSyncPrefixToken(itemId, 'service:own-relay-key:')
-    ) {
-      return unavailableScopes.has('secrets.ownRelay')
-    }
-    if (
-      hasSyncPrefixToken(itemId, 'provider-key:') ||
-      hasSyncPrefixToken(itemId, 'mcp-values:') ||
-      hasSyncPrefixToken(itemId, 'mcp-oauth:') ||
-      hasSyncPrefixToken(itemId, 'agent-env:') ||
-      hasSyncPrefixToken(itemId, 'plugin-secret:') ||
-      hasSyncPrefixToken(itemId, 'bot-webhook-secret:') ||
-      hasSyncPrefixToken(itemId, 'bot-channel-secret:')
-    ) {
-      return unavailableScopes.has('secrets.marketKeys')
-    }
-  }
-  if (domain === 'hosts-network' && hasSyncPrefixToken(itemId, 'host-alias:')) {
-    return unavailableScopes.has('hostsNetwork.hostAliases')
-  }
-  if (domain === 'optional') {
-    const optKey = optionalDomainKeyOf(itemId)
-    if (optKey === 'botPersonas') return unavailableScopes.has('optional.botPersonas')
-    if (optKey === 'routines') return unavailableScopes.has('optional.routines')
-    if (optKey === 'modelProviders') return unavailableScopes.has('optional.modelProviders')
-  }
-  return false
-}
-
 /** The fields to upload: what waits for the user keeps the cloud's value there. */
 function fieldsToUpload(
   fields: SettingFields,
@@ -764,6 +713,11 @@ function exportedChecksum(
 ): string | null {
   const items = exported[domain] as Record<string, unknown>
   return Object.hasOwn(items, itemId) ? computeSyncChecksum(items[itemId]) : null
+}
+
+/** Names a value among the local changes. No value is a state of its own, unlike `null`. */
+function changeName(value: unknown): string {
+  return value === undefined ? 'no value' : computeSyncChecksum(value)
 }
 
 /** Whether a tracked local item never matched the cloud's, so only this device has it. */
@@ -848,6 +802,7 @@ export class ConfigSyncManager {
   } | null = null
 
   private readonly payloads: SyncPayloads
+  private snapshotsPruned = false
 
   constructor(private readonly options: ConfigSyncManagerOptions) {
     this.payloads = new SyncPayloads(options)
@@ -937,6 +892,7 @@ export class ConfigSyncManager {
     let needsScrubSave = false
     let needsHydrate = false
     const read = await readJsonFile(this.statePath)
+    if (read.kind === 'failed') throw new UnreadFileError(this.statePath, read.reason)
     if (read.kind === 'ok') {
       const parsed = read.value as Partial<PersistedSyncState> | null
       if (parsed && parsed.version === STATE_FILE_VERSION) {
@@ -944,6 +900,7 @@ export class ConfigSyncManager {
           ...emptyPersistedState(),
           ...parsed,
         }
+        updateKeptBookmarks(this.state, computeSyncChecksum)
         for (const entry of Object.values(this.state.items)) {
           if (entry.record.domain !== 'secrets') continue
           const hasPlaintext = entry.record.value !== null && entry.record.value !== undefined
@@ -1487,7 +1444,11 @@ export class ConfigSyncManager {
       usedBytes: this.state.usedBytes,
       quotaBytes: this.state.quotaBytes,
       pendingApprovals: this.gate.listPending().length,
-      unresolvedConflicts: this.state.conflicts.filter((c) => !c.resolved).length,
+      unresolvedConflicts: openConflicts(this.state.conflicts).length,
+      pausedItems: pausedKeys(this.state).flatMap((key) => {
+        const { domain, itemId, value } = this.state.items[key]?.record ?? {}
+        return domain && itemId ? [{ domain, itemId, value }] : []
+      }),
       backupCount,
       enabledDomains: [...this.enabledDomains],
       optionalDomains: { ...this.optionalDomains },
@@ -1593,7 +1554,7 @@ export class ConfigSyncManager {
       const loaded = await this.options.keyStore.loadKey(this.options.accountId).catch(() => null)
       if (loaded) this.hydrateEncryptedSecretState(loaded.masterKey)
     }
-    return this.state.conflicts.filter((c) => !c.resolved).map((c) => this.publicConflictCopy(c))
+    return openConflicts(this.state.conflicts).map((c) => this.publicConflictCopy(c))
   }
 
   /** 解决一条并发冲突（选择保留本地、采纳远端、两份都保留或写入自定义合并值），并自动刷新本地状态。 */
@@ -1601,6 +1562,19 @@ export class ConfigSyncManager {
     conflictId: string,
     choice: 'local' | 'remote' | 'both' | 'custom',
     customValue?: unknown,
+  ): Promise<SyncConflictCopy> {
+    const resolved = await this.resolveOne(conflictId, choice, customValue)
+    const twin = twinConflict(this.state.conflicts, resolved)
+    // What was chosen is on this computer by now, so against another version it is the local one.
+    const same = twin?.remoteChecksum === resolved.remoteChecksum
+    if (twin) await this.resolveOne(twin.id, same ? choice : 'local', customValue)
+    return resolved
+  }
+
+  private async resolveOne(
+    conflictId: string,
+    choice: 'local' | 'remote' | 'both' | 'custom',
+    customValue: unknown,
   ): Promise<SyncConflictCopy> {
     return this.runSerialized(async () => {
       if (this.disposed) throw new Error('Config sync manager has been disposed')
@@ -1848,6 +1822,7 @@ export class ConfigSyncManager {
         }
         Object.assign(this.state.stagedExecutables, pendingStaged)
         this.recordApplyOutcomes(batch.upserts, applyResult)
+        await this.compareWritten(batch.upserts, this.state)
         this.recordDeleteOutcomes(batch.deletes, applyResult)
       }
 
@@ -2003,6 +1978,8 @@ export class ConfigSyncManager {
       group.revision = 0
       group.remoteItemId = undefined
       delete group.pendingApplyFields
+      delete group.pendingApplyReasons
+      delete group.writtenChecksums
       delete group.base
       delete group.history
       if (Object.keys(group.fields).length > 0) group.pendingUpload = true
@@ -2071,6 +2048,13 @@ export class ConfigSyncManager {
     const masterKey = keyEntry.masterKey
     this.hydrateEncryptedSecretState(masterKey)
     this.runState = 'syncing'
+    if (!this.automaticRun) resumeAll(this.state)
+    if (!this.snapshotsPruned) {
+      this.snapshotsPruned = true
+      await this.backupStore
+        .prune()
+        .catch((error: unknown) => this.options.log?.warn(`Sync snapshots stay: ${String(error)}`))
+    }
     this.lastError = null
     this.lastErrorCode = null
     let reachedPushPhase = false
@@ -2149,6 +2133,12 @@ export class ConfigSyncManager {
       if (rawLocal.optional?.botOwner?.hostId) {
         this.localHostId = rawLocal.optional.botOwner.hostId
       }
+      const replacedAgents = await settleLocalChoices(draftState, rawLocal.settings, {
+        settingsSync: this.enabledDomains.has('settings'),
+        apply: (settings) =>
+          this.options.adapter.applyRemoteChanges({ settings, upserts: [], deletes: [] }),
+      })
+      if (replacedAgents) rawLocal = await this.options.adapter.readLocalInput()
       let exportedLocal = exportPortableWorkspace(rawLocal, this.providerOptions)
       for (const warning of exportedLocal.warnings) {
         this.options.log?.warn(`Config sync export warning: ${warning}`)
@@ -2289,6 +2279,7 @@ export class ConfigSyncManager {
           itemKey(item.domain, item.itemId),
         ),
       )
+      this.settleOldDeletes(draftState, exportedLocal, unsyncedKeyOwners, now)
 
       const applyBatch: SyncApplyBatch = { settings: {}, upserts: [], deletes: [] }
       const preDeleteEntries = new Map<string, PersistedItemState>()
@@ -2374,11 +2365,14 @@ export class ConfigSyncManager {
           }
           const base = cloudFieldsOf(localGroup)
           const held = this.heldEntries(draftState)
+          const logicalLocalFields = localGroup.pendingApplyFields
+            ? { ...localGroup.fields, ...localGroup.pendingApplyFields }
+            : localGroup.fields
           const localFields = joiningFields(
             exportedLocal.settings,
             this.withUnsyncedSettingsKept(
               localGroup,
-              localGroup.fields,
+              logicalLocalFields,
               payload.fields,
               draftState.lamport,
             ),
@@ -2413,10 +2407,11 @@ export class ConfigSyncManager {
               fieldsToUpload(nextGroup.fields, this.heldEntries(draftState), payload.fields),
               payload.fields,
             )
+          carryGroupMetadata(localGroup, nextGroup)
           if (needsPush) nextGroup.pendingUpload = true
           for (const key of new Set([
             ...mergeRes.changedKeys,
-            ...Object.keys(mergeRes.merged).filter((name) => !localGroup.fields[name]),
+            ...Object.keys(mergeRes.merged).filter((name) => !logicalLocalFields[name]),
           ])) {
             const rec = mergeRes.merged[key]
             // A setting this device never synced keeps its value when the cloud's was cleared.
@@ -2850,8 +2845,19 @@ export class ConfigSyncManager {
             dirtyItemKeys.delete(key)
           }
         }
+        const written = existingState?.writtenChecksum
+        const next = draftState.items[key]!
+        if (written && next.record.checksum === existingState.record.checksum) {
+          next.writtenChecksum = written
+        }
         pulledCount += 1
       }
+      settleAgreedBookmarks(
+        draftState,
+        ({ domain, itemId }) =>
+          domain === 'settings' ? null : exportedChecksum(exportedLocal, domain, itemId),
+        ({ domain, itemId }) => itemKey(domain, itemId),
+      )
 
       // Compute the target cursor, but do not advance cursor or commit pulled items until backup
       // and local application succeed.
@@ -2895,6 +2901,8 @@ export class ConfigSyncManager {
             }
             if (
               shouldRetryDelete &&
+              // What cannot be exported is in no snapshot either.
+              !unexportedKeys.has(key) &&
               !batchUpsertKeys.has(key) &&
               !batchDeleteKeys.has(key) &&
               this.isItemEnabled(domain, entry.record.itemId) &&
@@ -2977,7 +2985,17 @@ export class ConfigSyncManager {
         await this.leaveChangedLocals(applyBatch, exportedLocal, draftState, preApplyFields)
         newConflicts.push(...(await this.keepNewerMemories(applyBatch, draftState, memories)))
         const applyResult = await this.options.adapter.applyRemoteChanges(applyBatch)
+        const appliedSettingsKeys = recordSettingsApplyOutcomes(
+          applyBatch.settings,
+          applyResult,
+          draftState.settingsGroups,
+          preApplyFields,
+          exportedLocal.settings,
+          this.options.deviceId,
+          settingsGroupOf,
+        )
         this.recordApplyOutcomes(applyBatch.upserts, applyResult, draftState)
+        await this.compareWritten(applyBatch.upserts, draftState, appliedSettingsKeys)
         const deleteOutcomeSummary = this.recordDeleteOutcomes(
           applyBatch.deletes,
           applyResult,
@@ -3005,6 +3023,7 @@ export class ConfigSyncManager {
         newConflicts.push(...(await this.keepNewerMemories(retryBatch, draftState, memories)))
         const applyResult = await this.options.adapter.applyRemoteChanges(retryBatch)
         this.recordApplyOutcomes(retryBatch.upserts, applyResult, draftState)
+        await this.compareWritten(retryBatch.upserts, draftState)
         const deleteOutcomeSummary = this.recordDeleteOutcomes(
           pendingRetryDeletes,
           applyResult,
@@ -3145,6 +3164,12 @@ export class ConfigSyncManager {
         if (entry.conflictHold || this.hasUnresolvedConflict(domain, entry.record.itemId)) {
           continue
         }
+        if (this.automaticRun && pauseIfRestless(this.state, key, now)) {
+          this.options.log?.warn(
+            `Config sync paused uploads of ${domain}/${entry.record.itemId}: it keeps changing back and forth between computers`,
+          )
+        }
+        if (this.automaticRun && isPaused(this.state, key)) continue
         if (
           domain === 'settings' ||
           !this.isItemEnabled(domain, entry.record.itemId, entry.record.value)
@@ -3317,6 +3342,7 @@ export class ConfigSyncManager {
         } else if (pushRes.status === 'pushed') {
           pushedCount += 1
           peerChanges.push(pushRes.peerEntry)
+          noteUploaded(this.state, key, now)
         } else if (pushRes.status === 'skipped' && pushRes.backupCreated) {
           backupCreated = pushRes.backupCreated
         } else if (pushRes.status === 'error') {
@@ -3353,6 +3379,7 @@ export class ConfigSyncManager {
       }
 
       this.state.lastSyncAt = this.now()
+      tidyExchanges(this.state, now, (key) => this.state.items[key]?.pendingUpload === true)
       this.runState = 'idle'
       await this.saveState(masterKey)
 
@@ -3419,6 +3446,7 @@ export class ConfigSyncManager {
       await this.ensureLoaded()
       if (this.state.lastSyncAt === null || this.pendingCursorReset) return 'everything'
       const raw = await this.options.adapter.readLocalInput()
+      noteLocalChoices(this.state, raw.settings)
       const exported = exportPortableWorkspace(raw, this.providerOptions)
       const state = structuredClone(this.state)
       const owner = this.localBotOwner(raw.optional?.botOwner?.hostId)
@@ -3427,21 +3455,26 @@ export class ConfigSyncManager {
         ...[...this.reconcileLocalSettings(exported.settings, now, state)].flatMap((group) =>
           Object.entries(state.settingsGroups[group]!.fields).map(([key, { value }]) => [
             key,
-            computeSyncChecksum(value),
+            changeName(value),
           ]),
         ),
-        ...[...this.reconcileLocalCollections(exported, now, state, owner)].map((key) => [
-          key,
-          state.items[key]!.record.checksum,
-        ]),
+        ...[...this.reconcileLocalCollections(exported, now, state, owner)]
+          .filter((key) => !isPaused(state, key))
+          .map((key) => [key, state.items[key]!.record.checksum]),
         // An edit of something that still waits to be applied, which a sync turns into a conflict.
         ...state.conflicts
           .slice(this.state.conflicts.length)
           .map(({ itemId, localValue }) => [itemId, computeSyncChecksum(localValue)]),
-        ...Object.values(state.settingsGroups).flatMap(({ fields, pendingApplyFields }) =>
-          Object.keys(pendingApplyFields ?? {})
-            .filter((key) => !sameValue(fields[key]?.value, exported.settings[key]))
-            .map((key) => [key, computeSyncChecksum(exported.settings[key])]),
+        ...Object.values(state.settingsGroups).flatMap(
+          ({ fields, pendingApplyFields, writtenChecksums }) =>
+            Object.keys(pendingApplyFields ?? {})
+              .filter(
+                (key) =>
+                  !sameValue(fields[key]?.value, exported.settings[key]) &&
+                  (exported.settings[key] === undefined ||
+                    writtenChecksums?.[key] !== computeSyncChecksum(exported.settings[key])),
+              )
+              .map((key) => [key, changeName(exported.settings[key])]),
         ),
       ]
       return changes.length > 0 ? computeSyncChecksum(changes) : null
@@ -3453,78 +3486,16 @@ export class ConfigSyncManager {
     now: number,
     state: PersistedSyncState = this.state,
   ): Set<string> {
-    const dirtyGroups = new Set<string>()
-    if (!this.enabledDomains.has('settings')) return dirtyGroups
-    for (const group of Object.values(state.settingsGroups)) {
-      const cloudFields = cloudFieldsOf(group)
-      if (cloudFields && group.etag !== null && group.base?.etag !== group.etag) {
-        group.base = { etag: group.etag, fields: structuredClone(cloudFields) }
-        delete group.history
-      }
-    }
-    const held = this.heldEntries(state)
-    const defaults = settingDefaults()
-    const grouped: Record<string, Record<string, unknown>> = {}
-    for (const [key, value] of Object.entries(localSettings)) {
-      const groupId = settingsGroupOf(key)
-      grouped[groupId] ??= {}
-      grouped[groupId]![key] = value
-    }
-
-    for (const [groupId, fields] of Object.entries(grouped)) {
-      const stateGroup = state.settingsGroups[groupId] ?? {
-        etag: null,
-        revision: 0,
-        fields: {},
-      }
-      let changed = false
-      for (const [fieldKey, val] of Object.entries(fields)) {
-        if (stateGroup.pendingApplyFields?.[fieldKey]) continue
-        const existing = stateGroup.fields[fieldKey]
-        // Never set as far as sync knows, so nothing was cleared.
-        if ((!existing || existing.deleted) && isClearedSetting(fieldKey, val)) continue
-        const nextChecksum = computeSyncChecksum(val)
-        const prevChecksum =
-          existing && !existing.deleted ? computeSyncChecksum(existing.value) : null
-        if (nextChecksum !== prevChecksum) {
-          // A default that no edit was ever recorded for, such as a setting an upgrade added, is
-          // not a user edit: lamport 0 lets any real edit win. A later default still replaces an
-          // earlier one through updatedAt.
-          const untouchedDefault =
-            (!existing || existing.lamport === 0) && sameValue(val, defaults[fieldKey])
-          if (!untouchedDefault) state.lamport += 1
-          stateGroup.fields[fieldKey] = {
-            value: structuredClone(val),
-            lamport: untouchedDefault ? 0 : state.lamport,
-            updatedAt: untouchedDefault && !existing ? 0 : now,
-            deviceId: this.options.deviceId,
-            ...(mergesSetting(fieldKey) ? { merges: true as const } : {}),
-          }
-          const waiting = held.get(fieldKey)
-          const inCloud = stateGroup.base?.fields[fieldKey]
-          if (
-            waiting &&
-            recordToUpload(stateGroup.fields[fieldKey], waiting, inCloud) === inCloud
-          ) {
-            state.settingsGroups[groupId] = stateGroup
-          } else changed = true
-        }
-      }
-      if (changed) {
-        stateGroup.pendingUpload = true
-        state.settingsGroups[groupId] = stateGroup
-        dirtyGroups.add(groupId)
-      } else if (
-        (stateGroup.etag === null && Object.keys(stateGroup.fields).length > 0) ||
-        stateGroup.pendingUpload === true
-      ) {
-        stateGroup.pendingUpload = true
-        state.settingsGroups[groupId] = stateGroup
-        dirtyGroups.add(groupId)
-      }
-      if (held.size > 0) this.trackSettingConflicts(state, groupId, null, now)
-    }
-    return dirtyGroups
+    if (!this.enabledDomains.has('settings')) return new Set<string>()
+    return reconcileSettingsGroups({
+      localSettings,
+      now,
+      state,
+      deviceId: this.options.deviceId,
+      groupOf: settingsGroupOf,
+      heldEntries: (s) => this.heldEntries(s),
+      trackConflicts: (s, groupId, at) => void this.trackSettingConflicts(s, groupId, null, at),
+    })
   }
 
   /** The settings, or entries of them, that wait for the user to choose a side. */
@@ -3701,7 +3672,11 @@ export class ConfigSyncManager {
           // A remote delete tombstone has not been applied locally yet: never treat the
           // undeleted local copy as recreated or upload it to resurrect the deleted item.
           // Content the deletion was not about is the user's own, which a retry must not delete.
-          if (existing.pendingLocalChecksum !== checksum) {
+          // Without a checksum nothing tells: `settleOldDeletes` decides.
+          if (
+            existing.pendingLocalChecksum !== undefined &&
+            existing.pendingLocalChecksum !== checksum
+          ) {
             this.holdUnsyncedLocal(state, key, value, now)
           }
           continue
@@ -3728,7 +3703,10 @@ export class ConfigSyncManager {
           continue
         }
 
+        if (existing.writtenChecksum === checksum) continue
+        delete existing.writtenChecksum
         if (existing.record.deleted || existing.record.checksum !== checksum) {
+          if (existing.record.deviceId !== this.options.deviceId) noteAnswer(state, key)
           state.lamport += 1
           existing.record = createActiveRecord({
             domain,
@@ -3809,6 +3787,30 @@ export class ConfigSyncManager {
     }
 
     return dirtyKeys
+  }
+
+  /**
+   * Settles the deletions that 0.1.94 and earlier left waiting without the checksum of the local
+   * item. They are tried again after a snapshot, and what is changed from now on is noticed. A
+   * snapshot leaves keys out, so the user is asked about an item that is one or takes one along.
+   */
+  private settleOldDeletes(
+    state: PersistedSyncState,
+    exported: ExportedSyncItems,
+    keyOwners: ReadonlySet<string>,
+    now: number,
+  ): void {
+    for (const [key, entry] of Object.entries(state.items)) {
+      const { domain, itemId } = entry.record
+      if (!entry.pendingDeleteApply || entry.pendingLocalChecksum !== undefined) continue
+      if (domain === 'settings' || !this.isItemEnabled(domain, itemId)) continue
+      if (entry.conflictHold || this.hasUnresolvedConflict(domain, itemId, state)) continue
+      const checksum = exportedChecksum(exported, domain, itemId)
+      if (checksum === null) continue
+      if (domain === 'secrets' || keyOwners.has(key)) {
+        this.holdUnsyncedLocal(state, key, exported[domain][itemId], now)
+      } else entry.pendingLocalChecksum = checksum
+    }
   }
 
   /** Turns a pending apply or delete into a conflict because the local item changed meanwhile. */
@@ -4043,6 +4045,7 @@ export class ConfigSyncManager {
     sourceDeviceId: string,
   ): unknown | null {
     if (!value || typeof value !== 'object') return null
+    value = portableBookmark(value)
 
     if (domain === 'themes') {
       const item = value as Partial<PortableThemeItem>
@@ -4139,12 +4142,13 @@ export class ConfigSyncManager {
         trackConflicts: (...args) => void this.trackSettingConflicts(...args),
         apply: async (next) => {
           await this.backUpSettings(next, this.now())
-          await this.options.adapter.applyRemoteChanges({
+          return this.options.adapter.applyRemoteChanges({
             settings: next,
             upserts: [],
             deletes: [],
           })
         },
+        readLocal: async () => (await this.exportLocalSettings()).settings,
         save: () => this.saveState(masterKey),
       },
       draftState,
@@ -4155,39 +4159,22 @@ export class ConfigSyncManager {
 
   private async applyPendingSettingsGroup(groupId: string, masterKey: Uint8Array): Promise<void> {
     const group = this.state.settingsGroups[groupId]
-    const pending = group?.pendingApplyFields
-    if (!group || !pending) return
-
+    if (!group?.pendingApplyFields) return
     const local = await this.exportLocalSettings()
-    const settingsToApply: Record<string, unknown> = {}
-    const applied: string[] = []
-    for (const [fieldKey, rec] of Object.entries(pending)) {
-      const known = group.fields[fieldKey]
-      const current = local.settings[fieldKey]
-      // Changed here while the sync ran: the next one merges the waiting value into it.
-      const edited = known
-        ? !known.deleted && current !== undefined && !sameValue(current, known.value)
-        : current !== undefined && !isClearedSetting(fieldKey, current)
-      if (edited && !sameValue(current, rec.value)) {
-        continue
-      }
-      applied.push(fieldKey)
-      if (!rec.deleted) settingsToApply[fieldKey] = settingToApply(fieldKey, current, rec.value)
+    const { settingsToApply, attemptedKeys } = planPendingSettingsGroup(group, local.settings)
+    const applyResult =
+      Object.keys(settingsToApply).length > 0
+        ? await this.options.adapter.applyRemoteChanges({
+            settings: settingsToApply,
+            upserts: [],
+            deletes: [],
+          })
+        : undefined
+    const succeededKeys = settlePendingSettingsGroup(group, attemptedKeys, applyResult)
+    if (succeededKeys.some((key) => Object.hasOwn(settingsToApply, key))) {
+      const after = await this.exportLocalSettings()
+      noteWrittenSettings(succeededKeys, after.settings, this.state.settingsGroups, settingsGroupOf)
     }
-
-    if (Object.keys(settingsToApply).length > 0) {
-      await this.options.adapter.applyRemoteChanges({
-        settings: settingsToApply,
-        upserts: [],
-        deletes: [],
-      })
-    }
-
-    for (const fieldKey of applied) {
-      group.fields[fieldKey] = structuredClone(pending[fieldKey]!)
-      delete pending[fieldKey]
-    }
-    if (Object.keys(pending).length === 0) delete group.pendingApplyFields
     await this.saveState(masterKey)
   }
 
@@ -4203,9 +4190,13 @@ export class ConfigSyncManager {
     next: Record<string, unknown>,
     now: number,
   ): Promise<SyncBackupSnapshot | null> {
+    const effective = this.options.adapter.previewSettingsApply
+      ? this.options.adapter.previewSettingsApply(next)
+      : next
+    if (Object.keys(effective).length === 0) return null
     const local = await this.exportLocalSettings()
-    const lost = Object.keys(next).filter((key) =>
-      losesContent(key, local.settings[key], next[key]),
+    const lost = Object.keys(effective).filter((key) =>
+      losesContent(key, local.settings[key], effective[key]),
     )
     if (lost.length === 0) return null
     return this.takeSnapshot('pre-sync-apply', ['settings'], lost.length, local, now)
@@ -4222,7 +4213,10 @@ export class ConfigSyncManager {
     exported?: ExportedSyncItems,
   ): Promise<SyncBackupSnapshot | null> {
     const items = [...batch.upserts, ...batch.deletes].filter(({ domain }) => domain !== 'secrets')
-    const settings = Object.entries(batch.settings)
+    const effectiveSettings = this.options.adapter.previewSettingsApply
+      ? this.options.adapter.previewSettingsApply(batch.settings)
+      : batch.settings
+    const settings = Object.entries(effectiveSettings)
     if (items.length === 0 && settings.length === 0) return null
     const domains = new Set<ConfigSyncDomain>(items.map(({ domain }) => domain))
     if (settings.length > 0) domains.add('settings')
@@ -4259,9 +4253,15 @@ export class ConfigSyncManager {
       (snapshot) => (snapshot.automatic === true) === automatic,
     )
     // As when a change that cannot be applied here is tried again and again.
-    if (last && domains.every((domain) => last.domains.includes(domain))) {
+    if (
+      last &&
+      domains.every((domain) => last.domains.includes(domain)) &&
+      (!domains.includes('optional') || sameValue(last.optionalDomains, this.optionalDomains))
+    ) {
       const stored = await this.backupStore.readBackup(last.id)
-      if (stored && sameValue(stored.state, state)) return last
+      if (stored && domains.every((domain) => sameValue(stored.state[domain], state[domain]))) {
+        return last
+      }
     }
     return this.backupStore.createBackup({
       reason,
@@ -4443,8 +4443,18 @@ export class ConfigSyncManager {
       group.base = { etag: written.etag, fields: structuredClone(written.fields) }
       group.history = extendHistory(history, base, written.fields)
       group.fields = nextAppliedFields
-      if (Object.keys(pendingApplyFields).length > 0) group.pendingApplyFields = pendingApplyFields
-      else delete group.pendingApplyFields
+      if (Object.keys(pendingApplyFields).length > 0) {
+        group.pendingApplyFields = pendingApplyFields
+        if (group.pendingApplyReasons) {
+          for (const key of Object.keys(group.pendingApplyReasons)) {
+            if (!Object.hasOwn(pendingApplyFields, key)) delete group.pendingApplyReasons[key]
+          }
+          if (Object.keys(group.pendingApplyReasons).length === 0) delete group.pendingApplyReasons
+        }
+      } else {
+        delete group.pendingApplyFields
+        delete group.pendingApplyReasons
+      }
       return {
         pendingApplyFields,
         conflicts: this.trackSettingConflicts(this.state, groupId, conflicts, now),
@@ -4811,6 +4821,7 @@ export class ConfigSyncManager {
             }
             const applyResult = await this.options.adapter.applyRemoteChanges(remoteBatch)
             this.recordApplyOutcomes(remoteBatch.upserts, applyResult)
+            await this.compareWritten(remoteBatch.upserts, this.state)
           }
           return { status: 'skipped', backupCreated }
         }
@@ -5119,6 +5130,37 @@ export class ConfigSyncManager {
       }
     }
     return appliedKeys
+  }
+
+  /** Reads back what was just applied: only what the user changes from now on is uploaded. */
+  private async compareWritten(
+    upserts: SyncApplyBatch['upserts'],
+    state: PersistedSyncState,
+    appliedSettingsKeys: readonly string[] = [],
+  ): Promise<void> {
+    // A provider keeps the user's edits an earlier version lost, which the others are to get again.
+    const items = upserts.filter(
+      ({ domain, itemId }) => domain !== 'secrets' && !itemId.startsWith(MODEL_PROVIDER_PREFIX),
+    )
+    if (items.length === 0 && appliedSettingsKeys.length === 0) return
+    const raw = await this.options.adapter.readLocalInput()
+    const local = exportPortableWorkspace(raw, this.providerOptions)
+    if (items.length > 0) {
+      noteWritten(
+        items.map(({ domain, itemId }) => ({
+          entry: state.items[itemKey(domain, itemId)],
+          checksum: exportedChecksum(local, domain, itemId),
+        })),
+      )
+    }
+    if (appliedSettingsKeys.length > 0) {
+      noteWrittenSettings(
+        appliedSettingsKeys,
+        local.settings,
+        state.settingsGroups,
+        settingsGroupOf,
+      )
+    }
   }
 
   /**

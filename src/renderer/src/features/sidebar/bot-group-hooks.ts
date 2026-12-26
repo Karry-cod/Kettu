@@ -1,6 +1,12 @@
 import { useMemo } from 'react'
 import { useShallow } from 'zustand/react/shallow'
-import { botGroupKey, botGroupRowIds, botGroupRows, type BotGroupRow } from '@shared/bot-groups'
+import {
+  botGroupKey,
+  botGroupRowIds,
+  botGroupRows,
+  type BotGroupRow,
+  type BotGroupsState,
+} from '@shared/bot-groups'
 import { visibleBotsForHost } from '@shared/bot-sidebar-dedupe'
 import { botChats, type BotRequest, type BotView } from '@shared/bots'
 import {
@@ -9,6 +15,7 @@ import {
   type GlobalNewBotTarget,
   type GlobalSidebarBotEntry,
 } from '@shared/sidebar-bots'
+import { useFilteredBotEntries } from '@renderer/features/bots/use-paused-bot-filter'
 import { rawBotId } from '@renderer/lib/host'
 import { useBotGroupsStore } from '@renderer/stores/bot-groups'
 import { botSendPending, useBotsStore } from '@renderer/stores/bots'
@@ -18,6 +25,7 @@ import { activeBotSessionsByBotId, botWorkTrees, useSessionsStore } from '@rende
 import { THIS_COMPUTER, useViewStore } from '@renderer/stores/view'
 import { countHostRunningBots } from './bot-group-model'
 import { folderStatusCounts } from './folder-status'
+import { useOpenWorkMark } from './open-work-mark'
 
 function inDragOrder(bots: readonly BotView[], order: readonly string[] | undefined): BotView[] {
   const place = (id: string) => {
@@ -39,9 +47,27 @@ export function useHostBots(hostId: string | null, away = false): BotView[] {
   )
 }
 
+/** Whether any of `hidden` Bots is the one currently open in the main pane (or its work session). */
+export function useHiddenPausedHoldsCurrent(hidden: readonly { readonly bot: BotView }[]): boolean {
+  const hasHidden = hidden.length > 0
+  const currentBotId = useViewStore((s) =>
+    hasHidden && !s.settings.open && (s.main.kind === 'bot' || s.main.kind === 'bot-edit')
+      ? s.main.botId
+      : null,
+  )
+  const viewingWorkBotId = useOpenWorkMark((s) => (hasHidden ? s.botId : null))
+  return useMemo(() => {
+    if (!hasHidden || (!currentBotId && !viewingWorkBotId)) return false
+    return hidden.some(
+      ({ bot }) =>
+        bot.id === currentBotId || (viewingWorkBotId !== null && bot.id === viewingWorkBotId),
+    )
+  }, [hasHidden, hidden, currentBotId, viewingWorkBotId])
+}
+
 /**
  * The Bots a Bot section lists, in the order its rows show them: merged across `hosts` in the
- * cross-host order, or host by host in each host's own order.
+ * cross-host order, or host by host in each host's own order, respecting "Hide paused Bots".
  */
 export function useBotSectionEntries(
   hosts: readonly (string | null)[],
@@ -53,6 +79,7 @@ export function useBotSectionEntries(
   const homes = useBotsStore((s) => s.homes)
   const remoteBotBackups = useConfigSyncStore((s) => s.state?.remoteBotBackups)
   const botOrder = useViewStore((s) => s.botOrder)
+  const botGroupsByHost = useBotGroupsStore((s) => s.byHost)
   const perHost = useMemo(() => {
     if (merged) return []
     return hosts.flatMap((hostId) => {
@@ -65,7 +92,15 @@ export function useBotSectionEntries(
       }))
     })
   }, [merged, hosts, away, byId, homes, remoteBotBackups, botOrder])
-  return useInGroupOrder(merged ? global : perHost, hosts, merged)
+  const unpinned = useMemo(
+    () =>
+      (merged ? global : perHost).filter(
+        (entry) => !isBotInTopPinned(botGroupsByHost, entry.hostId, entry.bot.id, false),
+      ),
+    [merged, global, perHost, botGroupsByHost],
+  )
+  const ordered = useInGroupOrder(unpinned, hosts, merged)
+  return useFilteredBotEntries(ordered).visible
 }
 
 /** The groups the sidebar lists for these computers, one row for each name with `merged`. */
@@ -169,14 +204,49 @@ export function useGlobalBots(
   )
 }
 
+/** Whether a Bot is currently shown in the top Pinned section (individually or via a pinned group). */
+export function isBotInTopPinned(
+  byHost: Readonly<Record<string, BotGroupsState>>,
+  hostId: string | null,
+  botId: string,
+  hasHostLayer: boolean,
+): boolean {
+  const state = byHost[hostId ?? '']
+  if (!state) return false
+  const rawId = rawBotId(botId)
+  const pin = state.pins?.[rawId]
+  if (pin) return hasHostLayer ? pin.pinScope === 'sidebar' : true
+  const groupId = state.members[rawId]
+  if (!groupId) return false
+  return state.groups.some((group) => group.id === groupId && group.pinnedAt != null)
+}
+
+/** Whether a Bot is individually pinned under its own computer (By computer only). */
+export function isBotHostPinned(
+  byHost: Readonly<Record<string, BotGroupsState>>,
+  hostId: string | null,
+  botId: string,
+): boolean {
+  const pin = byHost[hostId ?? '']?.pins?.[rawBotId(botId)]
+  return Boolean(pin && pin.pinScope !== 'sidebar')
+}
+
 /**
- * Aggregates visible Bot count, waiting state, and running state across one or more shown hosts
- * for the Activity bar explorer's collapsible Bot view header.
+ * Aggregates visible Bot count (excluding Bots in Pinned, including members of pinned Bot groups),
+ * waiting state, and running state across one or more shown hosts for the Activity bar explorer's
+ * collapsible Bot view header.
  */
 export function useBotsSectionSummary(
   hosts: readonly (string | null)[],
   away: readonly string[],
-): { loaded: boolean; totalCount: number; hasWaiting: boolean; hasRunning: boolean } {
+  hasHostLayer = false,
+): {
+  loaded: boolean
+  totalCount: number
+  hasAnyBots: boolean
+  hasWaiting: boolean
+  hasRunning: boolean
+} {
   const loaded = useBotsStore((s) => s.loaded)
   const byId = useBotsStore((s) => s.byId)
   const homes = useBotsStore((s) => s.homes)
@@ -184,20 +254,49 @@ export function useBotsSectionSummary(
   const pendingMain = useBotsStore((s) => s.pendingMain)
   const pendingChat = useBotsStore((s) => s.pendingChat)
   const remoteBotBackups = useConfigSyncStore((s) => s.state?.remoteBotBackups)
+  const botGroupsByHost = useBotGroupsStore((s) => s.byHost)
+
+  const allEntries = useMemo(() => {
+    const awaySet = new Set(away)
+    return hosts.flatMap((hostId) => {
+      const hostAway = hostId !== null && awaySet.has(hostId)
+      return visibleBotsForHost({ byId, homes, hostId, remoteBotBackups, away: hostAway }).map(
+        (bot) => ({ bot, hostId, away: hostAway }),
+      )
+    })
+  }, [hosts, away, byId, homes, remoteBotBackups])
+
+  const filteredAll = useFilteredBotEntries(allEntries)
+  const hiddenIds = useMemo(
+    () => new Set(filteredAll.hidden.map((entry) => entry.bot.id)),
+    [filteredAll.hidden],
+  )
+  const hasUnpinnedGroup = useMemo(
+    () =>
+      hosts.some(
+        (hostId) => botGroupsByHost[hostId ?? '']?.groups.some((g) => g.pinnedAt == null) ?? false,
+      ),
+    [hosts, botGroupsByHost],
+  )
 
   const botsByHost = useMemo(() => {
     const awaySet = new Set(away)
     return hosts.map((hostId) => {
       const hostAway = hostId !== null && awaySet.has(hostId)
-      return {
-        hostId,
-        away: hostAway,
-        bots: visibleBotsForHost({ byId, homes, hostId, remoteBotBackups, away: hostAway }),
-      }
+      const bots = allEntries
+        .filter(
+          (entry) =>
+            entry.hostId === hostId &&
+            !hiddenIds.has(entry.bot.id) &&
+            !isBotInTopPinned(botGroupsByHost, hostId, entry.bot.id, hasHostLayer),
+        )
+        .map((entry) => entry.bot)
+      return { hostId, away: hostAway, bots }
     })
-  }, [hosts, away, byId, homes, remoteBotBackups])
+  }, [hosts, away, allEntries, hiddenIds, botGroupsByHost, hasHostLayer])
 
   const totalCount = botsByHost.reduce((sum, entry) => sum + entry.bots.length, 0)
+  const hasAnyBots = totalCount > 0 || filteredAll.hiddenCount > 0 || hasUnpinnedGroup
   const hasWaiting = botsByHost.some(
     (entry) => !entry.away && entry.bots.some((bot) => bot.needsYouCount > 0),
   )
@@ -227,6 +326,7 @@ export function useBotsSectionSummary(
   return {
     loaded,
     totalCount,
+    hasAnyBots,
     hasWaiting,
     hasRunning: hasPendingStart || hasRunningSession,
   }

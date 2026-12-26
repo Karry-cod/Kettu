@@ -16,8 +16,9 @@ import {
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { SessionPullRequest } from '@shared/agent-host'
+import { artifactModifiedAt, compareArtifactsByModifiedAt } from '@shared/artifacts'
 import { botDeliveryMerged, botDeliveryPr } from '@shared/bot-delivery'
-import { isPendingBotWorktreeDelivery } from '@shared/home-inbox'
+import { discardedDeliverySessions, isRecentBotDelivery } from '@shared/home-inbox'
 import { isLimitExhausted } from '@shared/plan-limits'
 import { isActiveRun } from '@shared/routines'
 import { Icon } from '@renderer/components/affect/app-shell'
@@ -78,6 +79,7 @@ import { PendingReminders } from './reminders'
 import { useReminders } from './use-reminders'
 import { OverviewCard, OverviewRow } from './overview-parts'
 import { matchesOverviewHostFilter, type LiveJobKind, type PanoramaLiveJob } from './use-overview'
+import { clearBeat, setBeatInterval } from '@renderer/lib/beat'
 
 const glideLive = pageGlide('.k-ov-live-row')
 const glideDeliveries = pageGlide('.k-ov-pr-row')
@@ -163,8 +165,8 @@ export function PanoramaView({
   const hasRunningJobs = liveJobs.some((j) => j.state === 'running' || j.state === 'needs-you')
   useEffect(() => {
     if (!hasRunningJobs) return
-    const timer = window.setInterval(() => setTickNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
+    const timer = setBeatInterval(() => setTickNow(Date.now()), 1000)
+    return () => clearBeat(timer)
   }, [hasRunningJobs])
 
   // Subscribe to artifact list updates while Panorama is mounted.
@@ -312,10 +314,12 @@ export function PanoramaView({
   const recentDeliveries = useMemo<DeliveryPrRow[]>(() => {
     const rows: DeliveryPrRow[] = []
     const seenUrls = new Set<string>()
+    const discarded = discardedDeliverySessions(Object.values(requestsById))
 
     // 1. Pull requests from sessions active in the last 24h.
     for (const summary of Object.values(sessionsById)) {
       if (summary.archivedAt !== null || summary.updatedAt < cutoff24h) continue
+      if (discarded.has(summary.id)) continue
       const hid = hostOfPath(summary.projectPath)
       if (!matchesOverviewHostFilter(hid, hostFilter)) continue
       const prs: SessionPullRequest[] = sessionPullRequests(summary)
@@ -357,10 +361,9 @@ export function PanoramaView({
       })
     }
 
-    // 3. Completed Bot deliveries in the last 24h (excluding worktrees still pending decision).
+    // 3. Completed Bot deliveries in the last 24h (without those still to decide or discarded).
     for (const req of Object.values(requestsById)) {
-      if (req.archivedAt !== null || req.status !== 'delivered') continue
-      if (isPendingBotWorktreeDelivery(req)) continue
+      if (!isRecentBotDelivery(req)) continue
       const at = req.delivery?.reportedAt ?? req.endedAt ?? req.updatedAt
       if (at < cutoff24h) continue
       const hid = req.targetHostId ?? null
@@ -393,11 +396,12 @@ export function PanoramaView({
     return artifactsList
       .filter((art) => {
         if (art.deletedAt !== null) return false
-        if (art.updatedAt < cutoff24h) return false
+        const modifiedAt = artifactModifiedAt(art)
+        if (modifiedAt === null || modifiedAt < cutoff24h) return false
         const hid = artifactHost(art.id)
         return matchesOverviewHostFilter(hid, hostFilter)
       })
-      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .sort(compareArtifactsByModifiedAt)
       .slice(0, 6)
   }, [artifactsList, cutoff24h, hostFilter])
 
@@ -1237,6 +1241,7 @@ export function PanoramaView({
                       const projectLabel = art.scratch
                         ? ts('project.noProject')
                         : basename(hostPath(art.project))
+                      const modifiedAt = artifactModifiedAt(art)
                       return (
                         <ThemePart
                           key={art.id}
@@ -1252,7 +1257,7 @@ export function PanoramaView({
                                 version: art.version,
                                 versionText: `v${art.version}`,
                                 facts: [kindName, `v${art.version}`],
-                                time: longAgo(art.updatedAt, now),
+                                time: modifiedAt !== null ? longAgo(modifiedAt, now) : null,
                                 project: projectLabel,
                               }),
                               parts: {
@@ -1295,7 +1300,7 @@ export function PanoramaView({
                             </div>
                             <div className="k-ov-art-card__foot">
                               <span className="truncate">{projectLabel}</span>
-                              <span>{longAgo(art.updatedAt, now)}</span>
+                              {modifiedAt !== null && <span>{longAgo(modifiedAt, now)}</span>}
                             </div>
                           </button>
                         </ThemePart>

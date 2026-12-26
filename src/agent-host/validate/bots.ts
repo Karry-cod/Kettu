@@ -1,5 +1,12 @@
 // Checks the parameters of the Bot calls.
 
+import { isAgentId, isExternalAgent } from '@shared/agents'
+import {
+  MAX_BOT_TOOLS,
+  normalizeBotTools,
+  storedBotTools,
+  type BotToolsEdit,
+} from '@shared/bot-tools'
 import {
   BOT_DESCRIPTION_CHARS,
   BOT_MAX_AUTHORIZED_HOSTS,
@@ -163,6 +170,8 @@ export function botChatStart(value: unknown): BotChatStart {
       throw invalidParams(`Unknown chat start option "${key}"`)
     }
   }
+  // A client names the Bot's own account back; there is nothing to choose for one.
+  if (isAgentId(o.agentId) && isExternalAgent(o.agentId)) return {}
   return {
     ...(o.agentId === undefined ? {} : { agentId: agentId(o) }),
     ...(o.model === undefined ? {} : { model: o.model === null ? null : string(o, 'model', 200) }),
@@ -256,6 +265,7 @@ export function botDraft(value: unknown): BotDraft {
     ...(o.showWorkInProjects === undefined
       ? {}
       : { showWorkInProjects: flag(o, 'showWorkInProjects') }),
+    ...storedBotTools(o),
     ...(o.syncMode === undefined
       ? {}
       : isBotSyncMode(o.syncMode)
@@ -276,6 +286,32 @@ export function botDraft(value: unknown): BotDraft {
     ...(roleMarkdown === undefined ? {} : { roleMarkdown }),
     ...(createdBy ? { createdBy } : {}),
   }
+}
+
+/** An edit of a Bot's own skills and servers; an entry that does not read refuses it whole. */
+function botToolsEdit(value: unknown): BotToolsEdit {
+  const o = fields(value)
+  const edit: BotToolsEdit = {}
+  if (o.put !== undefined) {
+    edit.put = normalizeBotTools(o.put)
+    if (!Array.isArray(o.put) || edit.put.length !== o.put.length) {
+      throw invalidParams('toolsEdit.put must be a list of different skills and MCP servers')
+    }
+  }
+  if (o.remove !== undefined) {
+    if (!Array.isArray(o.remove) || o.remove.length > MAX_BOT_TOOLS) {
+      throw invalidParams('toolsEdit.remove must be a list')
+    }
+    edit.remove = o.remove.map((item) => {
+      const ref = fields(item)
+      if (ref.kind !== 'skill' && ref.kind !== 'mcp') {
+        throw invalidParams('toolsEdit.remove must name a skill or an MCP server')
+      }
+      return { kind: ref.kind, id: string(ref, 'id', 512) }
+    })
+  }
+  if (o.uninstall !== undefined && flag(o, 'uninstall')) edit.uninstall = true
+  return edit
 }
 
 /** Validates partial update parameters for editing a Bot. */
@@ -305,6 +341,8 @@ export function botChanges(value: unknown): BotChanges {
     'collab',
     'showWorkInProjects',
     'syncMode',
+    'toolsEdit',
+    'installedTools',
   ])
   for (const key of Object.keys(o)) {
     if (!known.has(key)) throw invalidParams(`Unknown Bot change "${key}"`)
@@ -441,6 +479,8 @@ export function botChanges(value: unknown): BotChanges {
   if (o.showWorkInProjects !== undefined) {
     changes.showWorkInProjects = flag(o, 'showWorkInProjects')
   }
+  if (o.installedTools !== undefined) changes.installedTools = flag(o, 'installedTools')
+  if (o.toolsEdit !== undefined) changes.toolsEdit = botToolsEdit(o.toolsEdit)
   if (o.syncMode !== undefined) {
     if (!isBotSyncMode(o.syncMode)) {
       throw invalidParams('syncMode must be single_host or replica')
@@ -458,8 +498,51 @@ export function botMoveBundle(params: unknown): BotMoveBundle {
     if (!Array.isArray(list) || list.length > 100_000) throw invalidParams(`${key} must be a list`)
     return list.map((item) => {
       const f = fields(item)
-      return { path: string(f, 'path', 1024), data: string(f, 'data', 32 * 1024 * 1024) }
+      const pathValue = string(f, 'path', 1024)
+      const dataValue = boundedText(f, 'data', 32 * 1024 * 1024)
+      let kind: BotMoveFile['kind']
+      if (f.kind !== undefined) {
+        if (f.kind !== 'file' && f.kind !== 'symlink' && f.kind !== 'dir') {
+          throw invalidParams(`${key}.kind must be file, symlink or dir`)
+        }
+        kind = f.kind
+      }
+      let mode: number | undefined
+      if (f.mode !== undefined) {
+        if (
+          typeof f.mode !== 'number' ||
+          !Number.isInteger(f.mode) ||
+          f.mode < 0 ||
+          f.mode > 0o777
+        ) {
+          throw invalidParams(`${key}.mode must be an integer between 0 and 0o777`)
+        }
+        mode = f.mode
+      }
+      let linkTarget: string | undefined
+      if (kind === 'symlink') {
+        linkTarget = string(f, 'linkTarget', 4096)
+        if (linkTarget.includes('\0')) {
+          throw invalidParams(`${key}.linkTarget must not contain NUL bytes`)
+        }
+      } else if (f.linkTarget !== undefined) {
+        throw invalidParams(`${key}.linkTarget is only allowed for symlinks`)
+      }
+      return {
+        path: pathValue,
+        data: dataValue,
+        ...(kind !== undefined ? { kind } : {}),
+        ...(mode !== undefined ? { mode } : {}),
+        ...(linkTarget !== undefined ? { linkTarget } : {}),
+      }
     })
+  }
+  const avatarEntry = (raw: unknown): { fileName: string; data: string } => {
+    const a = fields(raw)
+    return {
+      fileName: string(a, 'fileName', 64),
+      data: string(a, 'data', 256_000),
+    }
   }
   const bot = o.bot
   if (typeof bot !== 'object' || bot === null || Array.isArray(bot)) {
@@ -471,14 +554,21 @@ export function botMoveBundle(params: unknown): BotMoveBundle {
   const groupName = validateProjectGroupName(o.groupName)
   let avatar: BotMoveBundle['avatar'] = null
   if (o.avatar !== null && o.avatar !== undefined) {
-    const a = fields(o.avatar)
-    avatar = { fileName: string(a, 'fileName', 64), data: string(a, 'data', 200_000) }
+    avatar = avatarEntry(o.avatar)
+  }
+  let avatarFiles: BotMoveBundle['avatarFiles']
+  if (o.avatarFiles !== undefined) {
+    if (!Array.isArray(o.avatarFiles) || o.avatarFiles.length > 32) {
+      throw invalidParams('avatarFiles must be a list of at most 32 files')
+    }
+    avatarFiles = o.avatarFiles.map((item) => avatarEntry(item))
   }
   return {
     toHostId: string(o, 'toHostId', ID_CHARS),
     bot: bot as BotMoveBundle['bot'],
     roleMarkdown: typeof o.roleMarkdown === 'string' ? o.roleMarkdown : '',
     avatar,
+    ...(avatarFiles !== undefined ? { avatarFiles } : {}),
     memory: files('memory'),
     workspace: files('workspace'),
     requests: o.requests as BotMoveBundle['requests'],

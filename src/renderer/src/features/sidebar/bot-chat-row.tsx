@@ -55,6 +55,7 @@ export const BotSubChatRow = memo(function BotSubChatRow({
   treeLeft,
   openChatCount,
   away,
+  external,
   selected,
   isWaiting,
   isWorking,
@@ -79,6 +80,8 @@ export const BotSubChatRow = memo(function BotSubChatRow({
   treeLeft: string
   openChatCount: number
   away: boolean
+  /** For an external Bot, whether this is its account's main conversation. */
+  external?: 'main' | 'other'
   selected: boolean
   isWaiting: boolean
   /** A message is on its way, or work asked for in this chat goes on. */
@@ -117,6 +120,7 @@ export const BotSubChatRow = memo(function BotSubChatRow({
         isDefault={isDefault}
         openChatCount={openChatCount}
         away={away}
+        external={external}
         onRename={() => onRename(chat)}
         onSetDefault={() => onSetDefault(chat)}
         onArchive={() => onArchive(chat)}

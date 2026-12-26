@@ -48,6 +48,7 @@ import {
 } from '@renderer/stores/terminals'
 import { useTerminalAllowed } from '@renderer/stores/hosts'
 import { prefersReducedMotion } from '@renderer/stores/settings'
+import { panelProjectOwner } from '@renderer/stores/panel-owner'
 import {
   botOfPanel,
   isNewSessionPanel,
@@ -56,11 +57,11 @@ import {
   panelBrowserSession,
   panelSession,
   shownDoc,
+  type SidePane,
+  type TerminalPlacement,
   toggleTerminal,
   useViewStore,
   visibleSidePane,
-  type SidePane,
-  type TerminalPlacement,
 } from '@renderer/stores/view'
 import { artifactKind, type ArtifactKind } from '@renderer/features/artifacts/model'
 import { useArtifactsStore } from '@renderer/stores/artifacts'
@@ -113,9 +114,7 @@ const ComputerPane = lazyPart(() => import('@renderer/features/computer/computer
 const RequestsPane = lazyPart(() => import('@renderer/features/requests/requests-pane'))
 const BoardPane = lazyPart(() => import('@renderer/features/board/board-pane'))
 const SwarmPane = lazyPart(() => import('@renderer/features/swarm/swarm-pane'))
-const SideChatPane = lazyPart(() => import('@renderer/features/side-chat/side-chat-rail'))
 const GitPane = lazyPart(() => import('@renderer/features/git/pane/git-pane'))
-const BranchGraphPane = lazyPart(() => import('@renderer/features/git/pane/branch-graph-pane'))
 const ArtifactsListPane = lazyPart(() => import('@renderer/features/artifacts/side-list'))
 const PluginPane = lazyPart(() => import('@renderer/features/plugin-views/plugin-pane'))
 const BrowserPane = lazyPart(() =>
@@ -131,7 +130,6 @@ const SIDE_PANE_ATTR: Record<SidePane, string> = {
   file: 'files',
   diff: 'diff',
   git: 'git',
-  gitGraph: 'git-graph',
   browser: 'browser',
   devices: 'devices',
   surfaces: 'surfaces',
@@ -141,7 +139,6 @@ const SIDE_PANE_ATTR: Record<SidePane, string> = {
   artifact: 'artifact',
   plugin: 'plugin',
   board: 'board',
-  sideChat: 'side-chat',
   swarm: 'swarm',
 }
 
@@ -312,7 +309,8 @@ export function SidePanelArea({
       dockTerminal &&
       s.bottomTerminalOpen[dockPanel] === true,
   )
-  const maximized = (useViewStore((s) => s.sidePaneMaximized) || compactPane) && !!pane
+  const sidePaneMaximized = useViewStore((s) => s.sidePaneMaximized)
+  const maximized = (sidePaneMaximized || compactPane) && !!pane
   const terminalPanel = placement === 'bottom' ? dockPanel : panel
   const terminalProjectPath = placement === 'bottom' ? dockProjectPath : projectPath
   const terminalOpen = placement === 'bottom' ? bottomOpen : pane === 'terminal'
@@ -324,6 +322,8 @@ export function SidePanelArea({
     maximized,
     phone,
   )
+  const gitMaximized =
+    (sidePaneMaximized || (glide === 'close' && wasMaximized)) && !phone && !!held
   const renderPanel = heldPanel
   const renderProjectPath = heldProjectPath
   // The user's use of the panel, its menus or its edge, which an agent's terminal then never closes.
@@ -719,7 +719,11 @@ export function SidePanelArea({
     const extraRoots = sessionId
       ? [
           ...new Set(
-            terminalFolderOptions(terminalProjectPath, useProjectsStore.getState().projects)
+            terminalFolderOptions(
+              terminalProjectPath,
+              useProjectsStore.getState().projects,
+              panelProjectOwner(terminalPanel),
+            )
               .map((option) => option.targetProjectPath)
               .filter((target) => target !== terminalProjectPath),
           ),
@@ -749,7 +753,11 @@ export function SidePanelArea({
     if (panelSession(panel)) {
       const extraRoots = [
         ...new Set(
-          terminalFolderOptions(projectPath, useProjectsStore.getState().projects)
+          terminalFolderOptions(
+            projectPath,
+            useProjectsStore.getState().projects,
+            panelProjectOwner(panel),
+          )
             .map((option) => option.targetProjectPath)
             .filter((target) => target !== projectPath),
         ),
@@ -945,15 +953,13 @@ export function SidePanelArea({
                           )
                         ) : held === 'git' ? (
                           renderProjectPath ? (
-                            <GitPane panel={renderPanel} projectPath={renderProjectPath} />
+                            <GitPane
+                              panel={renderPanel}
+                              projectPath={renderProjectPath}
+                              maximized={gitMaximized}
+                            />
                           ) : (
                             <UnavailablePane kind="git" reason="noProject" />
-                          )
-                        ) : held === 'gitGraph' ? (
-                          renderProjectPath ? (
-                            <BranchGraphPane panel={renderPanel} projectPath={renderProjectPath} />
-                          ) : (
-                            <UnavailablePane kind="gitGraph" reason="noProject" />
                           )
                         ) : held === 'browser' ? (
                           <BrowserPane panel={renderPanel} maximized={maximized} />
@@ -992,12 +998,6 @@ export function SidePanelArea({
                             />
                           ) : (
                             <UnavailablePane kind="swarm" reason="firstMessage" />
-                          )
-                        ) : held === 'sideChat' ? (
-                          panelSession(renderPanel) ? (
-                            <SideChatPane key={renderPanel} sessionId={renderPanel} />
-                          ) : (
-                            <UnavailablePane kind="sideChat" reason="firstMessage" />
                           )
                         ) : held === 'artifacts' ? (
                           <ArtifactsListPane panel={renderPanel} projectPath={renderProjectPath} />

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { lazyPart } from '@renderer/components/lazy-part'
+import { lazyPart, lazySoon, loadSoonParts } from '@renderer/components/lazy-part'
 import { useInspectingStore } from '@renderer/features/theme-components/inspecting'
 import { PartBoundary } from '@renderer/components/part-boundary'
 import { MenuLook } from '@renderer/components/ui/menu-look'
@@ -25,6 +25,7 @@ import { useFileDragStore } from '@renderer/features/files/file-drag'
 import { InboxAskPrompt } from '@renderer/features/files/inbox-ask'
 import { TransferTray } from '@renderer/features/files/transfer-tray'
 import { LinkConfirmHost } from '@renderer/features/session/link-confirm'
+import { ThemeReplaceHost } from '@renderer/features/settings/theme-replace-dialog'
 import { useViewerStore } from '@renderer/stores/viewer'
 import { useTimeAsk } from '@renderer/features/reminders/model'
 import { DebugRestartDialog } from '@renderer/features/shell/debug-mode'
@@ -47,7 +48,6 @@ import { useToolbarLayout } from '@renderer/features/shell/use-toolbar-layout'
 import { useSidebarPeek } from '@renderer/features/shell/sidebar-peek'
 import { useMobileHistory } from '@renderer/features/shell/use-mobile-history'
 import { useMobilePanelSwipe } from '@renderer/features/shell/use-mobile-swipe'
-import { QuitConfirm } from '@renderer/features/updates/quit-confirm'
 import { useCommandQuestion } from '@renderer/features/updates/command-confirm-model'
 import { useInstallWindow } from '@renderer/features/settings/harness-install'
 import { useAccountShell } from '@renderer/features/account/account-row'
@@ -64,8 +64,7 @@ import { useArchiveQuestion } from '@renderer/features/sidebar/archive-confirm-m
 import { useRestartQuestion } from '@renderer/features/sidebar/restart-model'
 import { useCloseAllTerminalsQuestion } from '@renderer/features/terminal/close-all-terminals-model'
 import { useWorktreeRemoval } from '@renderer/features/worktrees/remove-worktree-model'
-import { useWorktreeSettings } from '@renderer/features/worktrees/worktree-settings-model'
-import { DiscoveryRequestDialog } from '@renderer/features/settings/discovery-request'
+import { useProjectSettings } from '@renderer/features/project-settings/project-settings-model'
 import { useMarketInboxMonitor } from '@renderer/features/marketplace/needs-inbox-data'
 import { useReportNotices } from '@renderer/features/report/report-notices'
 import { isWeb } from '@renderer/lib/platform'
@@ -112,10 +111,21 @@ import { useSshSignInStore } from '@renderer/stores/ssh-sign-in'
 import { usePathRequest } from '@renderer/web/host-path-request'
 import { useKeyboardShortcuts } from './shortcuts'
 import { useAttentionNotices } from './attention-notices'
+import { useGitMenuSync } from '@renderer/features/git/git-menu'
 import { useActionLog, useAppCommands } from './commands'
 import { QuitHint } from './quit-hint'
 import { ZoomHint } from './zoom-hint'
 
+const QuitConfirm = lazySoon(() =>
+  import('@renderer/features/updates/quit-confirm').then((module) => ({
+    default: module.QuitConfirm,
+  })),
+)
+const DiscoveryRequestDialog = lazySoon(() =>
+  import('@renderer/features/settings/discovery-request').then((module) => ({
+    default: module.DiscoveryRequestDialog,
+  })),
+)
 const SettingsPage = lazyPart(() => import('@renderer/features/settings/settings-page'))
 // The picker for a folder or a program on a host reached over the channel, in place of a system
 // dialog; loaded once first asked for.
@@ -212,9 +222,9 @@ const RemoveWorktreeDialog = lazyPart(() =>
     default: m.RemoveWorktreeDialog,
   })),
 )
-const WorktreeSettingsDialog = lazyPart(() =>
-  import('@renderer/features/worktrees/worktree-settings-dialog').then((m) => ({
-    default: m.WorktreeSettingsDialog,
+const ProjectSettingsDialog = lazyPart(() =>
+  import('@renderer/features/project-settings/project-settings-dialog').then((m) => ({
+    default: m.ProjectSettingsDialog,
   })),
 )
 const TopologyOverlay = lazyPart(() =>
@@ -322,7 +332,7 @@ export function App() {
     useCloseAllTerminalsQuestion((s) => s.question !== null),
   )
   const removeWorktreeMounted = useMountedOnce(useWorktreeRemoval((s) => s.question !== null))
-  const worktreeSettingsMounted = useMountedOnce(useWorktreeSettings((s) => s.shown !== null))
+  const projectSettingsMounted = useMountedOnce(useProjectSettings((s) => s.shown !== null))
   const reportDialogMounted = useMountedOnce(useReportStore((s) => s.dialog !== null))
   const topologyMounted = useMountedOnce(useTopologyStore((s) => s.open))
   const signInsMounted = useMountedOnce(useSignInsStore((s) => !isWeb && s.dialog !== null))
@@ -365,6 +375,7 @@ export function App() {
     usePluginProjectAddsStore((s) => s.asks.length > 0),
   )
   useEffect(loadSiteIcons, [])
+  useEffect(loadSoonParts, [])
   useEffect(installSessionImportEventBridge, [])
   // Prefetch the Settings JS chunk once startup settles so the first open does not wait on parse,
   // without mounting the modal or injecting Settings stylesheets ahead of time.
@@ -391,6 +402,7 @@ export function App() {
   }, [])
   useKeyboardShortcuts()
   useAppCommands()
+  useGitMenuSync()
   useAttentionNotices()
   useMarketInboxMonitor()
   useActionLog()
@@ -441,7 +453,9 @@ export function App() {
           )}
         </AnimatePresence>
         <LaunchCover onExitComplete={handleLaunchCoverExitComplete} />
-        <QuitConfirm />
+        <PartBoundary>
+          <QuitConfirm />
+        </PartBoundary>
         {inspecting && (
           <PartBoundary>
             <ComponentInspector />
@@ -539,9 +553,9 @@ export function App() {
             <RemoveWorktreeDialog />
           </PartBoundary>
         )}
-        {worktreeSettingsMounted && (
+        {projectSettingsMounted && (
           <PartBoundary>
-            <WorktreeSettingsDialog />
+            <ProjectSettingsDialog />
           </PartBoundary>
         )}
         {reportDialogMounted && (
@@ -561,7 +575,9 @@ export function App() {
           </PartBoundary>
         )}
         {/* Mount unconditionally so local-mode own-relay account-free discovery prompts work too. */}
-        <DiscoveryRequestDialog />
+        <PartBoundary>
+          <DiscoveryRequestDialog />
+        </PartBoundary>
         {sshSignInMounted && (
           <PartBoundary>
             <SshSignInDialog />
@@ -603,6 +619,7 @@ export function App() {
           </PartBoundary>
         )}
         <LinkConfirmHost />
+        <ThemeReplaceHost />
         <UnsavedGuardHost />
         {boardDragMounted && (
           <PartBoundary>

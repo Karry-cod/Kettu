@@ -1,9 +1,10 @@
-import { useEffect } from 'react'
+import { useEffect, type ReactNode } from 'react'
 import { Alert02Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { SidebarMarketplaceSignal } from '@shared/marketplace-updates'
 import type { PluginBadge } from '@shared/plugin-slots'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
+import { useHasSessionDraft } from '@renderer/features/session/composer/drafts'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { formatBadgeCount } from '@renderer/features/overview/inbox-model'
 import { strongestSignal } from '@renderer/features/routines/model'
@@ -24,6 +25,17 @@ import { useActiveHostId, useShownHostAgents } from '@renderer/stores/window-hos
 import { costText } from './usage-row'
 
 // What the sidebar menu's rows end with: New session's shortcut, and the Routines and Usage marks.
+
+/** Draws what depends on a draft, so the draft's first character renders that and not the shell. */
+export function DraftHeld({
+  draftKey,
+  children,
+}: {
+  draftKey: string
+  children: (drafted: boolean) => ReactNode
+}): ReactNode {
+  return children(useHasSessionDraft(draftKey))
+}
 
 /**
  * Home nav row end: solid attention pill counting ONLY blocking requests (`Needs you`) across
@@ -216,10 +228,12 @@ const ROW_END =
   'ml-auto shrink-0 text-[calc(12px*var(--ui-scale))] font-normal text-(--faint) tabular-nums'
 
 /** A row's shortcut, a hint for the eye; the shortcut sheet lists it for everyone. */
-export function NavShortcut({ keys }: { keys: string }) {
+export function NavShortcut({ keys, formatted }: { keys?: string; formatted?: string }) {
+  const text = formatted ?? (keys ? formatShortcut(keys) : '')
+  if (!text) return null
   return (
     <kbd aria-hidden className={cn('kettu-nav-shortcut font-sans phone:hidden', ROW_END)}>
-      {formatShortcut(keys)}
+      {text}
     </kbd>
   )
 }

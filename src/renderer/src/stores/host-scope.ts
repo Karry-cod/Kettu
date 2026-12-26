@@ -11,6 +11,7 @@ import type { ComputerUseStatus } from '@shared/computer-use'
 import type { GitTools } from '@shared/git'
 import type { AppInfo, KettuApi } from '@shared/ipc'
 import type { Platform } from '@shared/platform'
+import { toPortRequestError } from '@shared/port-rpc'
 import { normalizeDeviceName } from '@shared/remote/device'
 import {
   hostSettingsPart,
@@ -99,6 +100,7 @@ export interface ScopeApi {
     | 'chooseAgentFolder'
     | 'chooseMcpbFile'
     | 'chooseExtensionFile'
+    | 'droppedPath'
     | 'choosePublishZip'
     | 'choosePath'
     | 'chooseAgentBinary'
@@ -106,6 +108,8 @@ export interface ScopeApi {
     | 'chooseShell'
     | 'openProject'
     | 'chooseScratchRoot'
+    | 'chooseMigrationFolder'
+    | 'chooseMigrationPackage'
   >
   /** Shows a file of the host in this computer's file manager, or copies a path it cannot show. */
   showItem(path: string): Promise<void>
@@ -134,6 +138,8 @@ export type ReadStore<S> = (<T>(selector: (state: S) => T) => T) & { getState():
 export interface HostScope {
   /** Another host the sections show, or null for this computer's own. */
   hostId: string | null
+  /** The Bot whose settings the Marketplace's installs run in: they are for it alone. */
+  forBot?: { id: string; name: string }
   request: HostRequest
   api: ScopeApi
   useSettingsStore: UseBoundStore<StoreApi<SettingsStore>>
@@ -519,6 +525,7 @@ export function cachedHostSettingsStateOf(hostId: string | null): {
 /** Reactive read of the agent a target host's settings start new sessions with, and whether it is off. */
 export function useHostDefaultAgent(hostId: string | null): {
   defaultAgent: AgentId | null
+  chosen: boolean
   loaded: boolean
   disabled: boolean
 } {
@@ -528,6 +535,7 @@ export function useHostDefaultAgent(hostId: string | null): {
       const defaultAgent = startingAgent(s.settings.general)
       return {
         defaultAgent,
+        chosen: s.settings.general.defaultAgent !== null,
         loaded: s.loaded,
         disabled: defaultAgent !== null && s.settings.disabledAgents.includes(defaultAgent),
       }
@@ -706,7 +714,9 @@ type AdminCall = <M extends HostAdminMethod>(
 
 function adminCall(hostId: string): AdminCall {
   return (method, ...params) =>
-    window.kettu.hosts.request(hostId, method, params[0]) as Promise<HostAdminResult<typeof method>>
+    window.kettu.hosts.request(hostId, method, params[0]).catch((error: unknown) => {
+      throw toPortRequestError(error)
+    }) as Promise<HostAdminResult<typeof method>>
 }
 
 async function done(call: Promise<unknown>): Promise<void> {
@@ -1041,10 +1051,13 @@ function createScope(hostId: string): OtherScope {
         chooseAgentFolder: () => askPath('agentFolder', null),
         chooseMcpbFile: () => Promise.resolve(null),
         chooseExtensionFile: () => Promise.resolve(null),
+        droppedPath: () => null,
         choosePublishZip: () => Promise.resolve(null),
         choosePath: (kind, current = null) => askPath(kind, current),
         openProject: () => askPath('project', null),
         chooseScratchRoot: (defaultPath = null) => askPath('scratchRoot', defaultPath ?? null),
+        chooseMigrationFolder: (defaultPath = null) => askPath('folder', defaultPath ?? null),
+        chooseMigrationPackage: (mode) => askPath(mode === 'file' ? 'file' : 'folder', null),
         chooseAgentBinary: (harnessId: HarnessId) =>
           askPath(
             'agentProgram',

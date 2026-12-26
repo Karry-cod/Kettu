@@ -25,17 +25,16 @@ import {
   BOT_MAX_TARGETS,
   BOT_NAME_CHARS,
   BOT_ROLE_CHARS,
-  BOT_SSH_GRANT_LEVELS,
   botProjectBasename,
   deriveLegacyTargetsFromAuthorizedHosts,
   isBotAvatarPalette,
   botAvatarPreset,
   botShowsWorkInProjects,
   isBotChangeFailReason,
-  isBotGrant,
   isBotGrantLevel,
   isBotHandle,
   isBotPlaceGrant,
+  isBotRequestWaitingLimit,
   normalizeBotLimits,
   normalizeBotProjectPath,
   resolveAuthorizedTarget,
@@ -53,6 +52,7 @@ import {
   type BotHostTarget,
   type BotLimits,
   type BotList,
+  type BotMcpToolGrant,
   type BotProposerInfo,
   type BotRequest,
   type BotRequestStatus,
@@ -60,6 +60,19 @@ import {
   type BotView,
   type BotWorkPermissionAnswer,
 } from '@shared/bots'
+import {
+  BOT_GRANT_INPUT_SCHEMA,
+  isSshReadGrantInput,
+  parseBotGrantInput,
+} from '@shared/bot-grant-schema'
+import type { BotToolLibrary } from '@shared/bot-tools'
+import { isNonPrivilegeSelfUpdate } from './self-update'
+import {
+  BOT_TOOL_LIST_SCHEMA,
+  toolCardFields,
+  toolListChanges,
+  toolListLines,
+} from './tool-list-args'
 import {
   authorizedHostsFromGrants,
   effectiveBotRequestLevel,
@@ -71,12 +84,14 @@ import {
 } from '@shared/bot-grants'
 import type { BotReplyFile } from '@shared/bot-reply-files'
 import { roleSummary } from '@shared/bot-role-summary'
+import { externalBot, externalBotLine, listedBots } from './external-listing'
 import { CONTROL_WAIT_MS } from '@shared/control'
 import { isTimeLimit, TIME_LIMITS } from '@shared/routines'
 import type { BotChangeEntry, QuestionAnswer } from '@shared/thread'
 import type { Caller } from '../artifacts/tools'
 import { MAX_REPLY_LIMIT } from '../session-tools/limits'
 import { sliceReply } from '../session-tools/reply'
+import { sendFields } from './channels/send-block'
 import { resolveBotAgentSwitchSelection } from './agent-switch'
 import {
   BOT_CHANNEL_SEND_MAX_BODY_CHARS,
@@ -288,35 +303,7 @@ const WAITS =
   'call returns saying the user has not answered yet, call it again with the same arguments to ' +
   'wait for the same card.'
 
-const GRANT_SCHEMA = {
-  type: 'object',
-  properties: {
-    kind: {
-      type: 'string',
-      enum: ['project', 'folder', 'computer', 'ssh'],
-      description:
-        'project (one project), folder (one non-project folder), computer (every project on a ' +
-        'computer, including ones added later) or ssh (one Kettu-managed SSH server).',
-    },
-    hostId: {
-      type: ['string', 'null'],
-      description: 'Computer host id from list_targets, or null for this computer (not for ssh).',
-    },
-    hostName: { type: 'string', description: 'Optional display name of the computer.' },
-    path: { type: 'string', description: 'Project or folder path (project and folder only).' },
-    name: { type: 'string', description: 'Optional display name.' },
-    serverId: { type: 'string', description: 'SSH server id (ssh only).' },
-    level: {
-      type: 'string',
-      enum: [...BOT_GRANT_LEVELS, ...BOT_SSH_GRANT_LEVELS.filter((level) => level !== 'read')],
-      description:
-        'read, write (read-write files), commands (read-write + commands) or full (full access); ' +
-        'an ssh grant takes read or exec.',
-    },
-  },
-  required: ['kind', 'level'],
-  additionalProperties: false,
-}
+const GRANT_SCHEMA = BOT_GRANT_INPUT_SCHEMA
 
 const BOT_FIELDS_SCHEMA: Record<string, object> = {
   name: {
@@ -368,8 +355,9 @@ const BOT_FIELDS_SCHEMA: Record<string, object> = {
     maxItems: BOT_MAX_GRANTS,
     description:
       'Everything the Bot may touch, each at a level: projects, folders and whole computers on ' +
-      'any paired computer, and Kettu-managed SSH servers. Replaces the whole list. Agents, MCP ' +
-      'servers, skills, network and the browser are not grants.',
+      'any paired computer, and Kettu-managed SSH servers (level "exec" only; SSH grants give ' +
+      'full access on the server). Replaces the whole list. Agents, MCP servers, skills, network ' +
+      'and the browser are not grants.',
   },
   maxConcurrent: {
     type: ['integer', 'null'],
@@ -717,7 +705,9 @@ export const BOT_TOOLS: Tool[] = [
       'comments, email, webhooks) may be passed on too: when it may only read, the user first ' +
       'answers a card; if this call returns while the card waits, call it again with the same ' +
       'arguments to keep waiting. A Bot can turn off taking work from other Bots, and a private ' +
-      'Bot is not found. Requires Settings › Bots › allowAgentHandoff to be enabled.',
+      'Bot is not found. A Bot listed as an account at another service gets your text and ' +
+      'contextSummary as they are, once the user agreed to it on a card, and no `mode`. ' +
+      'Requires Settings › Bots › allowAgentHandoff to be enabled.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -904,19 +894,20 @@ export const BOT_TOOLS: Tool[] = [
     title: 'Update a Bot',
     description:
       "Updates or proposes updating an existing Bot's configuration or ROLE.md when the user asks. " +
-      'grants replaces the whole list; limits are flat top-level arguments: maxConcurrent, ' +
+      'Supports partial updates: omitted fields (including grants) stay unchanged; passing grants replaces the whole list. Limits are flat top-level arguments: maxConcurrent, ' +
       'maxDaily, timeLimitMinutes and inactivityLimitMinutes (not nested objects). Unknown keys, invalid field types, and ' +
       'no-op updates with no effective changes are refused. In Full access and Auto every update ' +
       'applies immediately with an inline receipt. Below Auto, interactive sessions apply it ' +
       'directly too; elsewhere an owner-direct Bot main chat applies non-privilege self-updates ' +
-      '(name, handle, description, avatar, roleMarkdown, model, effort, tightening limits, or ' +
-      'showWorkInProjects) directly, and anything else waits for a confirmation card. ' +
+      '(name, handle, description, avatar, roleMarkdown, model, effort, tightening limits, ' +
+      'showWorkInProjects, removeTools or useInstalledTools false) directly, and anything else waits for a confirmation card. ' +
       `${WAITS}`,
     inputSchema: {
       type: 'object',
       properties: {
         bot: { type: 'string', description: 'Bot id or @handle to update.' },
         ...BOT_FIELDS_SCHEMA,
+        ...BOT_TOOL_LIST_SCHEMA,
       },
       required: ['bot'],
       additionalProperties: false,
@@ -1113,7 +1104,7 @@ export interface BotToolsDeps {
   }>
   /** How long a grant card waits: a day for work from outside, otherwise ten minutes. */
   accessWaitMs?(sessionId: string): number
-  workOf(botId: string): Promise<BotRequest[]>
+  workOf(botId: string, requestId?: unknown): Promise<BotRequest[]>
   readWorkReply?(botId: string, requestId: string): Promise<string | null>
   answerWorkRequest?(params: {
     botId: string
@@ -1137,6 +1128,7 @@ export interface BotToolsDeps {
     title?: string
     mode?: string
     allowedByOwner?: true
+    allowedAlways?: true
   }): Promise<{
     botSessionId: string | null
     entryId: string
@@ -1246,6 +1238,10 @@ export interface BotToolsDeps {
    * allowed to apply non-privilege self-updates directly without a blocking confirmation card.
    */
   canAutoApplySelfUpdate?(sessionId: string): boolean
+  /** The skills and MCP servers installed on this computer. */
+  library?(): BotToolLibrary
+  /** Whether the turn that runs was set off by someone else's text. */
+  fromOutside?(sessionId: string): boolean
   /** Records an inline receipt entry for a Bot change applied directly without a card. */
   recordApplied?(sessionId: string, ask: BotAsk, outcome: BotChangeOutcome): void
   /**
@@ -1388,61 +1384,8 @@ function toCardFields(view: BotView): BotCardFields {
     limits: view.limits,
     roleMarkdown: view.roleMarkdown,
     showWorkInProjects: botShowsWorkInProjects(view),
+    ...toolCardFields(view),
   }
-}
-
-/** Whether a single limit field was kept the same or strictly tightened (never loosened). */
-function isTightenedLimit(before: number | null, after: number | null): boolean {
-  if (before === after) return true
-  if (after === null) return false
-  if (before === null) return true
-  return after <= before
-}
-
-/** Whether all limit fields in `after` are strictly tightened or unchanged relative to `before`. */
-function isStrictlyTightenedLimits(before: BotLimits, after: BotLimits): boolean {
-  return (
-    isTightenedLimit(before.maxConcurrent, after.maxConcurrent) &&
-    isTightenedLimit(before.maxDaily, after.maxDaily) &&
-    isTightenedLimit(before.timeLimitMinutes, after.timeLimitMinutes) &&
-    isTightenedLimit(before.maxUnattendedRounds, after.maxUnattendedRounds) &&
-    isTightenedLimit(before.inactivityLimitMinutes ?? null, after.inactivityLimitMinutes ?? null)
-  )
-}
-
-const NON_PRIVILEGE_SELF_UPDATE_FIELDS: ReadonlySet<string> = new Set([
-  'name',
-  'handle',
-  'description',
-  'avatar',
-  'roleMarkdown',
-  'model',
-  'effort',
-  'limits',
-  'showWorkInProjects',
-])
-
-/**
- * Whether a `update_bot` change set is a non-privilege self-update eligible for direct apply
- * by an owner-direct Full-access `bot_main` session.
- */
-function isNonPrivilegeSelfUpdate(
-  callerBotId: string | null,
-  existing: BotView,
-  changes: BotChanges,
-): boolean {
-  if (!callerBotId || existing.id !== callerBotId) return false
-  if (changes.grants !== undefined || changes.agentId !== undefined) return false
-  const keys = Object.keys(changes).filter((k) => k !== 'expectedRoleHash')
-  if (keys.length === 0) return false
-  for (const key of keys) {
-    if (!NON_PRIVILEGE_SELF_UPDATE_FIELDS.has(key)) return false
-  }
-  if (changes.limits !== undefined) {
-    const nextLimits = normalizeBotLimits({ ...existing.limits, ...changes.limits })
-    if (!isStrictlyTightenedLimits(existing.limits, nextLimits)) return false
-  }
-  return true
 }
 
 const TOOL_ALLOWED_KEYS: ReadonlyMap<string, readonly string[]> = new Map(
@@ -1579,20 +1522,32 @@ function parseRoleMarkdownArg(value: unknown): string {
   return value
 }
 
-function parseGrantsArg(value: unknown): BotGrant[] {
+function parseGrantsArg(
+  value: unknown,
+  existingMcpGrants: readonly BotMcpToolGrant[] = [],
+): BotGrant[] {
   if (!Array.isArray(value) || value.length > BOT_MAX_GRANTS) {
     throw new Refusal(`grants must be an array of at most ${BOT_MAX_GRANTS} grant objects.`)
   }
+  const parsed: BotGrant[] = []
   for (const item of value) {
-    if (!isBotGrant(item) || item.kind === 'mcp_tool') {
+    if (isSshReadGrantInput(item)) {
+      throw new Refusal(
+        'SSH grants do not support level "read" because a granted SSH server gives full command ' +
+          'access. Confirm with the user and use level "exec", or omit the SSH grant.',
+      )
+    }
+    const validated = parseBotGrantInput(item, existingMcpGrants)
+    if (!validated.ok) {
       throw new Refusal(
         'Each grant must be { kind: "project" | "folder", hostId, path, level }, ' +
           '{ kind: "computer", hostId, level } with level read, write, commands or full, or ' +
-          '{ kind: "ssh", serverId, level } with level read or exec.',
+          '{ kind: "ssh", serverId, level } with level exec (full access on the granted server).',
       )
     }
+    parsed.push(validated.grant)
   }
-  return normalizeBotGrants(value)
+  return normalizeBotGrants(parsed)
 }
 
 function parseLevelArg(value: unknown): BotGrantLevel {
@@ -1864,6 +1819,7 @@ export class BotTools {
     const bots = canSee ? all.filter((b) => canSee(caller.sessionId, b.id)) : all
     if (bots.length === 0) return okResult('No Bots configured yet.', { bots: [] })
     const lines = bots.map((b) => {
+      if (b.external) return externalBotLine(b)
       const fields = [
         `@${b.handle}`,
         `id=${b.id}`,
@@ -1878,7 +1834,7 @@ export class BotTools {
       ]
       return `- ${b.name} (${fields.join(', ')})`
     })
-    return okResult(lines.join('\n'), { bots })
+    return okResult(lines.join('\n'), { bots: listedBots(bots) })
   }
 
   private async getBot(caller: Caller, o: Record<string, unknown>): Promise<CallToolResult> {
@@ -1887,6 +1843,7 @@ export class BotTools {
     }
     const includeRole = o.includeRole !== false
     const found = await this.resolveBot(o.bot, caller)
+    if (found.external) return okResult(externalBotLine(found), { bot: externalBot(found) })
     const grants = found.grants.map(sanitizeGrantForInspect)
     const avatar = sanitizeAvatarForInspect(found.avatar)
     const limits = {
@@ -1911,6 +1868,7 @@ export class BotTools {
       grants,
       limits,
       showWorkInProjects,
+      ...toolCardFields(found),
       status: found.status,
       activeCount: found.activeCount,
       needsYouCount: found.needsYouCount,
@@ -1932,6 +1890,7 @@ export class BotTools {
       `Status: ${found.status} (active=${found.activeCount}, needsYou=${found.needsYouCount}, pendingHost=${found.pendingHostCount}, today=${found.todayCount})`,
       `Limits: maxConcurrent=${limits.maxConcurrent ?? 'unlimited'}, maxDaily=${limits.maxDaily ?? 'unlimited'}, timeLimitMinutes=${limits.timeLimitMinutes ?? 'unlimited'}${limits.inactivityLimitMinutes !== undefined ? `, inactivityLimitMinutes=${limits.inactivityLimitMinutes}` : ''}`,
       `ShowWorkInProjects: ${showWorkInProjects ? 'true' : 'false'}`,
+      ...toolListLines(found),
       `Grants (${grants.length}):`,
       ...(grants.length > 0 ? grants.map((g) => `- ${formatGrantForInspect(g)}`) : ['- (none)']),
     ]
@@ -2730,7 +2689,7 @@ export class BotTools {
       throw new Refusal('requestId is required when using reply_offset or reply_limit.')
     }
 
-    const items = await this.deps.workOf(botId)
+    const items = await this.deps.workOf(botId, o.requestId)
     if (hasRequestId) {
       if (typeof o.requestId !== 'string' || !o.requestId.trim()) {
         throw new Refusal('requestId must be a non-empty string.')
@@ -2759,6 +2718,9 @@ export class BotTools {
         `${req.targetHostName} / ${req.projectName}`,
         `agent=${req.agentId}`,
         `status=${req.status}`,
+        ...(isBotRequestWaitingLimit(req)
+          ? [`waiting_limit_reset=true`, `continuesAt=${new Date(req.continuesAt!).toISOString()}`]
+          : []),
         `level=${effectiveLevel}`,
         `scope=${req.scope.level}`,
         ...(req.requestedMode ? [`requestedMode=${req.requestedMode}`] : []),
@@ -2812,6 +2774,9 @@ export class BotTools {
       const effectiveLevel = effectiveBotRequestLevel(r)
       const meta = [
         `status=${r.status}`,
+        ...(isBotRequestWaitingLimit(r)
+          ? [`waiting_limit_reset=true`, `continuesAt=${new Date(r.continuesAt!).toISOString()}`]
+          : []),
         `level=${effectiveLevel}`,
         ...(r.requestedMode ? [`requestedMode=${r.requestedMode}`] : []),
         ...attemptMeta(r),
@@ -2981,7 +2946,12 @@ export class BotTools {
     if (!ask) return this.startHandoff(caller, target, job)
     const waitMs = this.deps.accessWaitMs?.(caller.sessionId) ?? BOT_CHANGE_WAIT_MS
     return this.runTargetAccessCard(caller, key, ask, waitMs, {
-      onApproved: () => this.startHandoff(caller, target, { ...job, allowedByOwner: true }),
+      onApproved: ({ decision }) =>
+        this.startHandoff(caller, target, {
+          ...job,
+          allowedByOwner: true,
+          ...(decision === 'allow_permanent' ? { allowedAlways: true as const } : {}),
+        }),
       onRejected: (decision) =>
         errResult(
           decision === 'decline'
@@ -2994,10 +2964,14 @@ export class BotTools {
 
   private async startHandoff(
     caller: Caller,
-    target: Pick<BotView, 'name' | 'handle'>,
+    target: Pick<BotView, 'name' | 'handle' | 'external'>,
     job: Parameters<BotToolsDeps['handoff']>[0],
   ): Promise<CallToolResult> {
     const res = await this.deps.handoff(job)
+    if (target.external) {
+      const sent = `Sent to ${target.name} (@${target.handle}), the user's account elsewhere.`
+      return okResult(`${sent} Its answer comes back here as a report that wakes this session.`)
+    }
     const where = res.botSessionId
       ? `It works on this job in a session of its own (${res.botSessionId}).`
       : 'The job waits in its queue and starts in a session of its own.'
@@ -3149,7 +3123,7 @@ export class BotTools {
         ...(t.peerId ? [`peerId=${t.peerId}`] : []),
         ...(t.sendAs ? [`sendAs=${t.sendAs}`] : []),
         `active=${t.active}`,
-        ...(t.proactiveSend !== null ? [`proactiveSend=${t.proactiveSend}`] : []),
+        ...sendFields(t),
         ...(t.outboundFiles !== undefined ? [`files=${t.outboundFiles}`] : []),
       ]
       return `- ${t.channelTitle} (${fields.join(', ')})`
@@ -3491,9 +3465,10 @@ export class BotTools {
       if (stableJson(avatar) !== stableJson(existing.avatar)) changes.avatar = avatar
     }
     if (o.grants !== undefined) {
-      const parsed = parseGrantsArg(o.grants)
-      // Preserve user-approved MCP tool grants when the Bot proposes place/SSH grant changes.
-      const existingMcp = existing.grants.filter((g) => g.kind === 'mcp_tool')
+      // Preserve user-approved MCP tool grants when the Bot proposes place/SSH grant changes,
+      // and allow unchanged existing MCP tool grants echoed back from get_bot.
+      const existingMcp = existing.grants.filter((g): g is BotMcpToolGrant => g.kind === 'mcp_tool')
+      const parsed = parseGrantsArg(o.grants, existingMcp).filter((g) => g.kind !== 'mcp_tool')
       const grants = normalizeBotGrants([...parsed, ...existingMcp])
       if (stableJson(grants) !== stableJson(normalizeBotGrants(existing.grants))) {
         changes.grants = grants
@@ -3536,6 +3511,7 @@ export class BotTools {
         changes.showWorkInProjects = o.showWorkInProjects
       }
     }
+    Object.assign(changes, this.toolChanges(caller, o, existing))
     if (Object.keys(changes).length === 0) {
       throw new Refusal(
         `No effective changes to apply for Bot "${existing.name}" (@${existing.handle}): ` +
@@ -3575,6 +3551,7 @@ export class BotTools {
       ...(changes.showWorkInProjects !== undefined
         ? { showWorkInProjects: changes.showWorkInProjects }
         : {}),
+      ...toolCardFields(existing, changes),
     }
     const action: BotChangeAction = onlyRoleEdit ? 'role_edit' : 'update'
     const proposer = await this.proposerOf(caller)
@@ -3617,6 +3594,22 @@ export class BotTools {
         }
       },
     })
+  }
+
+  private toolChanges(
+    caller: Caller,
+    o: Record<string, unknown>,
+    existing: BotView,
+  ): Pick<BotChanges, 'toolsEdit' | 'installedTools'> {
+    if (!Object.keys(BOT_TOOL_LIST_SCHEMA).some((key) => o[key] !== undefined)) return {}
+    if (this.deps.fromOutside?.(caller.sessionId)) {
+      throw new Refusal("Work that came from outside cannot change a Bot's skills or MCP servers.")
+    }
+    try {
+      return toolListChanges(o, existing, this.deps.library?.() ?? { mcp: [], skills: [] })
+    } catch (error) {
+      throw new Refusal((error as Error).message)
+    }
   }
 
   private async proposeDelete(caller: Caller, o: Record<string, unknown>): Promise<CallToolResult> {

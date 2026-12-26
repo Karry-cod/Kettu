@@ -1337,6 +1337,59 @@ describe('Per-Bot channel connections', () => {
       expect(sent).toMatchObject({ ok: true, target: { chatTitle: 'Bob', peerId: 'owner-2' } })
     })
 
+    it('says which chats take no message of its own, and guesses no thread (#10928)', async () => {
+      const devId = await setupPairedDevBot()
+      const [telegram, ...others] = installed
+      const declare = (capabilities: object, updateSends = false) => {
+        const { channel } = telegram!
+        installed = [
+          {
+            ...telegram!,
+            updateSends,
+            channel: { ...channel, capabilities: { ...channel.capabilities, ...capabilities } },
+          },
+          ...others,
+        ]
+      }
+      const thread = (id: string, over: object): BotChat => ({
+        id,
+        kind: 'channel',
+        sessionId: null,
+        title: 'Telegram',
+        archived: false,
+        createdAt: 1,
+        updatedAt: 1,
+        channel: { channelKey: TG_KEY, connectionId: devId, chatId: 'grp-ops', ...over },
+      })
+      const keyed = [thread('c-1', { key: 'topic:7', topicId: '7' })]
+      const inGroup = (chats: BotChat[]) =>
+        manager.listPairedTargets('bot-dev', chats).find((target) => !target.isDirect)
+
+      declare({ proactiveSend: undefined }, true)
+      expect(inGroup([])).toMatchObject({ cannotSend: 'reply_only', updatePluginId: TG })
+      declare({ proactiveSend: undefined })
+      expect(inGroup([])).not.toHaveProperty('updatePluginId')
+
+      declare({ proactiveSend: true })
+      expect(inGroup([])).not.toHaveProperty('cannotSend')
+      expect(inGroup([thread('c-2', { topicId: '9' })])?.threadId).toBe('9')
+      expect(inGroup(keyed)?.threadId).toBeNull()
+
+      // A repository's chats are its issues, and none of them is the one to write on.
+      declare({ proactiveSend: true, scopes: true })
+      const onIssue = [thread('c-3', { topicId: 'o/r#1' })]
+      expect(inGroup(onIssue)).toMatchObject({ threadId: null, cannotSend: 'needs_thread' })
+      onProactiveSendImpl = async () => ({ answers: [{ ok: true, messageId: '1' }], errors: [] })
+      await manager.sendProactive({
+        botId: 'bot-dev',
+        channelKey: TG_KEY,
+        chatId: 'grp-ops',
+        payload: { body: 'Hello' },
+        knownChats: onIssue,
+      })
+      expect(proactiveSends.at(-1)?.payload).toMatchObject({ threadId: null })
+    })
+
     it('drops the private chat of an unpaired owner and keeps the others (#8794)', async () => {
       const devId = await setupPairedDevBot()
       const pair = async (chatId: string, senderId: string, senderLabel: string) => {
@@ -2107,6 +2160,74 @@ describe('Per-Bot channel connections', () => {
       onCredentialsSetImpl = null
       expect(connectionOf(FS_KEY, 'bot-dev')).toBeUndefined()
       expect([...store.keys()]).toEqual([winningId])
+    })
+
+    it('logs a warning without message text or sender identity when dropping an unrecognized role (#11255)', async () => {
+      const GH = 'p999999999999'
+      const GH_KEY = botChannelKey(GH, 'issues')
+      const issuesChannel = channel(GH, {
+        id: 'issues',
+        title: { en: 'Issues' },
+        shortLabel: 'GH',
+        capabilities: { direct: false, group: true, pairing: false },
+        connection: { fields: [tokenField], ownerIdentity: 'connection' },
+      })
+      installed = [...installed, issuesChannel]
+      bots = bots.map((bot) =>
+        bot.id === 'bot-dev'
+          ? { ...bot, channels: { ...bot.channels, [GH_KEY]: { enabled: true } } }
+          : bot,
+      )
+      await manager.syncAll()
+
+      const connId = await manager.connect('bot-dev', GH_KEY, { botToken: 'pat-test' })
+      logs = []
+
+      const dropped = await manager.handlePluginInbound(GH, {
+        channel: 'issues',
+        connection: connId,
+        dedupId: 'issue-1',
+        chatId: 'org/repo',
+        chatTitle: 'org/repo',
+        isDirect: false,
+        senderId: 'external-user-77',
+        senderLabel: 'AlicePrivateUser',
+        text: 'Secret issue description body',
+        role: 'other',
+      })
+
+      expect(dropped).toEqual({
+        accepted: false,
+        action: 'ignored',
+        botId: 'bot-dev',
+        reason: 'The sender gets no answer',
+      })
+      const roleWarns = logs.filter(
+        (entry) =>
+          entry.level === 'warn' &&
+          entry.message.includes('role=other') &&
+          entry.message.includes(GH_KEY),
+      )
+      expect(roleWarns).toHaveLength(1)
+      expect(roleWarns[0]!.message).not.toContain('Secret issue description body')
+      expect(roleWarns[0]!.message).not.toContain('AlicePrivateUser')
+      expect(roleWarns[0]!.message).not.toContain('external-user-77')
+
+      // A declared role ignored by policy does not emit an unrecognized-role warning.
+      const tgConnId = await manager.connect('bot-dev', TG_KEY, { botToken: '222:bbb' })
+      await pairOwner('bot-dev')
+      logs = []
+      const policyDropped = await manager.handlePluginInbound(TG, {
+        ...message(tgConnId, { senderId: 'stranger-1', senderLabel: 'Bob', chatId: 'dm-stranger' }),
+        dedupId: 'stranger-1',
+        text: 'hello',
+      })
+      expect(policyDropped).toMatchObject({
+        accepted: false,
+        action: 'ignored',
+        reason: 'The sender gets no answer',
+      })
+      expect(logs.filter((entry) => entry.message.includes('unrecognized role'))).toEqual([])
     })
   })
 })

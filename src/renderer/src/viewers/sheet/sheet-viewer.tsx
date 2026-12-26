@@ -23,11 +23,9 @@ import {
   type Workbook,
 } from '@shared/artifact-sheet'
 import { createSheetSaveController, SHEET_SAVE_AFTER_MS } from '@shared/artifact-sheet-saver'
-import { MESSAGE_BYTES } from '@shared/artifact-runtime/page-messages'
 import {
   fitBookLayout,
   type BookKept,
-  type BookReport,
   type BookSaveState,
   type BookState,
 } from '@shared/artifact-runtime/workbook-sheet'
@@ -37,8 +35,10 @@ import { Spinner } from '@renderer/components/ui/spinner'
 import { normalizeCssColor } from '@renderer/lib/css-color'
 import { cn } from '@renderer/lib/utils'
 import { markReady } from '../common/boot'
+import { createSaveReports, REPORT_BYTES, reportBytes } from '../common/save-reports'
 import { useContent } from '../common/use-content'
 import { useSource } from '../common/use-source'
+import type { Overlong } from './cell-limit'
 import { SheetChartView } from './chart'
 import type { Grid, GridEvents, ShownChart } from './grid'
 import { COLUMN_HEADER_HEIGHT, ROW_HEADER_WIDTH } from './metrics'
@@ -46,14 +46,10 @@ import { copyThroughWindow, report, useDrive, type BookAsk } from './use-drive'
 
 /** The longest a print waits for the formula engine's results. */
 const SETTLE_MS = 5_000
+/** How long the notice of a paste that was not written stays. */
+const PASTE_NOTICE_MS = 8_000
 /** How long a page in a frame waits for the window to drive it before it shows its own tabs. */
 const DRIVE_WAIT_MS = 800
-/** Maximum UTF-8 bytes for a report, so a kept span or a long cell never exceeds MESSAGE_BYTES. */
-const REPORT_BYTES = MESSAGE_BYTES - 2_048
-
-function reportBytes(value: BookReport): number {
-  return new TextEncoder().encode(JSON.stringify(value)).length
-}
 
 function bookOf(text: string | null | undefined): Workbook | null | 'invalid' {
   if (text === null || text === undefined) return null
@@ -128,6 +124,21 @@ function Opening() {
   )
 }
 
+/** Over the grid while a cell is open with more than it holds, or after a paste of such a cell. */
+function TooLong({ over }: { over: Overlong }) {
+  const { t, i18n } = useTranslation('viewers')
+  const number = new Intl.NumberFormat(i18n.language)
+  return (
+    <div role="alert" className="sheet-opening sheet-too-long">
+      {t(over.pasted ? 'sheet.pasteTooLong' : 'sheet.typedTooLong', {
+        cell: over.cell,
+        length: number.format(over.length),
+        max: number.format(over.max),
+      })}
+    </div>
+  )
+}
+
 /** The grid in `container`, made once the page has the room for it. */
 function useGrid(
   container: React.RefObject<HTMLDivElement | null>,
@@ -151,6 +162,7 @@ function useGrid(
           released: () => events.current.released(),
           hovered: (at) => events.current.hovered(at),
           opening: (now) => events.current.opening(now),
+          overlong: (over) => events.current.overlong(over),
           copied: (text, html) => events.current.copied(text, html),
         }),
       )
@@ -281,29 +293,10 @@ function changedTint(): string {
   )
 }
 
-function sendSaveReport(
-  state: BookSaveState,
-  version: number | null,
-  undo: boolean,
-  kept?: BookKept | null,
-): void {
-  if (kept !== undefined && kept !== null) {
-    const payload = { t: 'save', state, version, undo, kept } as const
-    if (reportBytes(payload) <= REPORT_BYTES) {
-      report(payload)
-      return
-    }
-    report({ t: 'save', state, version, undo })
-    return
-  }
-  report({
-    t: 'save',
-    state,
-    version,
-    undo,
-    ...(kept === null && { kept: null }),
-  })
-}
+const sendSave = createSaveReports<
+  { state: BookSaveState; version: number | null; undo: boolean },
+  BookKept
+>(report, (seq, kept) => report({ t: 'kept', seq, kept }))
 
 function sameWorkbookText(a: string, b: string): boolean {
   if (a === b) return true
@@ -323,7 +316,7 @@ function DrivenBook({
   state: BookState
   asksRef: React.RefObject<(ask: BookAsk) => void>
 }) {
-  const source = useSource(config, state.version)
+  const source = useSource(config, state.version, state.client)
   const parsed = useMemo(() => bookOf(source.loaded?.text), [source.loaded?.text])
   const container = useRef<HTMLDivElement>(null)
   const events = useRef<GridEvents>({
@@ -333,6 +326,7 @@ function DrivenBook({
     released: () => {},
     hovered: () => {},
     opening: () => {},
+    overlong: () => {},
     copied: () => false,
   })
   const [saver] = useState(() =>
@@ -341,7 +335,7 @@ function DrivenBook({
       readSnapshot: () => null,
       write: async () => ({ ok: false, code: 'failed' }),
       sameText: sameWorkbookText,
-      onSaveState: sendSaveReport,
+      onSaveState: (state, version, undo, kept) => sendSave({ state, version, undo }, kept),
     }),
   )
   // Flush pending edits before `useGrid` disposes the Univer workbook on unmount.
@@ -350,6 +344,12 @@ function DrivenBook({
   }, [saver])
   const grid = useGrid(container, events, flushBeforeDispose)
   const [opening, setOpening] = useState(false)
+  const [overlong, setOverlong] = useState<Overlong | null>(null)
+  useEffect(() => {
+    if (!overlong?.pasted) return
+    const timer = setTimeout(() => setOverlong(null), PASTE_NOTICE_MS)
+    return () => clearTimeout(timer)
+  }, [overlong])
   const stateRef = useRef(state)
 
   const sendLayout = useRef(0)
@@ -394,6 +394,7 @@ function DrivenBook({
       },
       write: (baseVersion, text) => source.write(baseVersion, text),
       readLatest: () => source.latest(),
+      readVersion: (version) => source.textOf(version),
       onRestored: (loaded) => {
         const book = bookOf(loaded.text)
         if (grid && book && book !== 'invalid') {
@@ -448,6 +449,7 @@ function DrivenBook({
       hovered: hover,
       // At once, as the page stands still from the frame after next.
       opening: (now) => flushSync(() => setOpening(now)),
+      overlong: setOverlong,
       moved: () => {
         hover(null)
         layout()
@@ -489,6 +491,14 @@ function DrivenBook({
     grid.setEditable(stateRef.current.mode === 'edit' && loaded.version === source.head)
     layout()
   }, [grid, saver, source.loaded, source.head, parsed, layout])
+
+  // Outside Edit nothing is typed in the grid, so the keys that switch the mode go on to the window
+  // even while the grid's hidden editor has the focus.
+  const readOnly = state.mode !== 'edit'
+  useEffect(() => {
+    document.body.toggleAttribute('data-kettu-mode-keys', readOnly)
+    return () => document.body.removeAttribute('data-kettu-mode-keys')
+  }, [readOnly])
 
   // Leaving Edit saves any pending debounced edits immediately.
   const prevMode = useRef(state.mode)
@@ -589,6 +599,14 @@ function DrivenBook({
           if (stateRef.current.mode !== 'edit' && ask.format !== 'filter') return
           grid.format(ask.format, ask.color)
           layout()
+          return
+        case 'hit':
+          report({
+            t: 'hit',
+            seq: ask.seq,
+            sheet: grid.sheetIndex(),
+            cell: grid.cellAt(ask.x, ask.y),
+          })
       }
     }
   })
@@ -623,6 +641,7 @@ function DrivenBook({
       {parsed === 'invalid' && <Problem reason={null} />}
       {!grid && !source.failed && <Loading />}
       {opening && <Opening />}
+      {overlong && <TooLong over={overlong} />}
     </div>
   )
 }
@@ -639,6 +658,7 @@ function PlainBook({ config, view }: { config: ViewerConfig; view: ViewerView })
     released: () => {},
     hovered: () => {},
     opening: () => {},
+    overlong: () => {},
     copied: () => false,
   })
   const grid = useGrid(container, events)
@@ -708,6 +728,7 @@ function PrintBook({ config }: { config: ViewerConfig }) {
     released: () => {},
     hovered: () => {},
     opening: () => {},
+    overlong: () => {},
     copied: () => false,
   })
   const grid = useGrid(container, events)

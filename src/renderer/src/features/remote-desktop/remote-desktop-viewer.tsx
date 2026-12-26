@@ -331,10 +331,33 @@ export function RemoteDesktopViewer({
   const hostStats = session?.hostStats ?? null
   const clipboardNotice = phase === 'live' ? (session?.clipboardNotice ?? null) : null
   const sharing = phase === 'live' && mode === 'control' && session?.sharesClipboard === true
+  const canCompose =
+    phase === 'live' &&
+    mode === 'control' &&
+    hasFirstFrame &&
+    !noActiveDisplay &&
+    !displayAsleep &&
+    !lockedDark &&
+    screenSaver === null
   const modeRef = useRef(mode)
+  const canComposeRef = useRef(canCompose)
+  const resetImeSink = useCallback(() => {
+    composingRef.current = false
+    const el = imeRef.current
+    if (!el) return
+    el.value = ''
+    el.removeAttribute('data-composing')
+  }, [])
   useEffect(() => {
     modeRef.current = mode
   }, [mode])
+  useEffect(() => {
+    canComposeRef.current = canCompose
+    if (!canCompose) resetImeSink()
+  }, [canCompose, resetImeSink])
+  useEffect(() => {
+    resetImeSink()
+  }, [hostId, resetImeSink])
 
   const drawFrameToCanvas = useCallback(
     (source: VideoFrame | ImageBitmap, width: number, height: number) => {
@@ -431,11 +454,12 @@ export function RemoteDesktopViewer({
   // Release any held remote keys/modifiers if the local window loses focus.
   useEffect(() => {
     const onWindowBlur = (): void => {
+      resetImeSink()
       releaseRemoteDesktopInputs(hostId)
     }
     window.addEventListener('blur', onWindowBlur)
     return () => window.removeEventListener('blur', onWindowBlur)
-  }, [hostId])
+  }, [hostId, resetImeSink])
 
   // Track the available inner content box of `.k-rd-stage` so `.k-rd-viewport` always scales
   // proportionally (both down and up) to fill the stage at any quality tier or window size.
@@ -513,6 +537,12 @@ export function RemoteDesktopViewer({
     imeRef.current?.focus({ preventScroll: true })
   }, [])
 
+  /** An input method shows its candidates by the input, so that goes where the user clicked. */
+  const placeInputSink = useCallback((x: number, y: number) => {
+    imeRef.current?.style.setProperty('--sink-x', `${x * 100}%`)
+    imeRef.current?.style.setProperty('--sink-y', `${y * 100}%`)
+  }, [])
+
   // Any key wakes the display, so keys go to the computer unless something else here has the focus.
   useEffect(() => {
     if (wakesOnInput && document.activeElement === document.body) focusInputSink()
@@ -558,12 +588,13 @@ export function RemoteDesktopViewer({
     (event: PointerEvent<HTMLCanvasElement>) => {
       const canvas = canvasRef.current
       if (!canvas) return
+      const coords = normalizedCoords(canvas, event.clientX, event.clientY)
+      placeInputSink(coords.x, coords.y)
       focusInputSink()
       if (modeRef.current !== 'control') return
       event.preventDefault()
       flushPendingPointerMove()
       reconcileRemoteDesktopModifiers(hostId, event)
-      const coords = normalizedCoords(canvas, event.clientX, event.clientY)
       if (!cursorIncluded) updateLocalCursorPos(coords.x, coords.y)
       sendRemoteDesktopInput(hostId, {
         kind: 'mouseButton',
@@ -574,7 +605,14 @@ export function RemoteDesktopViewer({
         modifiers: modifiersOf(event),
       })
     },
-    [cursorIncluded, flushPendingPointerMove, focusInputSink, hostId, updateLocalCursorPos],
+    [
+      cursorIncluded,
+      flushPendingPointerMove,
+      focusInputSink,
+      hostId,
+      placeInputSink,
+      updateLocalCursorPos,
+    ],
   )
 
   const handlePointerUp = useCallback(
@@ -663,6 +701,14 @@ export function RemoteDesktopViewer({
 
   const handleKeyDown = useCallback(
     (event: KeyboardEvent<HTMLDivElement>) => {
+      if (
+        composingRef.current &&
+        event.key === 'Escape' &&
+        !event.nativeEvent.isComposing &&
+        event.keyCode !== 229
+      ) {
+        resetImeSink()
+      }
       const intercept = sendRemoteDesktopKeyEvent(
         hostId,
         'down',
@@ -682,7 +728,7 @@ export function RemoteDesktopViewer({
         event.stopPropagation()
       }
     },
-    [capturing, hostId],
+    [capturing, hostId, resetImeSink],
   )
 
   const handleKeyUp = useCallback(
@@ -708,10 +754,11 @@ export function RemoteDesktopViewer({
   const handleStageBlur = useCallback(
     (event: FocusEvent<HTMLDivElement>) => {
       if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+        resetImeSink()
         releaseRemoteDesktopInputs(hostId)
       }
     },
-    [hostId],
+    [hostId, resetImeSink],
   )
 
   // Something may have been copied in this window since.
@@ -729,20 +776,38 @@ export function RemoteDesktopViewer({
     setCaptureShortcuts((v) => !v)
   }, [hostId])
 
-  const handleCompositionStart = useCallback(() => {
-    composingRef.current = true
+  const syncCompositionBox = useCallback((hasText: boolean) => {
+    imeRef.current?.toggleAttribute(
+      'data-composing',
+      canComposeRef.current && composingRef.current && hasText,
+    )
   }, [])
+
+  const handleCompositionStart = useCallback(
+    (event: CompositionEvent<HTMLTextAreaElement>) => {
+      composingRef.current = true
+      syncCompositionBox(event.data.length > 0 || (imeRef.current?.value.length ?? 0) > 0)
+    },
+    [syncCompositionBox],
+  )
+
+  const handleCompositionUpdate = useCallback(
+    (event: CompositionEvent<HTMLTextAreaElement>) => {
+      composingRef.current = true
+      syncCompositionBox(event.data.length > 0)
+    },
+    [syncCompositionBox],
+  )
 
   const handleCompositionEnd = useCallback(
     (event: CompositionEvent<HTMLTextAreaElement>) => {
-      composingRef.current = false
       const text = event.data
-      if (imeRef.current) imeRef.current.value = ''
+      resetImeSink()
       if (text && modeRef.current === 'control') {
         sendRemoteDesktopInput(hostId, { kind: 'text', text })
       }
     },
-    [hostId],
+    [hostId, resetImeSink],
   )
 
   const handlePaste = useCallback(
@@ -923,7 +988,7 @@ export function RemoteDesktopViewer({
         {...fullscreen.bar}
       >
         {!fullscreen.active && barStart}
-        <div className="k-rd-header__left app-region-no-drag">
+        <div className="k-rd-header__left">
           <span className="k-rd-host-name">{displayName}</span>
           <div ref={hudWrapRef} className="k-rd-stats-wrap">
             <button
@@ -943,7 +1008,11 @@ export function RemoteDesktopViewer({
               <span>{statsLabel}</span>
             </button>
             {hudOpen && (
-              <div className="k-rd-hud-popover" role="dialog" aria-label={t('viewer.hud.title')}>
+              <div
+                className="k-rd-hud-popover app-region-no-drag"
+                role="dialog"
+                aria-label={t('viewer.hud.title')}
+              >
                 <p className="k-rd-hud-popover__title">{t('viewer.hud.title')}</p>
                 <dl className="k-rd-hud-grid">
                   <dt>{t('viewer.hud.transport')}</dt>
@@ -992,7 +1061,7 @@ export function RemoteDesktopViewer({
           </div>
         </div>
 
-        <div className="k-rd-header__right app-region-no-drag">
+        <div className="k-rd-header__right">
           {displays.length > 1 && (
             <Segmented<string>
               size="sm"
@@ -1222,23 +1291,6 @@ export function RemoteDesktopViewer({
         onFocus={handleStageFocus}
         onBlur={handleStageBlur}
       >
-        <textarea
-          ref={imeRef}
-          className="k-rd-ime-sink"
-          aria-hidden
-          tabIndex={-1}
-          autoComplete="off"
-          autoCorrect="off"
-          autoCapitalize="off"
-          spellCheck={false}
-          onCompositionStart={handleCompositionStart}
-          onCompositionEnd={handleCompositionEnd}
-          onPaste={handlePaste}
-          onChange={(e) => {
-            if (!composingRef.current) e.target.value = ''
-          }}
-        />
-
         <div className="k-rd-viewport" style={viewportStyle}>
           <canvas
             ref={canvasRef}
@@ -1252,6 +1304,29 @@ export function RemoteDesktopViewer({
             onDoubleClick={handleDoubleClick}
             onWheel={handleWheel}
             onContextMenu={(e) => e.preventDefault()}
+          />
+          <textarea
+            ref={imeRef}
+            className="k-rd-ime-sink"
+            aria-hidden
+            tabIndex={-1}
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            onCompositionStart={handleCompositionStart}
+            onCompositionUpdate={handleCompositionUpdate}
+            onCompositionEnd={handleCompositionEnd}
+            onBlur={resetImeSink}
+            onPaste={handlePaste}
+            onChange={(e) => {
+              if (!composingRef.current) {
+                e.target.value = ''
+                e.target.removeAttribute('data-composing')
+                return
+              }
+              syncCompositionBox(e.target.value.length > 0)
+            }}
           />
           {showLocalCursor && (
             <span

@@ -31,11 +31,11 @@
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
-  -webkit-app-region: no-drag;
 }
 
 .k-rd-header__left {
   flex: 0 1 auto;
+  padding-right: var(--bar-room);
 }
 
 .k-rd-header__start {
@@ -359,6 +359,7 @@
 
 .k-rd-viewport {
   position: relative;
+  isolation: isolate;
   display: flex;
   flex: none;
   align-items: center;
@@ -399,15 +400,43 @@
   will-change: left, top;
 }
 
-/* Hidden IME / paste input sink */
+/*
+ * IME / paste input sink. It sits right below where the screen was last clicked, since an input
+ * method shows its candidates there, and stays inside the viewport so typing never scrolls or clips
+ * it. Its text stays on one line with room to grow, which keeps the candidates in place while
+ * typing, and becomes visible only while actively composing in control mode.
+ */
 .k-rd-ime-sink {
-  position: fixed;
-  top: -9999px;
-  left: -9999px;
-  width: 1px;
-  height: 1px;
+  position: absolute;
+  top: clamp(4px, var(--sink-y, 50%) + 12px, 100% - 28px);
+  left: clamp(4px, var(--sink-x, 50%), 100% - 164px);
+  box-sizing: border-box;
+  min-width: 1px;
+  max-width: min(calc(100% - 8px), clamp(160px, 100% - var(--sink-x, 50%) - 4px, 480px));
+  height: 24px;
+  padding: 0 5px;
+  border: 0;
+  outline: none;
+  overflow: hidden;
+  font-size: 16px;
+  line-height: 24px;
+  white-space: pre;
+  field-sizing: content;
+  resize: none;
   opacity: 0;
   pointer-events: none;
+}
+
+/* Preedit text exists only here because the remote host receives text once composition commits. */
+.k-rd-ime-sink[data-composing] {
+  z-index: 1;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  box-shadow:
+    var(--card-shadow),
+    0 0 0 0.5px var(--border-default);
+  color: var(--text-primary);
+  opacity: 1;
 }
 
 /* Empty / connecting / disconnected overlay */

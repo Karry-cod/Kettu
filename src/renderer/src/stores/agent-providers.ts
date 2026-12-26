@@ -6,6 +6,7 @@ import type { AgentStatus, HostEvent, HostParams, HostResult } from '@shared/age
 import {
   hasUsableBoundProvider,
   moveProviderRefs,
+  type ProviderMoved,
   resolveProviderRoute,
   routeUpstreamProtocol,
   supportsModelProviders,
@@ -30,7 +31,7 @@ import {
   type ProviderBalance,
   type ProviderProtocol,
 } from '@shared/providers'
-import { SETTINGS_SECTIONS } from '@shared/settings-catalog'
+import { SETTINGS_SECTIONS } from '@shared/settings-places'
 import type { AgentId, HarnessId } from '@shared/thread'
 import { errorCode, errorMessage, hostAt, type HostRequest } from '@renderer/lib/host'
 import { openProviderSettings, openSettings } from './view'
@@ -145,6 +146,7 @@ export function withOfficialDisabledAgents(
           limits: [],
           limitsError: undefined,
           limitsErrorAction: undefined,
+          limitsAwaitRun: undefined,
           resets: undefined,
           resetsError: undefined,
           balances: undefined,
@@ -194,15 +196,13 @@ function recentScopeKey(hostId: string | null, agentId: AgentId): string {
   return `${hostKey(hostId)}:${agentId}`
 }
 
-/** Keeps the order of recent models when one of the host's providers gets another id. */
-function moveRecentModels(
-  hostId: string | null,
-  { fromId, toId }: { fromId: string; toId: string },
-): void {
+/** Keeps the order of recent models when one of the host's providers or its models get other ids. */
+function moveRecentModels(hostId: string | null, { fromId, toId, models }: ProviderMoved): void {
   const { recentByScope: before } = useAgentProvidersStore.getState()
   const own = Object.entries(before).filter(([scope]) => scope.startsWith(`${hostKey(hostId)}:`))
-  const moved = moveProviderRefs(Object.fromEntries(own), fromId, toId)
-  const recentByScope = { ...before, ...moved }
+  const moved = moveProviderRefs(Object.fromEntries(own), fromId, toId, models)
+  const recentByScope = { ...before }
+  for (const [scope, recent] of Object.entries(moved)) recentByScope[scope] = [...new Set(recent)]
   useAgentProvidersStore.setState({ recentByScope })
   saveRecentMap(recentByScope)
 }

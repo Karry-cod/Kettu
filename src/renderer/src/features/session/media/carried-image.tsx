@@ -33,6 +33,7 @@ export function CarriedImage({
   badge,
   ariaLabel,
   quiet = false,
+  onSize,
 }: {
   sessionId: string
   entryId: string
@@ -43,6 +44,8 @@ export function CarriedImage({
   badge?: ReactNode
   ariaLabel?: string
   quiet?: boolean
+  /** Told the picture's own size once it is read. */
+  onSize?: (width: number, height: number) => void
 }) {
   const { t } = useTranslation(['session', 'common'])
   const projectPath = useContext(ProjectPathContext)
@@ -114,13 +117,22 @@ export function CarriedImage({
             src={src}
             draggable={false}
             decoding="async"
+            onLoad={
+              onSize &&
+              (({ currentTarget }) =>
+                onSize(currentTarget.naturalWidth, currentTarget.naturalHeight))
+            }
             className={cn('block', className)}
           />
         ) : (
           <span className={cn('block size-24', className)}>
-            {/* Shown only when the picture takes a while, so a quick one never flashes. */}
+            {/* Shown only when the picture takes a while, so a quick one never flashes. A row's
+                thumbnail does not pulse, since many wait out of view (row-thumbs.tsx). */}
             <span className="block size-full animate-in fade-in fill-mode-both delay-200 duration-(--duration-fast)">
-              <Skeleton render={<span />} className="block size-full rounded-none" />
+              <Skeleton
+                render={<span />}
+                className={cn('block size-full rounded-none', quiet && 'animate-none')}
+              />
             </span>
           </span>
         )}

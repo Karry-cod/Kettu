@@ -14,6 +14,7 @@ const SLOTS: PluginSlotDecl[] = [
   { slot: 'composer.action', id: 'draft', title },
   { slot: 'topbar.action', id: 'top', title },
   { slot: 'menu.item', id: 'menu', title, when: { in: ['session', 'project'] } },
+  { slot: 'menu.item', id: 'composer-menu', title, when: { in: ['composer'] } },
   { slot: 'statusbar.item', id: 'line', title },
   { slot: 'board.status', id: 'rows', title },
   { slot: 'tray.widget', id: 'tile', title, icon: 'bug' },
@@ -47,7 +48,14 @@ function slots(
     artifact: async (id) => (id === 'a1' ? { title: 'Report', type: 'document' } : null),
     session: async (id, permissions) =>
       id === 's1' ? ({ ...SESSION, permissions } as never) : null,
-    project: async (path) => (path === '/work' ? { projectKey: 'k1', projectName: 'Work' } : null),
+    project: async (path, permissions) =>
+      path === '/work'
+        ? {
+            projectKey: 'k1',
+            projectName: 'Work',
+            ...(permissions.includes('projects.paths') ? { projectPath: '/work' } : {}),
+          }
+        : null,
     ask,
     board,
     locale: () => 'en',
@@ -180,6 +188,61 @@ describe('what an action does to the draft', () => {
       ).toMatchObject({ ok: false, error: { code: 'invalid' } })
     }
   })
+
+  it('tells New session composer actions the chosen project only by permission (#10951)', async () => {
+    const withProject: PluginSlotSubject = {
+      kind: 'draft',
+      text: 'fix it',
+      projectPath: '/work',
+    }
+
+    for (const entryId of ['draft', 'composer-menu'] as const) {
+      // Without workspace.read or sessions.summary (including projects.paths alone), nothing is sent.
+      for (const permissions of [[], ['prompt.attach'], ['projects.paths']]) {
+        const { run, sent } = slots({ permissions })
+        expect(await run({ entryId, subject: withProject })).toEqual({ ok: true })
+        expect(sent(), `${entryId}:${permissions.join(',')}`).not.toHaveProperty('project')
+        expect(JSON.stringify(sent())).not.toContain('projectKey')
+        expect(JSON.stringify(sent())).not.toContain('/work')
+      }
+
+      // With workspace.read or sessions.summary, projectKey and projectName are sent, without projectPath.
+      for (const basePermission of ['workspace.read', 'sessions.summary']) {
+        const withoutPath = slots({ permissions: [basePermission] })
+        expect(await withoutPath.run({ entryId, subject: withProject })).toEqual({ ok: true })
+        expect(withoutPath.sent().project).toEqual({ projectKey: 'k1', projectName: 'Work' })
+        expect(withoutPath.sent().project).not.toHaveProperty('projectPath')
+
+        // Adding projects.paths adds projectPath.
+        const withPath = slots({ permissions: [basePermission, 'projects.paths'] })
+        expect(await withPath.run({ entryId, subject: withProject })).toEqual({ ok: true })
+        expect(withPath.sent().project).toEqual({
+          projectKey: 'k1',
+          projectName: 'Work',
+          projectPath: '/work',
+        })
+      }
+    }
+
+    // No project chosen, unknown path, or an open session: no project field is added, and clicks still run.
+    const allowed = slots({ permissions: ['workspace.read', 'sessions.summary', 'projects.paths'] })
+    expect(await allowed.run({ entryId: 'draft', subject: draft })).toEqual({ ok: true })
+    expect(allowed.sent()).not.toHaveProperty('project')
+
+    expect(
+      await allowed.run({
+        entryId: 'draft',
+        subject: { kind: 'draft', text: 'fix it', projectPath: '/etc' },
+      }),
+    ).toEqual({ ok: true })
+    expect(allowed.sent()).not.toHaveProperty('project')
+
+    expect(await allowed.run({ entryId: 'draft', subject: withProject, sessionId: 's1' })).toEqual({
+      ok: true,
+    })
+    expect(allowed.sent()).not.toHaveProperty('project')
+    expect(allowed.sent().session).toBeDefined()
+  })
 })
 
 describe('the lines an entry shows', () => {
@@ -204,6 +267,77 @@ describe('the lines an entry shows', () => {
     board.forgetAnswers()
     await host.items('on', 'line', 's2')
     expect(ask).toHaveBeenCalledTimes(4)
+  })
+
+  it('keep an answer given without a session to where there is none', async () => {
+    const { host, board, ask } = slots({ answers: [null, { text: 'one' }, { text: 'none' }] })
+    const shows = (text: string) => ({ ok: true, items: [{ text }] })
+    expect(await host.items('on', 'rows')).toEqual({ ok: true, items: [] })
+    expect(await host.items('on', 'rows', 's1')).toEqual(shows('one'))
+    await host.items('on', 'rows')
+    expect(ask).toHaveBeenCalledTimes(2)
+    // What the plugin sets everywhere shows everywhere, and stays when it is asked again.
+    board.set('on', 'rows', null, { items: [{ text: 'all' }] })
+    expect(await host.items('on', 'rows')).toEqual(shows('all'))
+    expect(await host.items('on', 'rows', 's2')).toEqual(shows('all'))
+    expect(await host.items('on', 'rows', undefined, true)).toEqual(shows('none'))
+    expect(await host.items('on', 'rows')).toEqual(shows('none'))
+    expect(await host.items('on', 'rows', 's2')).toEqual(shows('all'))
+    expect(ask).toHaveBeenCalledTimes(3)
+  })
+
+  it('are what is set everywhere later, in place of every answer before it', async () => {
+    const answers = [null, { text: 'one' }, { text: 'eins' }, { text: 'other' }]
+    const { host, board, ask } = slots({ answers })
+    const shows = (text: string) => ({ ok: true, items: [{ text }] })
+    const read = (session?: string, locale?: 'zh-CN') =>
+      host.items('on', 'line', session, false, locale)
+    expect(await read('s1')).toEqual({ ok: true, items: [] })
+    expect(await read('s2')).toEqual(shows('one'))
+    expect(await read('s2', 'zh-CN')).toEqual(shows('eins'))
+    expect(await host.items('on', 'rows', 's2')).toEqual(shows('other'))
+    board.set('on', 'line', null, { items: [{ text: 'later' }] })
+    for (const session of [undefined, 's1', 's2', 's3']) {
+      expect(await read(session), session).toEqual(shows('later'))
+      expect(await read(session, 'zh-CN'), session).toEqual(shows('later'))
+    }
+    // Another entry keeps its answer.
+    expect(await host.items('on', 'rows', 's2')).toEqual(shows('other'))
+    expect(ask).toHaveBeenCalledTimes(4)
+  })
+
+  it('stay what was set for one session when another or all are set later', async () => {
+    const { host, board, ask } = slots({ answers: [{ text: 'asked' }, { text: 'two' }] })
+    const shows = (text: string) => ({ ok: true, items: [{ text }] })
+    board.set('on', 'line', 's1', { items: [{ text: 'own' }] })
+    // An answer covers what was set before it, and goes when something is set after it.
+    expect(await host.items('on', 'line', 's1', true)).toEqual(shows('asked'))
+    expect(await host.items('on', 'line', 's2')).toEqual(shows('two'))
+    board.set('on', 'line', 's3', { items: [{ text: 'three' }] })
+    expect(await host.items('on', 'line', 's1')).toEqual(shows('asked'))
+    expect(await host.items('on', 'line', 's2')).toEqual(shows('two'))
+    board.set('on', 'line', null, { items: [{ text: 'all' }] })
+    expect(await host.items('on', 'line', 's1')).toEqual(shows('own'))
+    expect(await host.items('on', 'line', 's2')).toEqual(shows('all'))
+    expect(await host.items('on', 'line', 's3')).toEqual(shows('three'))
+    expect(ask).toHaveBeenCalledTimes(2)
+  })
+
+  it('are answered in each language by itself, and set for all of them', async () => {
+    const { host, board, ask, sent } = slots({ answers: [{ text: 'open' }] })
+    const read = (locale?: 'en' | 'zh-CN') => host.items('on', 'line', 's1', false, locale)
+    await read('zh-CN')
+    expect(sent()).toMatchObject({ locale: 'zh-CN' })
+    // One that says none is told the host's.
+    await read()
+    expect(sent()).toMatchObject({ locale: 'en' })
+    await read('en')
+    await read('zh-CN')
+    expect(ask).toHaveBeenCalledTimes(2)
+    board.set('on', 'line', 's1', { items: [{ text: 'set' }] })
+    const set = { ok: true, items: [{ text: 'set' }] }
+    expect([await read('en'), await read('zh-CN')]).toEqual([set, set])
+    expect(ask).toHaveBeenCalledTimes(2)
   })
 
   it('are none for a script that gives none, and an error for one that answers badly', async () => {
@@ -292,6 +426,32 @@ describe('a file in a plugin’s format', () => {
       { error: 'No' },
     ]) {
       expect(await slots({ answer }).host.export('on', 'file', given)).toMatchObject({ ok: false })
+    }
+  })
+})
+
+describe('the base64 of a file', () => {
+  const given = { of: 'conversation', title: 'Plan', text: 'one' } as const
+
+  it('is taken exactly when the window can decode it', async () => {
+    const decodes = (text: string) => {
+      try {
+        return atob(text) !== undefined
+      } catch {
+        return false
+      }
+    }
+    const texts = ['', 'a', 'ab', 'abc', 'abcd', 'abcde', 'abcdef'].flatMap((text) =>
+      ['', '=', '==', '==='].map((end) => text + end),
+    )
+    expect(texts.filter(decodes)).toEqual(expect.arrayContaining(['ab', 'abc', 'ab==', 'abc=']))
+    for (const base64 of texts) {
+      const made = await slots({ answer: { base64 } }).host.export('on', 'file', given)
+      expect(made, base64).toMatchObject(
+        decodes(base64)
+          ? { ok: true, content: [{ base64 }] }
+          : { ok: false, error: { code: 'invalid' } },
+      )
     }
   })
 })

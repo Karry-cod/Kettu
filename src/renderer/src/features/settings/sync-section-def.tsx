@@ -14,6 +14,7 @@ import { Pill, SettingSwitch } from './controls'
 import type { GroupDef, RowDef, SectionDef } from './model'
 import { SyncDialogsHost } from './sync-dialogs'
 import {
+  SyncActionError,
   SyncAutoTrustHandoffRow,
   SyncBackendRow,
   SyncExecutableGateRow,
@@ -23,6 +24,7 @@ import {
   SyncMasterKeyRow,
   SyncMasterStatusRow,
   SyncOnboardingHeroCard,
+  SyncPausedItemsRow,
   SyncPendingConflictsRow,
   SyncPendingGateRow,
   SyncQuotaRow,
@@ -233,6 +235,7 @@ export function useSyncSection(): SectionDef {
   })
   const hasPendingGate = (state?.pendingApprovals.length ?? 0) > 0
   const hasConflicts = (state?.conflicts.length ?? 0) > 0
+  const hasPausedItems = (state?.pausedItems?.length ?? 0) > 0
   const hasIncomingHandoff =
     state?.handoff?.direction === 'incoming' && state.handoff.status === 'pending'
   const pendingGroup = group('pending', t('sync.pending.group'), {
@@ -279,14 +282,19 @@ export function useSyncSection(): SectionDef {
           } satisfies RowDef,
         ]
       : []),
-    ...(hasConflicts
+    ...(hasConflicts || hasPausedItems
       ? [
           {
             id: 'pending-conflicts',
             setting: 'sync.pending-conflicts',
             group: pendingGroup,
             layout: 'custom' as const,
-            render: () => <SyncPendingConflictsRow />,
+            render: () => (
+              <>
+                <SyncPendingConflictsRow />
+                <SyncPausedItemsRow />
+              </>
+            ),
           } satisfies RowDef,
         ]
       : []),
@@ -306,12 +314,15 @@ export function useSyncSection(): SectionDef {
       setting: item.setting,
       group: coreGroup,
       render: () => (
-        <SettingSwitch
-          label={t(`sync.core.${item.i18nKey}.name`)}
-          checked={state?.coreDomains[item.key] ?? true}
-          disabled={busy === `domain:${item.key}`}
-          onChange={(next) => void setDomainEnabled(item.key, next).catch(() => {})}
-        />
+        <>
+          <SyncActionError target={`domain:${item.key}`} />
+          <SettingSwitch
+            label={t(`sync.core.${item.i18nKey}.name`)}
+            checked={state?.coreDomains[item.key] ?? true}
+            disabled={busy === `domain:${item.key}`}
+            onChange={(next) => void setDomainEnabled(item.key, next).catch(() => {})}
+          />
+        </>
       ),
     })),
     ...OPTIONAL_DOMAIN_LIST.flatMap((item): RowDef[] => {
@@ -320,12 +331,15 @@ export function useSyncSection(): SectionDef {
         setting: item.setting,
         group: optionalGroup,
         render: () => (
-          <SettingSwitch
-            label={t(`sync.optional.${item.i18nKey}.name`)}
-            checked={state?.optionalDomains[item.key] ?? false}
-            disabled={busy === `domain:${item.key}`}
-            onChange={(next) => void setDomainEnabled(item.key, next).catch(() => {})}
-          />
+          <>
+            <SyncActionError target={`domain:${item.key}`} />
+            <SettingSwitch
+              label={t(`sync.optional.${item.i18nKey}.name`)}
+              checked={state?.optionalDomains[item.key] ?? false}
+              disabled={busy === `domain:${item.key}`}
+              onChange={(next) => void setDomainEnabled(item.key, next).catch(() => {})}
+            />
+          </>
         ),
       }
       if (item.key !== 'botPersonas' || !(state?.optionalDomains.botPersonas ?? false)) {
@@ -338,12 +352,15 @@ export function useSyncSection(): SectionDef {
           setting: 'sync.bot-personas-backup-only',
           group: optionalGroup,
           render: () => (
-            <SettingSwitch
-              label={t('sync.optional.botPersonasBackupOnly.name')}
-              checked={state?.botPersonasBackupOnly ?? false}
-              disabled={busy === 'bot-personas-backup-only'}
-              onChange={(next) => void setBotPersonasBackupOnly(next).catch(() => {})}
-            />
+            <>
+              <SyncActionError target="bot-personas-backup-only" />
+              <SettingSwitch
+                label={t('sync.optional.botPersonasBackupOnly.name')}
+                checked={state?.botPersonasBackupOnly ?? false}
+                disabled={busy === 'bot-personas-backup-only'}
+                onChange={(next) => void setBotPersonasBackupOnly(next).catch(() => {})}
+              />
+            </>
           ),
         },
       ]

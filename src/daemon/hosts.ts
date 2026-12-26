@@ -317,6 +317,8 @@ export interface HostsOptions {
   pushUrl: string
   /** Whether the daemon is signed in to a Kettu account now. */
   signedIn(): boolean
+  /** Why no Kettu account can be used here, null when one can. */
+  accountProblem?: string | null
   /** The id of the Kettu account the daemon is signed in to now, null for none. */
   accountId?(): string | null
   /** The system's name for this computer, which devices show unless the owner names it. */
@@ -554,6 +556,7 @@ export class Hosts {
       stoppedType: 'host:stopped',
       renewingType: 'host:renewing',
       slowStartType: 'host:slow-start',
+      progressType: 'host:startup-progress',
       stuckType: 'host:stuck',
       onReady: () => {
         if (this.logLevel) this.agent.post({ type: 'host:log-level', ...this.logLevel })
@@ -959,6 +962,7 @@ export class Hosts {
       // The daemon has no switch for Kettu's services.
       cloud: true,
       signedIn: this.options.signedIn(),
+      accountProblem: this.options.accountProblem ?? null,
       relays: this.remoteStatus?.relays ?? [],
       ...(this.remoteStatus?.officialRelays
         ? { officialRelays: this.remoteStatus.officialRelays }
@@ -1495,9 +1499,41 @@ export class Hosts {
     return this.agent.state === 'ready'
   }
 
+  /** Waits up to `timeoutMs` for an already starting or restarting agent host to become ready. */
+  private waitForAgentReady(timeoutMs: number): Promise<boolean> {
+    if (this.agent.state === 'ready') return Promise.resolve(true)
+    if (timeoutMs <= 0 || (this.agent.state !== 'starting' && this.agent.state !== 'waiting')) {
+      return Promise.resolve(false)
+    }
+    return new Promise((resolve) => {
+      let settled = false
+      const finish = (ready: boolean): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(ready)
+      }
+      const timer = setTimeout(() => finish(false), timeoutMs)
+      this.agent.ready().then(
+        () => finish(this.agent.state === 'ready'),
+        () => finish(false),
+      )
+    })
+  }
+
   /** 向 agent-host 请求对外开放 Kettu MCP 的最新实时状态（可选同步轮换本地 HTTP 令牌）。 */
-  externalMcpStatus(rotateToken = false, timeoutMs = 10_000): Promise<ExternalMcpStatus | null> {
-    if (this.agent.state !== 'ready') return Promise.resolve(null)
+  async externalMcpStatus(
+    rotateToken = false,
+    timeoutMs = 10_000,
+    retry = false,
+    waitForReadyMs = 0,
+  ): Promise<ExternalMcpStatus | null> {
+    if (this.agent.state !== 'ready') {
+      if (waitForReadyMs <= 0 || !(await this.waitForAgentReady(waitForReadyMs))) {
+        return null
+      }
+      if (!this.agentReady()) return null
+    }
     const requestId = this.nextExternalMcp++
     return new Promise((resolve) => {
       const done = (status: ExternalMcpStatus | null): void => {
@@ -1512,6 +1548,7 @@ export class Hosts {
           type: 'host:external-mcp-status-request',
           requestId,
           ...(rotateToken ? { rotateToken: true } : {}),
+          ...(retry ? { retry: true } : {}),
         })
       ) {
         done(null)

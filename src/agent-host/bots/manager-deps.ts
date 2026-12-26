@@ -23,6 +23,7 @@ import type {
   BotWorkSessionState,
   BotWorkVisibility,
 } from '@shared/bots'
+import type { BotToolFields, BotToolItem } from '@shared/bot-tools'
 import type { ModeRank } from '@shared/permission-modes'
 import type { ComputerApp, ComputerSetupStep } from '@shared/computer-use'
 import type { MediaFile, MediaGrant } from '@shared/media'
@@ -42,10 +43,12 @@ import type {
   FromDevice,
   FromSession,
   SlashCommand,
+  ThreadState,
   ToolEntry,
   UserContent,
 } from '@shared/thread'
 import type { RenderedTurn } from '../carried-context'
+import type { Exec } from '../git/exec'
 import type { BotWorkActivitySnapshot } from '../sessions/thread-activity'
 import type { BotWorkPermissionSnapshot } from '../sessions/deps'
 import type { LeavingBotChats, MovedBotChats } from '../sessions/moved-bot-chats'
@@ -59,6 +62,7 @@ import type {
 import type { TurnOrigin } from '../turn-origin'
 import type { ChatTurn } from './channel-chats'
 import type { BotWorkChange } from './delivery'
+import type { ExternalAccounts } from '../external/accounts'
 import type { BotRecordStore } from './records/calls'
 
 /** Narrow interface over local SessionManager for clean unit testing. */
@@ -149,6 +153,10 @@ export interface BotSessionBridge {
   sessionTitle?(sessionId: string): string | null
   /** 同步重命名本地会话标题。 */
   renameSession?(sessionId: string, title: string | null): void
+  /** Gives an open session its agent, so that it takes in what its conversation gained. */
+  attach?(sessionId: string): Promise<void>
+  /** The session the agent knows by `id`; null when there is none. */
+  sessionOfAgent?(agentId: AgentId, id: string): string | null
   /** Creates a local Bot work session (optionally in a git worktree). */
   createWorkSession(params: {
     projectPath: string
@@ -181,6 +189,10 @@ export interface BotSessionBridge {
     worktree?: boolean
     baseBranch?: string | null
   }>
+  /** Work was asked for in `sessionId`, whose desktop app its session opens pages in. */
+  workAsked?(requestId: string, sessionId: string): void
+  /** A Bot's own skills and servers, or its switch, changed: its open sessions take the new set. */
+  botToolsChanged?(): void
   /** Sends user or Kettu system content to a local session. */
   sendMessage(
     sessionId: string,
@@ -204,6 +216,11 @@ export interface BotSessionBridge {
   readLatestReply(sessionId: string): Promise<string | null>
   /** What started a chat session's latest turn and its reply, read before the next turn starts. */
   chatTurn?(sessionId: string): ChatTurn | null
+  /** The thread of an open session as it stands; null for one that is closed. */
+  openThread?(sessionId: string): ThreadState | null
+  /** The agent of a session and its name, for what the session hands to a Bot. */
+  sessionAgent?(sessionId: string): AgentId | null
+  sessionAgentName?(sessionId: string): string | null
   /** Whether the agent gave nothing in a local session's latest ended turn. */
   endedEmpty?(sessionId: string): Promise<boolean>
   /**
@@ -303,6 +320,8 @@ export interface BotSessionBridge {
   isWorkSessionActive?(sessionId: string): boolean
   /** Whether a local work session or any descendant currently has running background/scheduled work or waiting cards. */
   hasRunningWork?(sessionId: string): boolean
+  /** Why a session still needs the files of the Bot's space, which is at `folders`; null for none. */
+  spaceHold?(botId: string, folders: readonly string[]): string | null
   /**
    * Lets go of a deleted Bot's local sessions: removes its chats and its work in `spaceDir`, and
    * turns its work sessions in projects into the user's own; returns the removed ids.
@@ -439,6 +458,11 @@ export interface BotSessionBridge {
   worktreeState?(sessionId: string): 'active' | 'removed' | 'none' | null
   /** Read-only check for whether a local work session's worktree is cleanly merged. */
   isBotWorktreeMerged?(sessionId: string): Promise<boolean>
+  /** Non-destructively marks a local worktree gone when already deleted externally and settled. */
+  recheckExternallyRemovedBotWorktree?(
+    sessionId: string,
+    options?: { workEndedAt?: number; beforeInspect?: () => Promise<void> },
+  ): Promise<'gone' | 'kept'>
   /** Removes a local work session's worktree once merged, or when the user discarded it. */
   removeBotWorktree?(
     sessionId: string,
@@ -499,12 +523,16 @@ export interface BotWebhookDeps {
 }
 
 export interface BotManagerDeps {
+  /** The accounts external Bots stand for; without them there are no such Bots. */
+  external?: ExternalAccounts
   /** Whether no work may start now, as while a project's folder is changed; it then queues. */
   runsHeld?(): boolean
   userDataPath: string
   /** The Bots' database in the thread worker; one in this process when absent. */
   records?: BotRecordStore
   platform: Platform
+  /** Runs git, to check the repositories in a Bot's temporary folder; they all stay without it. */
+  git?: Exec
   /** Optional home directory override for extra-folder safety checks (defaults to os.homedir()). */
   homeDir?: string
   hostName(): string
@@ -575,6 +603,10 @@ export interface BotManagerDeps {
   memoryDir?(botId: string): string
   /** Turns off the Routines that name a deleted or moved Bot; they stay until the user picks another. */
   disableRoutines?(botId: string): Promise<void>
+  /** A Bot was given these: those switched off come on, for the Bots that have them alone. */
+  toolsGiven?(items: readonly BotToolItem[]): Promise<void>
+  /** A Bot let go of these: those nobody else has leave the computer. */
+  releaseTools?(items: readonly BotToolItem[], others: readonly BotToolFields[]): Promise<void>
   /** Resolves a Routine's current completion report policy, or null when it does not exist. */
   routineReportPolicy?(routineId: string): RoutineReportPolicy | null
   /** Shows a system notification about a Bot's work, opening its main conversation. */
@@ -636,8 +668,10 @@ export interface BotHandoffParams {
   mode?: string
   /** The user's own @handle, which goes to the main chat; an agent's hand-off is a job of its own. */
   byUser?: boolean
-  /** The owner said yes to the card of an agent's hand-off of work that may only read. */
+  /** The owner said yes to the card of an agent's hand-off. */
   allowedByOwner?: true
+  /** The owner said yes for good to this Bot's jobs for an external Bot. */
+  allowedAlways?: true
 }
 
 export interface BotHandoffStarted {

@@ -77,6 +77,26 @@ export function newTurnScope(): TurnScope {
   }
 }
 
+/** A shallow copy of `scope` for plugin preflights whose output may never apply to the live turn. */
+export function cloneTurnScope(scope: TurnScope): TurnScope {
+  return {
+    planId: scope.planId,
+    thoughts: new Map(scope.thoughts),
+    thoughtStarts: new Map(scope.thoughtStarts),
+    messages: new Map(scope.messages),
+    tools: new Map(scope.tools),
+    compactions: new Map(scope.compactions),
+    sessionMessages: new Map(scope.sessionMessages),
+    plans: new Map(scope.plans),
+    claimed: new Set(scope.claimed),
+  }
+}
+
+/** A mapper context with a detached copy of `ctx.scope` so discarded previews cannot mutate live state. */
+export function previewContext(ctx: MapperContext): MapperContext {
+  return { ...ctx, scope: cloneTurnScope(ctx.scope) }
+}
+
 export interface MapperContext {
   readonly thread: ThreadState
   /** True while `session/load` replays history into the thread. */
@@ -124,6 +144,9 @@ export type MapperEffect =
       title?: string | null
       description?: string | null
       canCancel?: boolean
+      /** The model it runs on and the effort it runs at, when the agent tells. */
+      model?: string
+      effort?: string
       state?: SubagentState
       /** A worktree the agent made for the subagent itself, which Kettu only shows. */
       worktree?: AgentWorktree
@@ -190,11 +213,14 @@ export type MapperEffect =
   | { kind: 'agentTurn'; phase: 'ended'; result: PromptResult }
   | { kind: 'agentTurn'; phase: 'failed'; error: unknown }
   // The agent goes on by itself after it gave its reply, which may be within one run of its:
-  // because background work ended, or for something else that spoke to it.
-  | { kind: 'roundResumed'; background: boolean }
+  // because background work ended, for something else that spoke to it, or without saying why
+  // (when omitted, RoundBreaks infers whether background work ended during the turn).
+  | { kind: 'roundResumed'; background?: boolean }
   // The session's own thread sent a request to its model, which renews its prompt cache, with what
   // it read from and wrote to that cache when the agent says.
   | { kind: 'request'; cache?: RequestCache }
+  // A subagent got a response, whose effort and speed only the agent's own record of it tells.
+  | { kind: 'subagentRequest' }
   // A write to an artifact whose arguments stream: `json` is all of them that arrived so far.
   // `failed` when the call was refused or failed.
   | {
@@ -278,10 +304,10 @@ export function repeatsFirstMessage(title: string, message: string | null): bool
 
 /**
  * One Kettu internal preamble block sent ahead of a prompt (guide, memory index, role, workspace,
- * Bot main context, or mid-message Bot mention guidance) and any blank lines the host added after it.
+ * Bot main context, a plan or MCP note, a reminder of the tools, or mid-message Bot mention guidance) and any blank lines the host added after it.
  */
 const AHEAD_BLOCK =
-  /^\s*<(?:kettu-guide>[\s\S]*?<\/kettu-guide>|diagram-note>[\s\S]*?<\/diagram-note>|kettu-memory>[\s\S]*?<\/kettu-memory>|kettu-bot-memory(?:\s+[^<>]*)?>[\s\S]*?<\/kettu-bot-memory>|kettu-role(?:\s+[^<>]*)?>[\s\S]*?<\/kettu-role>|kettu-workspace>[\s\S]*?<\/kettu-workspace>|kettu-bot-context>[\s\S]*?<\/kettu-bot-context>|kettu-bot-mention>[\s\S]*?<\/kettu-bot-mention>)(?:[ \t]*\r?\n)*/
+  /^\s*<(?:kettu-guide>[\s\S]*?<\/kettu-guide>|diagram-note>[\s\S]*?<\/diagram-note>|kettu-memory>[\s\S]*?<\/kettu-memory>|kettu-bot-memory(?:\s+[^<>]*)?>[\s\S]*?<\/kettu-bot-memory>|kettu-role(?:\s+[^<>]*)?>[\s\S]*?<\/kettu-role>|kettu-workspace>[\s\S]*?<\/kettu-workspace>|kettu-bot-context>[\s\S]*?<\/kettu-bot-context>|kettu-bot-mention>[\s\S]*?<\/kettu-bot-mention>|kettu-plan>[\s\S]*?<\/kettu-plan>|kettu-mcp>[\s\S]*?<\/kettu-mcp>|kettu-tools>[\s\S]*?<\/kettu-tools>)(?:[ \t]*\r?\n)*/
 
 /** A replayed user message's text without any internal Kettu preamble blocks sent ahead of it. */
 export function withoutAhead(text: string): string {
@@ -296,8 +322,13 @@ export function withoutAhead(text: string): string {
   return rest
 }
 
+/** Whether a message holds only what Kettu told the agent, so it is none of the user's. */
+export function isAheadOnly(text: string): boolean {
+  return text !== '' && withoutAhead(text) === ''
+}
+
 const AHEAD_TAG =
-  /^\s*(?:<diagram-note>|<kettu-(?:guide|memory|workspace|bot-context|bot-mention)>|<kettu-(?:bot-memory|role)(?:[\s>]|$))/
+  /^\s*(?:<diagram-note>|<kettu-(?:guide|memory|workspace|bot-context|bot-mention|plan|tools)>|<kettu-(?:bot-memory|role)(?:[\s>]|$))/
 
 /**
  * A title an agent made from the first prompt, without what Kettu sent ahead of it. Empty when
@@ -576,7 +607,8 @@ export function closeThoughts(ctx: MapperContext, out: MapperOutput, except?: st
   for (const [id, startedAt] of ctx.scope.thoughts) {
     if (id === except) continue
     ctx.scope.thoughts.delete(id)
-    if (ctx.thread.byId[id]) {
+    const entry = ctx.thread.byId[id]
+    if (entry?.kind === 'thought' && entry.streaming) {
       out.patches.push({
         op: 'entry.update',
         id,
@@ -1001,9 +1033,61 @@ export function allowedLimit(limit: PlanLimit): PlanLimit {
   return { ...uncovered(limit), state: 'ok' }
 }
 
+const SAME_WINDOW_TOLERANCE_MS = 60_000
+
+const readLimitsResponseAt = new WeakMap<readonly PlanLimit[], number>()
+
+/**
+ * Tags a `readLimits()` result array with the epoch ms of the API response that populated it
+ * (host-internal only; never serialized onto wire `PlanLimit` objects).
+ */
+export function withLimitsResponseAt(limits: PlanLimit[], at: number | null): PlanLimit[] {
+  if (typeof at === 'number' && Number.isFinite(at)) readLimitsResponseAt.set(limits, at)
+  return limits
+}
+
+/** Reads the internal API response timestamp attached by `withLimitsResponseAt`, if any. */
+export function limitsResponseAt(limits: readonly PlanLimit[]): number | null {
+  return readLimitsResponseAt.get(limits) ?? null
+}
+
+/** Options controlling how polled limit reads merge over previously known windows. */
+export interface MergeReadLimitOptions {
+  /**
+   * Within the same active reset window, prevent a stale lower polled reading from regressing a
+   * higher live reading (e.g. Claude Code's cached in-memory `get_usage` after a newer
+   * `rate_limit_event`).
+   */
+  monotonic?: boolean
+  /**
+   * Epoch ms of the API response that produced this polled reading, when known. Readings strictly
+   * older than `before.observedAt` cannot regress a higher reading in the same active window;
+   * readings at or after `before.observedAt` are adopted even when lower (e.g. after an upgrade).
+   */
+  responseAt?: number | null
+}
+
+function differentWindow(before: PlanLimit, read: PlanLimit): boolean {
+  return (
+    before.resetsAt !== null &&
+    read.resetsAt !== null &&
+    Math.abs(before.resetsAt - read.resetsAt) >= SAME_WINDOW_TOLERANCE_MS
+  )
+}
+
+function sameActiveWindow(before: PlanLimit, read: PlanLimit, now: number): boolean {
+  return (
+    before.resetsAt !== null &&
+    read.resetsAt !== null &&
+    before.resetsAt > now &&
+    read.resetsAt > now &&
+    Math.abs(before.resetsAt - read.resetsAt) < SAME_WINDOW_TOLERANCE_MS
+  )
+}
+
 function readOver(before: PlanLimit | undefined, read: PlanLimit, now: number): PlanLimit {
   if (read.state !== 'ok' || !before || before.state === 'ok') return read
-  if ((before.resetsAt ?? 0) <= now) return read
+  if ((before.resetsAt ?? 0) <= now || differentWindow(before, read)) return read
   if (before.state === 'reached' && read.usedPercent !== null) return read
   return { ...read, state: before.state }
 }
@@ -1017,9 +1101,31 @@ export function mergeReadLimit(
   before: PlanLimit | undefined,
   read: PlanLimit,
   now: number,
+  options?: MergeReadLimitOptions,
 ): PlanLimit {
+  if (
+    options?.monotonic &&
+    before &&
+    before.usedPercent !== null &&
+    sameActiveWindow(before, read, now) &&
+    (read.usedPercent === null || read.usedPercent < before.usedPercent)
+  ) {
+    const hasResponseAt =
+      typeof options.responseAt === 'number' && Number.isFinite(options.responseAt)
+    const staleReading = hasResponseAt
+      ? options.responseAt! < before.observedAt
+      : !(before.state === 'reached' && read.usedPercent !== null)
+    if (staleReading) return before
+  }
   const merged = readOver(before, read, now)
-  if (!before?.extraUsage || merged.state !== 'reached' || !stillOn(before, now)) return merged
+  if (
+    !before?.extraUsage ||
+    merged.state !== 'reached' ||
+    !stillOn(before, now) ||
+    differentWindow(before, read)
+  ) {
+    return merged
+  }
   return { ...merged, extraUsage: true }
 }
 
@@ -1034,14 +1140,20 @@ export function mergeReadLimits(
   known: readonly PlanLimit[],
   read: readonly PlanLimit[],
   now: number,
+  options?: MergeReadLimitOptions,
 ): PlanLimit[] {
   if (read.length === 0) return [...known]
+  const resolvedOptions =
+    options?.monotonic && options.responseAt === undefined
+      ? { ...options, responseAt: limitsResponseAt(read) }
+      : options
   const listed = new Set(read.map((limit) => limit.window))
   const merged = read.map((limit) =>
     mergeReadLimit(
       known.find((before) => before.window === limit.window),
       limit,
       now,
+      resolvedOptions,
     ),
   )
   const inUse = merged.some((limit) => limit.extraUsage)

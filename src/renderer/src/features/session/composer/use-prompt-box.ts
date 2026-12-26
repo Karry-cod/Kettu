@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ReactNode,
 } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ATTACHMENT_LIMIT } from '@shared/attachments'
@@ -61,7 +62,7 @@ import {
 } from './delegation'
 import {
   attachBrowserPage,
-  attachFiles,
+  attachDroppedFiles,
   attachImages,
   attachPastedFiles,
   attachPastedText,
@@ -72,7 +73,7 @@ import {
   pasteAsText,
   pickAttachments,
 } from './attachments'
-import { showsDraft, watchDraftSend } from './draft-send'
+import { pendingSendStateOf, showsDraft, watchDraftSend, type PendingSendState } from './draft-send'
 import {
   clearDraft,
   flushDraft,
@@ -184,6 +185,28 @@ export function useBoxText<T>(
 }
 
 /**
+ * Draws what depends on the box's text. A composer reads the text through this where it is used:
+ * between an empty box and its first character only these small parts render, not the composer.
+ */
+export function BoxReads<T>({
+  box,
+  read,
+  children,
+}: {
+  box: { source: BoxText }
+  read: (text: string) => T
+  children: (value: T) => ReactNode
+}): ReactNode {
+  return children(useBoxText(box, read))
+}
+
+/** A box's text, and whether the box holds something to stash with it. */
+export interface StashDraft {
+  source: BoxText
+  holds: (text: string) => boolean
+}
+
+/**
  * Whether a `focus-composer` event targets this composer: explicit `paneId` matches that pane
  * even before its focused state flushes; explicit `sessionId` matches that session; otherwise only
  * the focused pane's composer responds.
@@ -260,8 +283,17 @@ export function usePromptBox({
     return new BoxText(readDraft(draft))
   })
   const unsureText = t('prompt.sendUnsure')
+  const unconfirmedText = t('prompt.sendUnconfirmed')
+  const pendingSendError = useCallback(
+    (state: PendingSendState) =>
+      state === 'checking' ? unsureText : state === 'unconfirmed' ? unconfirmedText : null,
+    [unsureText, unconfirmedText],
+  )
+  const [pendingSendState, setPendingSendState] = useState<PendingSendState>(() =>
+    pendingSendStateOf(draft),
+  )
   const [error, setError] = useState<string | null>(() =>
-    readPendingSend(draft)?.unsure ? unsureText : null,
+    pendingSendError(pendingSendStateOf(draft)),
   )
   // Each Mod+Shift+A for this composer asks the plus menu to open once more.
   const [addRequest, setAddRequest] = useState(0)
@@ -305,7 +337,8 @@ export function usePromptBox({
   const activeDraft = useRef(draft)
   useEffect(() => {
     if (activeDraft.current === draft) return
-    flushDraft(activeDraft.current)
+    const previous = activeDraft.current
+    flushDraft(previous)
     activeDraft.current = draft
     hydrateDraftMentions(draft)
     hydrateDraftQuotes(draft)
@@ -317,10 +350,12 @@ export function usePromptBox({
     closeHistory()
     const next = readDraft(draft)
     const current = editor.current?.text() ?? source.text
-    // 同输入框切换发送目标并原地迁移草稿时，文本已一致则保留编辑器选区与撤销栈，避免闪烁。
-    if (next !== current) {
+    // A draft carried along to the new target left the old one, so the box goes on with its caret
+    // and undo history. Any other draft starts anew, even one with the same text.
+    const carried = next === current && readDraft(previous) !== current
+    if (!carried) {
       source.set(next, null)
-      editor.current?.setText(next)
+      editor.current?.openDraft(next)
     } else if (source.text !== next) {
       source.set(next, source.caret)
     }
@@ -328,8 +363,10 @@ export function usePromptBox({
     setDelegatePickerOpen(false)
     setRemoteFolderPickerOpen(false)
     setRemoteFilePickerOpen(false)
-    setError(readPendingSend(draft)?.unsure ? unsureText : null)
-  }, [draft, source, closeHistory, unsureText])
+    const nextPendingState = pendingSendStateOf(draft)
+    setPendingSendState(nextPendingState)
+    setError(pendingSendError(nextPendingState))
+  }, [draft, source, closeHistory, pendingSendError])
   useEffect(() => showsDraft(draft, () => editor.current?.text() ?? source.text), [draft, source])
   // A send that got no answer, from before the app restarted or the session was left, too.
   useEffect(() => watchDraftSend(draft, hostId), [draft, hostId])
@@ -407,7 +444,7 @@ export function usePromptBox({
       setError(t('common:errors.hostOffline'))
       return
     }
-    if (isWeb && useWebHostStore.getState().info?.fileAttachments === false) {
+    if (hostId === null && isWeb && useWebHostStore.getState().info?.fileAttachments === false) {
       const label = useWebHostStore.getState().host?.name?.trim()
       setError(
         label
@@ -497,8 +534,13 @@ export function usePromptBox({
         return
       }
       onActivity?.()
-      attachFiles(draft, event.files, hostId).then(limitError, (e: unknown) =>
-        setError(errorMessage(e)),
+      const items = event.items ?? event.files.map((file) => ({ file, folder: false }))
+      attachDroppedFiles(draft, items, hostId).then(
+        ({ left, rejectedFolders }) => {
+          if (rejectedFolders > 0) setError(t('attachments.folderWeb'))
+          else limitError(left)
+        },
+        (e: unknown) => setError(errorMessage(e)),
       )
     }
   })
@@ -695,7 +737,15 @@ export function usePromptBox({
           if (event.focus) editor.current?.focus()
         }
         if (event.kind === 'send-arrived' && event.draft === draft) {
+          setPendingSendState(null)
           setError(null)
+        }
+        if (event.kind === 'send-state' && event.draft === draft) {
+          setPendingSendState(event.state)
+          setError((prev) => {
+            if (event.state !== null) return pendingSendError(event.state)
+            return prev === unsureText || prev === unconfirmedText ? null : prev
+          })
         }
         if (
           event.kind === 'insert-into-composer' &&
@@ -752,6 +802,9 @@ export function usePromptBox({
       insertSessionMentions,
       addCommand,
       addMention,
+      pendingSendError,
+      unsureText,
+      unconfirmedText,
     ],
   )
 
@@ -802,6 +855,7 @@ export function usePromptBox({
     setDraftBrowserAnnotations(draft, [])
     setDraftDelegateTarget(draft, null)
     clearDraft(draft)
+    setPendingSendState(null)
     setError(null)
     return {
       prompt,
@@ -988,6 +1042,7 @@ export function usePromptBox({
       openRemoteFilePicker,
       error,
       setError,
+      pendingSendState,
       update,
       take,
       restore,
@@ -1037,6 +1092,7 @@ export function usePromptBox({
       remoteFilePickerMounted,
       openRemoteFilePicker,
       error,
+      pendingSendState,
       update,
       take,
       restore,

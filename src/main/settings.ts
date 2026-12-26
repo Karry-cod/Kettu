@@ -1,6 +1,11 @@
 import { randomInt } from 'node:crypto'
 import { join } from 'node:path'
-import { FIGMA_LOCAL_MCP_URL, FIGMA_MCP_ID, FIGMA_REMOTE_MCP_URL } from '@shared/marketplace'
+import {
+  FIGMA_LOCAL_MCP_URL,
+  FIGMA_MCP_ID,
+  FIGMA_REMOTE_MCP_URL,
+  type MarketServer,
+} from '@shared/marketplace'
 import type {
   AddedAgent,
   OwnRelayConfig,
@@ -16,13 +21,16 @@ import type { Platform } from '@shared/platform'
 import { newMoves, type ProjectFolderMove } from '@shared/project-move'
 import { marketplaceAfter } from '../agent-host/project-move/settings'
 import { parseSessionsFile, parseRoutinesFile } from '../agent-host/storage'
+import { withFileLock } from './atomic-write'
 import {
   JsonFileWriter,
   quarantineFile,
   readJsonFile,
+  writeFileAtomic,
   type JsonFileFlushOptions,
 } from './json-file'
 import { createLogger } from './log'
+import { noteUnread } from './unread-files'
 import {
   directListenFile,
   directListenPath,
@@ -33,6 +41,7 @@ import {
   changedSections,
   mergeSettings,
   parseSettingsFile,
+  SettingsError,
   SETTINGS_VERSION,
   type SettingsSection,
   validateSettingsPatch,
@@ -65,6 +74,43 @@ function randomDirectPort(): number {
 }
 
 export type SettingsListener = (settings: SettingsFile, changed: Set<SettingsSection>) => void
+
+export type SettingsFileInspection =
+  | { kind: 'missing'; settings: SettingsFile }
+  | { kind: 'ok'; settings: SettingsFile }
+  | { kind: 'newer-version'; settings: SettingsFile; problems: string[] }
+  | { kind: 'invalid'; settings: SettingsFile; problems: string[] }
+  | { kind: 'corrupt'; settings: SettingsFile; reason: string }
+  | { kind: 'failed'; settings: SettingsFile; reason: string }
+
+/**
+ * Reads and validates `settings.json` without modifying, clearing, or quarantining the file.
+ * Shared by read-only CLI inspection and locked on-disk updates.
+ */
+export async function inspectSettingsFile(userDataPath: string): Promise<SettingsFileInspection> {
+  const filePath = join(userDataPath, 'settings.json')
+  const read = await readJsonFile(filePath)
+  if (read.kind === 'missing') {
+    return {
+      kind: 'missing',
+      settings: parseSettingsFile({ version: SETTINGS_VERSION }).settings,
+    }
+  }
+  if (read.kind === 'failed') {
+    return { kind: 'failed', settings: parseSettingsFile(null).settings, reason: read.reason }
+  }
+  if (read.kind === 'unreadable') {
+    return { kind: 'corrupt', settings: parseSettingsFile(null).settings, reason: read.reason }
+  }
+  const parsed = parseSettingsFile(read.value)
+  if (parsed.readOnly) {
+    return { kind: 'newer-version', settings: parsed.settings, problems: parsed.problems }
+  }
+  if (parsed.problems.length > 0) {
+    return { kind: 'invalid', settings: parsed.settings, problems: parsed.problems }
+  }
+  return { kind: 'ok', settings: parsed.settings }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -146,20 +192,23 @@ async function migrateAgentRegistration(
 /** Owns settings.json: read once at startup, validated on every change, written atomically. */
 export class SettingsStore {
   private readonly listeners = new Set<SettingsListener>()
-  private readonly listenWriter: JsonFileWriter | null
+  private listenWriter: JsonFileWriter | null
+  private retrying: Promise<boolean> | null = null
 
   private constructor(
     private current: SettingsFile,
-    private readonly writer: JsonFileWriter | null,
+    /** Null while nothing is saved: a newer version wrote the file, or it could not be read. */
+    private writer: JsonFileWriter | null,
     readonly dataPath: string,
     /** What direct-listen.json holds; undefined while there is no such file. */
     private savedListen: DirectListen | undefined,
+    private readOnlyFile = false,
   ) {
     this.listenWriter = writer && new JsonFileWriter(directListenPath(dataPath), log)
     this.saveListen()
   }
 
-  static async load(userDataPath: string): Promise<SettingsStore> {
+  static async load(userDataPath: string, options?: { locked?: boolean }): Promise<SettingsStore> {
     const path = join(userDataPath, 'settings.json')
     const read = await readJsonFile(path)
     const savedListen = await readDirectListen(userDataPath)
@@ -172,6 +221,7 @@ export class SettingsStore {
       read.kind === 'ok'
         ? parseSettingsFile(read.value)
         : { ...parseSettingsFile(null), problems: [read.reason], readOnly: false }
+    if (read.kind === 'failed') loaded.settings.unread = true
     if (savedListen !== undefined && !(read.kind === 'ok' && saysWhereToListen(read.value))) {
       loaded.settings.remote.direct.listen = savedListen
       if (savedListen) log.warn('Kept where direct connections may listen from its own copy')
@@ -184,6 +234,15 @@ export class SettingsStore {
     // Likewise a file from before the onboarding belongs to someone who already uses Kettu.
     if (!(read.kind === 'ok' && isRecord(read.value) && 'onboarding' in read.value)) {
       loaded.settings.onboarding = { done: true, step: 'welcome' }
+    }
+    // Quitting before finishing onboarding leaves no mode chosen on the next launch, so any
+    // step past the mode choice resets back to `choose`.
+    const resetUnfinishedOnboarding =
+      !loaded.settings.onboarding.done &&
+      (loaded.settings.onboarding.step === 'sign-in' ||
+        loaded.settings.onboarding.step === 'agents')
+    if (resetUnfinishedOnboarding) {
+      loaded.settings.onboarding = { done: false, step: 'choose' }
     }
     // Direct connections now come on with remote access, so the same network is not routed through
     // the relay. Off was the old default, so a file from before turns them on once, whether remote
@@ -219,7 +278,7 @@ export class SettingsStore {
     const settings = withDirectPort(loaded.settings, randomDirectPort)
     if (loaded.readOnly) {
       log.warn('settings.json comes from a newer version; changes this run are not saved')
-      return new SettingsStore(settings, null, userDataPath, savedListen)
+      return new SettingsStore(settings, null, userDataPath, savedListen, true)
     }
     const savedMarker =
       read.kind === 'ok' && isRecord(read.value) ? read.value.agentRegistrationVersion : undefined
@@ -296,6 +355,15 @@ export class SettingsStore {
         rawAppearance.textSize !== settings.appearance.textSize) ||
         (rawAppearance.codeSize !== undefined &&
           rawAppearance.codeSize !== settings.appearance.codeSize))
+    if (read.kind === 'failed') {
+      log.error(
+        `Could not read ${path}: ${read.reason}; it stays as it is, and Kettu runs with the ` +
+          'default settings and saves no change of them until it reads',
+      )
+      const store = new SettingsStore(settings, null, userDataPath, savedListen)
+      noteUnread(path, () => store.retry())
+      return store
+    }
     const store = new SettingsStore(settings, writer(), userDataPath, savedListen)
     if (loaded.problems.length > 0) {
       log.warn(`settings.json is invalid: ${loaded.problems.join('; ')}`)
@@ -316,7 +384,8 @@ export class SettingsStore {
       needsStartedSessionsMigration ||
       migratedFigmaMcp ||
       clearedRetiredDefault ||
-      migratedSizes
+      migratedSizes ||
+      resetUnfinishedOnboarding
     ) {
       store.save()
     }
@@ -330,12 +399,113 @@ export class SettingsStore {
     return store
 
     function writer(): JsonFileWriter {
-      return new JsonFileWriter(path, log)
+      const write = options?.locked
+        ? writeFileAtomic
+        : (filePath: string, data: string) =>
+            withFileLock(filePath, () => writeFileAtomic(filePath, data))
+      return new JsonFileWriter(path, log, 500, 5_000, write)
     }
+  }
+
+  /**
+   * Applies a validated settings patch directly to `settings.json` on disk under a cross-process
+   * file lock so concurrent CLI or host processes never lose each other's changes.
+   *
+   * Refuses without modifying, clearing, or quarantining `settings.json` when the file is
+   * unreadable, corrupt, invalid, or written by a newer version of Kettu.
+   */
+  static async updateOnDisk(userDataPath: string, patch: unknown): Promise<SettingsFile> {
+    validateSettingsPatch(patch)
+    const filePath = join(userDataPath, 'settings.json')
+    return withFileLock(filePath, async () => {
+      const inspected = await inspectSettingsFile(userDataPath)
+      if (inspected.kind === 'failed') {
+        throw new SettingsError(
+          `Could not read settings.json (${inspected.reason}); changes were not saved.`,
+        )
+      }
+      if (inspected.kind === 'corrupt') {
+        throw new SettingsError(
+          `settings.json is corrupt (${inspected.reason}); changes were not saved.`,
+        )
+      }
+      if (inspected.kind === 'newer-version') {
+        throw new SettingsError(
+          'settings.json comes from a newer version of Kettu; changes were not saved.',
+        )
+      }
+      if (inspected.kind === 'invalid') {
+        throw new SettingsError(
+          `settings.json is invalid (${inspected.problems.join('; ')}); changes were not saved.`,
+        )
+      }
+      const store = await SettingsStore.load(userDataPath, { locked: true })
+      if (store.cannotSaveReason) throw new SettingsError(store.cannotSaveReason)
+      store.update(patch)
+      await store.flush()
+      return store.get()
+    })
   }
 
   get(): SettingsFile {
     return this.current
+  }
+
+  /** Whether these are stand-ins, as settings.json is there but could not be read. */
+  get unread(): boolean {
+    return this.current.unread === true
+  }
+
+  /** Whether settings.json came from a newer version of Kettu and must not be overwritten. */
+  get readOnly(): boolean {
+    return this.readOnlyFile
+  }
+
+  /** Why changes in this store cannot be saved to settings.json, or null when writes are active. */
+  get cannotSaveReason(): string | null {
+    if (this.unread) return 'Could not read settings.json; changes were not saved.'
+    if (this.readOnlyFile) {
+      return 'settings.json comes from a newer version of Kettu; changes were not saved.'
+    }
+    if (!this.writer) return 'settings.json cannot be written; changes were not saved.'
+    return null
+  }
+
+  /**
+   * The installed MCP servers, or null while the settings are stand-ins: what is kept for a server
+   * must not go because they do not name it.
+   */
+  marketServers(): readonly MarketServer[] | null {
+    return this.unread ? null : this.current.marketplace.mcp
+  }
+
+  /**
+   * Reads settings.json again after it could not be read. Once it does, its settings replace the
+   * stand-ins, with what was changed of them, and changes are saved again.
+   */
+  retry(): Promise<boolean> {
+    if (!this.unread) return Promise.resolve(true)
+    this.retrying ??= SettingsStore.load(this.dataPath)
+      .then((read) => {
+        if (read.unread) return false
+        const before = this.current
+        this.current = read.current
+        this.writer = read.writer
+        this.listenWriter = read.listenWriter
+        this.savedListen = read.savedListen
+        this.readOnlyFile = read.readOnlyFile
+        log.info('Read settings.json again; its settings are used from now on')
+        // The host is told even when they equal the stand-ins, as it holds back clean-ups for them.
+        this.tell(
+          this.current,
+          new Set([...changedSections(before, this.current), 'general', 'marketplace'] as const),
+        )
+        return true
+      })
+      .finally(() => {
+        this.retrying = null
+      })
+    return this.retrying
   }
 
   /**
@@ -482,14 +652,18 @@ export class SettingsStore {
     if (changed.size === 0) return this.current
     this.current = next
     this.save()
+    this.tell(next, changed)
+    return next
+  }
+
+  private tell(settings: SettingsFile, changed: Set<SettingsSection>): void {
     for (const listener of this.listeners) {
       try {
-        listener(next, changed)
+        listener(settings, changed)
       } catch (error) {
         log.error('A settings listener failed', error)
       }
     }
-    return next
   }
 
   private save(): void {

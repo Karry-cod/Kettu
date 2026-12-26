@@ -4,27 +4,39 @@
 import { create } from 'zustand'
 import type { HostParams, Project, SessionSummary } from '@shared/agent-host'
 import { normalizeProjectPathKey, pathBelongsToProject } from '@shared/project-ownership'
+import { isGloballyPinned } from '@shared/session-pin'
 import {
+  appendTaskNeedDraftAttachments,
   appendTaskStepDraftAttachments,
   clearTaskDrafts,
   clearTaskDraftVersions,
+  clearTaskNeedDraft,
+  clearTaskNeedDrafts,
   clearTaskStepDraft,
   getTaskStepDraft,
   getTaskStepDraftVersion,
+  mergeTaskNeedDraftAttachments,
   mergeTaskStepDraftAttachments,
+  pruneTaskNeedDrafts,
+  removeTaskNeedDraftAttachment,
   removeTaskStepDraftAttachment,
+  setTaskNeedDraftChoice,
+  setTaskNeedDraftError,
+  setTaskNeedDraftText,
   setTaskStepDraftAttachments,
   setTaskStepDraftError,
   setTaskStepDraftText,
   setTaskStepDraftVersion,
+  taskNeedKey,
   type ClearTaskStepDraftOptions,
+  type TaskNeedDraftMap,
   type TaskStepDraftMap,
   type TaskStepDraftVersionMap,
 } from '@shared/task-workbench'
 import type { TaskSummary, TaskView } from '@shared/workflow'
 import type { StepAttachmentDraft as SharedStepAttachmentDraft } from '@shared/workflow-step-attachments'
 import { buildWorkflowStepRows, type WorkflowStepRow } from '@shared/workflow-step-rows'
-import { errorMessage, hostAt, learnTaskHost, taskHost } from '@renderer/lib/host'
+import { errorCode, errorMessage, hostAt, learnTaskHost, taskHost } from '@renderer/lib/host'
 import { sendOnce } from '@renderer/lib/send-once'
 import { TASK_START_SCOPE } from '@shared/pending-send'
 import { i18n } from '@renderer/lib/i18n'
@@ -42,13 +54,20 @@ interface TasksStore {
   stepDrafts: TaskStepDraftMap<TaskStepAttachmentDraft>
   /** Monotonic per-`(taskId, stepId)` text edit versions for in-flight send/retrigger guards. */
   stepDraftVersions: TaskStepDraftVersionMap
+  /** Unsent waiting card drafts (person input, review note, retry/breaker note) keyed by `(taskId, needKey)`. */
+  needDrafts: TaskNeedDraftMap<TaskStepAttachmentDraft>
   /** This computer's list was read. */
   loaded: boolean
   /** Paired remote hosts whose task list load settled (succeeded or failed) since open. */
   remoteSettled: Record<string, true>
+  /** Why this computer's list could not be read, until it is. */
   error: string | null
+  /** The same for each paired host. */
+  remoteErrors: Record<string, string>
   /** Reads the tasks of the host named, null being this computer. */
   load(hostId?: string | null): Promise<void>
+  /** Reads a list that failed once more; it counts as not read until that settles. */
+  reload(hostId: string | null): Promise<void>
   /** Reads one task in full, for its page. */
   read(taskId: string): Promise<TaskView>
   /**
@@ -88,6 +107,22 @@ interface TasksStore {
   removeStepDraftAttachment(taskId: string, stepId: string, attachmentId: string): void
   setStepDraftError(taskId: string, stepId: string, error: string | null): void
   clearStepDraft(taskId: string, stepId: string, options?: ClearTaskStepDraftOptions): void
+  setNeedDraftText(taskId: string, needKey: string, text: string): void
+  setNeedDraftChoice(taskId: string, needKey: string, choice: string | null): void
+  appendNeedDraftAttachments(
+    taskId: string,
+    needKey: string,
+    incoming: readonly TaskStepAttachmentDraft[],
+    maxAttachments: number,
+  ): readonly TaskStepAttachmentDraft[]
+  mergeNeedDraftAttachments(
+    taskId: string,
+    needKey: string,
+    updated: readonly TaskStepAttachmentDraft[],
+  ): void
+  removeNeedDraftAttachment(taskId: string, needKey: string, attachmentId: string): void
+  setNeedDraftError(taskId: string, needKey: string, error: string | null): void
+  clearNeedDraft(taskId: string, needKey: string): void
 }
 
 /** 轻量比对侧栏依赖的 TaskSummary 字段，摘要未变化时不换引用，避免侧栏整树无意义重绘。 */
@@ -102,6 +137,7 @@ function sameTaskSummary(a: TaskSummary | undefined, b: TaskSummary): boolean {
     a.error !== b.error ||
     a.running !== b.running ||
     a.pinnedAt !== b.pinnedAt ||
+    a.pinScope !== b.pinScope ||
     a.archivedAt !== b.archivedAt ||
     a.unread !== b.unread ||
     a.manualUnread !== b.manualUnread ||
@@ -148,6 +184,14 @@ function sameTaskSummary(a: TaskSummary | undefined, b: TaskSummary): boolean {
   return true
 }
 
+/** The record without the host, the same one when it has none. */
+function without<T>(record: Record<string, T>, hostId: string): Record<string, T> {
+  if (!(hostId in record)) return record
+  const rest = { ...record }
+  delete rest[hostId]
+  return rest
+}
+
 let nextStepDraftTextVersion = 1
 
 interface PendingRequest {
@@ -159,6 +203,9 @@ interface PendingRequest {
   /** The connection to its host ended since. */
   closed: boolean
 }
+
+/** The last read of each host's list: one an answer of an older read must not mark as failed. */
+const latestLoads = new Map<string | null, PendingRequest>()
 
 /** Requests in flight, so one that answers after a task was removed does not bring it back. */
 const pendingRequests = new Set<PendingRequest>()
@@ -186,11 +233,14 @@ export const useTasksStore = create<TasksStore>()((set, get) => ({
   hosts: {},
   stepDrafts: {},
   stepDraftVersions: {},
+  needDrafts: {},
   loaded: false,
   remoteSettled: {},
   error: null,
+  remoteErrors: {},
   async load(hostId = null) {
     const pending = trackRequest(hostId)
+    latestLoads.set(hostId, pending)
     try {
       const list = await hostAt(hostId, 'tasks.list', undefined)
       if (pending.closed) return
@@ -208,10 +258,16 @@ export const useTasksStore = create<TasksStore>()((set, get) => ({
         const summaries = { ...state.summaries }
         const views = { ...state.views }
         const hosts = { ...state.hosts }
+        let stepDrafts = state.stepDrafts
+        let stepDraftVersions = state.stepDraftVersions
+        let needDrafts = state.needDrafts
         for (const id of missing) {
           delete summaries[id]
           delete views[id]
           delete hosts[id]
+          stepDrafts = clearTaskDrafts(stepDrafts, id)
+          stepDraftVersions = clearTaskDraftVersions(stepDraftVersions, id)
+          needDrafts = clearTaskNeedDrafts(needDrafts, id)
         }
         for (const summary of list) {
           if (pending.removed.has(summary.id)) continue
@@ -222,29 +278,57 @@ export const useTasksStore = create<TasksStore>()((set, get) => ({
           learnTaskHost(summary.id, hostId)
         }
         return hostId === null
-          ? { summaries, views, hosts, loaded: true, error: null }
+          ? {
+              summaries,
+              views,
+              hosts,
+              stepDrafts,
+              stepDraftVersions,
+              needDrafts,
+              loaded: true,
+              error: null,
+            }
           : {
               summaries,
               views,
               hosts,
+              stepDrafts,
+              stepDraftVersions,
+              needDrafts,
               remoteSettled: state.remoteSettled[hostId]
                 ? state.remoteSettled
                 : { ...state.remoteSettled, [hostId]: true },
+              remoteErrors: without(state.remoteErrors, hostId),
             }
       })
     } catch (error) {
+      // The connection ended, or a later read says how the list is.
+      if (pending.closed || latestLoads.get(hostId) !== pending) return
       if (hostId === null) {
         set({ loaded: true, error: errorMessage(error) })
       } else {
-        set((state) =>
-          state.remoteSettled[hostId]
-            ? state
-            : { remoteSettled: { ...state.remoteSettled, [hostId]: true } },
-        )
+        // A Kettu too old to know tasks has none.
+        const failed = errorCode(error) !== 'unknown_method'
+        set((state) => ({
+          remoteSettled: { ...state.remoteSettled, [hostId]: true },
+          remoteErrors: failed
+            ? { ...state.remoteErrors, [hostId]: errorMessage(error) }
+            : without(state.remoteErrors, hostId),
+        }))
       }
     } finally {
       pendingRequests.delete(pending)
     }
+  },
+  async reload(hostId) {
+    if (hostId === null) set({ loaded: false, error: null })
+    else {
+      set((state) => ({
+        remoteSettled: without(state.remoteSettled, hostId),
+        remoteErrors: without(state.remoteErrors, hostId),
+      }))
+    }
+    await get().load(hostId)
   },
   async read(taskId) {
     const hostId = taskHost(taskId)
@@ -272,10 +356,14 @@ export const useTasksStore = create<TasksStore>()((set, get) => ({
     set((state) => {
       const summaryUnchanged = sameTaskSummary(state.summaries[view.id], view)
       const hostUnchanged = state.hosts[view.id] === hostId
+      const activeNeedKeys =
+        view.status === 'running' ? new Set(view.needs.map(taskNeedKey)) : new Set<string>()
+      const needDrafts = pruneTaskNeedDrafts(state.needDrafts, view.id, activeNeedKeys)
       return {
         summaries: summaryUnchanged ? state.summaries : { ...state.summaries, [view.id]: view },
         views: { ...state.views, [view.id]: view },
         hosts: hostUnchanged ? state.hosts : { ...state.hosts, [view.id]: hostId },
+        ...(needDrafts !== state.needDrafts ? { needDrafts } : {}),
       }
     })
   },
@@ -290,7 +378,8 @@ export const useTasksStore = create<TasksStore>()((set, get) => ({
       delete hosts[taskId]
       const stepDrafts = clearTaskDrafts(state.stepDrafts, taskId)
       const stepDraftVersions = clearTaskDraftVersions(state.stepDraftVersions, taskId)
-      return { summaries, views, hosts, stepDrafts, stepDraftVersions }
+      const needDrafts = clearTaskNeedDrafts(state.needDrafts, taskId)
+      return { summaries, views, hosts, stepDrafts, stepDraftVersions, needDrafts }
     })
   },
   async start(params, hostId, onArrived) {
@@ -384,6 +473,62 @@ export const useTasksStore = create<TasksStore>()((set, get) => ({
       return { stepDrafts, stepDraftVersions }
     })
   },
+  setNeedDraftText(taskId, needKey, text) {
+    set((state) => {
+      const needDrafts = setTaskNeedDraftText(state.needDrafts, taskId, needKey, text)
+      return needDrafts === state.needDrafts ? state : { needDrafts }
+    })
+  },
+  setNeedDraftChoice(taskId, needKey, choice) {
+    set((state) => {
+      const needDrafts = setTaskNeedDraftChoice(state.needDrafts, taskId, needKey, choice)
+      return needDrafts === state.needDrafts ? state : { needDrafts }
+    })
+  },
+  appendNeedDraftAttachments(taskId, needKey, incoming, maxAttachments) {
+    let overflow: readonly TaskStepAttachmentDraft[] = []
+    set((state) => {
+      const result = appendTaskNeedDraftAttachments(
+        state.needDrafts,
+        taskId,
+        needKey,
+        incoming,
+        maxAttachments,
+      )
+      overflow = result.overflow
+      return result.drafts === state.needDrafts ? state : { needDrafts: result.drafts }
+    })
+    return overflow
+  },
+  mergeNeedDraftAttachments(taskId, needKey, updated) {
+    set((state) => {
+      const needDrafts = mergeTaskNeedDraftAttachments(state.needDrafts, taskId, needKey, updated)
+      return needDrafts === state.needDrafts ? state : { needDrafts }
+    })
+  },
+  removeNeedDraftAttachment(taskId, needKey, attachmentId) {
+    set((state) => {
+      const needDrafts = removeTaskNeedDraftAttachment(
+        state.needDrafts,
+        taskId,
+        needKey,
+        attachmentId,
+      )
+      return needDrafts === state.needDrafts ? state : { needDrafts }
+    })
+  },
+  setNeedDraftError(taskId, needKey, error) {
+    set((state) => {
+      const needDrafts = setTaskNeedDraftError(state.needDrafts, taskId, needKey, error)
+      return needDrafts === state.needDrafts ? state : { needDrafts }
+    })
+  },
+  clearNeedDraft(taskId, needKey) {
+    set((state) => {
+      const needDrafts = clearTaskNeedDraft(state.needDrafts, taskId, needKey)
+      return needDrafts === state.needDrafts ? state : { needDrafts }
+    })
+  },
 }))
 
 /** A connection to another host opened: its tasks are read again. */
@@ -406,10 +551,13 @@ export function tasksHostClosed(hostId: string): void {
       delete views[id]
       delete hosts[id]
     }
-    if (!(hostId in state.remoteSettled)) return { summaries, views, hosts }
-    const remoteSettled = { ...state.remoteSettled }
-    delete remoteSettled[hostId]
-    return { summaries, views, hosts, remoteSettled }
+    return {
+      summaries,
+      views,
+      hosts,
+      remoteSettled: without(state.remoteSettled, hostId),
+      remoteErrors: without(state.remoteErrors, hostId),
+    }
   })
 }
 
@@ -418,7 +566,7 @@ export function stepTask(taskId: string | undefined | null): TaskSummary | undef
   return taskId ? useTasksStore.getState().summaries[taskId] : undefined
 }
 
-/** The tasks a project's group lists: neither pinned nor archived, the latest first. */
+/** The tasks a project's group lists: neither globally/host pinned nor archived, the latest first. */
 export function listedTasks(
   summaries: Record<string, TaskSummary>,
   projectPath: string | readonly string[],
@@ -432,13 +580,13 @@ export function listedTasks(
     matches = (task) => targetKeys.has(normalizeProjectPathKey(task.projectPath))
   }
   return Object.values(summaries)
-    .filter((task) => matches(task) && !task.pinnedAt && !task.archivedAt)
+    .filter((task) => matches(task) && !isGloballyPinned(task) && !task.archivedAt)
     .sort((a, b) => b.updatedAt - a.updatedAt)
 }
 
 /**
- * The tasks belonging to `project` under primary-path precedence: neither pinned nor archived,
- * excluding tasks whose `projectPath` belongs to another project's primary path.
+ * The tasks belonging to `project` under primary-path precedence: neither globally/host pinned
+ * nor archived, excluding tasks whose `projectPath` belongs to another project's primary path.
  */
 export function listedProjectTasks(
   summaries: Record<string, TaskSummary>,
@@ -448,17 +596,17 @@ export function listedProjectTasks(
   return Object.values(summaries)
     .filter(
       (task) =>
-        !task.pinnedAt &&
+        !isGloballyPinned(task) &&
         !task.archivedAt &&
         pathBelongsToProject(task.projectPath, project, allProjects),
     )
     .sort((a, b) => b.updatedAt - a.updatedAt)
 }
 
-/** The pinned tasks across the projects, in the order they were pinned. */
+/** The globally or computer-pinned tasks across the projects, in the order they were pinned. */
 export function pinnedTasks(summaries: Record<string, TaskSummary>): TaskSummary[] {
   return Object.values(summaries)
-    .filter((task) => !!task.pinnedAt && !task.archivedAt)
+    .filter((task) => isGloballyPinned(task) && !task.archivedAt)
     .sort((a, b) => (a.pinnedAt ?? 0) - (b.pinnedAt ?? 0))
 }
 

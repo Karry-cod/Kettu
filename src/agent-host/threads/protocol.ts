@@ -32,6 +32,10 @@ export interface ThreadWorkerData {
   deferSearchIndex?: boolean
   /** Initial session IDs excluded from the search index (e.g. archived `bot_work` sessions). */
   excludedSearchSessions?: string[]
+  /** When true on the writer, coordinate search reader release with the host before rebuilds. */
+  coordinateSearchReader?: boolean
+  /** When true on a reader, start with the search index handle suspended until resumed. */
+  suspendSearchReader?: boolean
 }
 
 /**
@@ -110,7 +114,15 @@ export type ThreadRequest =
   | { id: number; op: 'outline'; sessionId: string }
   | { id: number; op: 'usages'; sessionIds: string[] }
   | { id: number; op: 'search'; words: string[] }
-  | { id: number; op: 'find'; sessionId: string; words: string[]; limit: number }
+  | {
+      id: number
+      op: 'find'
+      sessionId: string
+      words: string[]
+      limit: number
+      /** Only what the user and the agent wrote, without tool calls, thoughts and cards. */
+      messagesOnly?: boolean
+    }
   | { id: number; op: 'snippets'; words: string[]; picks: { sessionId: string; pos: number }[] }
   | { id: number; op: 'outputs'; sessionId: string; accountId?: string | null }
   | { id: number; op: 'setOutlineTitles'; sessionId: string; titles: OutlineTitle[] }
@@ -123,7 +135,9 @@ export type ThreadRequest =
   | { id: number; op: 'autofix'; call: AutoFixCall }
   // The Bots' own database, answered whether or not the threads' opened.
   | { id: number; op: 'bots'; call: BotRecordCall }
-  | { id: number; op: 'closeSearchReader' }
+  | { id: number; op: 'closeSearchReader'; suspend?: boolean }
+  | { id: number; op: 'resumeSearchReader' }
+  | { id: number; op: 'searchReaderAck'; token: number }
   | { id: number; op: 'setSearchExcluded'; sessionIds: string[] }
   | { id: number; op: 'excludeSearchSessions'; sessionIds: string[] }
   | { id: number; op: 'includeSearchSessions'; sessionIds: string[] }
@@ -147,6 +161,8 @@ export type ThreadReply =
   | { type: 'ready'; status: ThreadDbStatus }
   // The database was damaged and replaced by an empty one, which a reader must open again.
   | { type: 'recovered' }
+  // The writer is about to recreate or finished recreating the search index; suspend or resume readers.
+  | { type: 'searchReader'; action: 'suspend' | 'resume'; token: number }
   | { type: 'log'; level: 'info' | 'warn' | 'error'; message: string }
   | { type: 'result'; id: number; value: unknown; encoding?: 'thread-load' }
   | {

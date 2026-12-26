@@ -8,6 +8,7 @@ import { createRedactor } from '@shared/log/redact'
 import type { ModelRequestsPage } from '@shared/model-requests'
 import type { Platform } from '@shared/platform'
 import { AcpMessages, acpModelRequests } from '../model-requests/acp-messages'
+import { maskStrings } from '../model-requests/mask'
 import { ompModelRequests } from '../model-requests/omp'
 import type { RequestsTarget } from '../model-requests/reader'
 import { folderName } from '../pi/session-files'
@@ -81,7 +82,7 @@ const reply = (id: string, at: number, more: Record<string, unknown> = {}) =>
     },
   })
 
-async function setup(content: string | null) {
+async function setup(content: string | null, mask = createRedactor()) {
   const home = await mkdtemp(path.join(os.tmpdir(), 'kettu-omp-requests-'))
   homes.push(home)
   const agentDir = path.join(home, '.omp', 'agent')
@@ -100,7 +101,7 @@ async function setup(content: string | null) {
       home,
       env: async () => ({}),
       memory: acpModelRequests(store),
-      mask: createRedactor(),
+      mask,
     })
   return { reader: make(), make, store, file, agentDir, fileOf, header }
 }
@@ -323,5 +324,137 @@ describe('OMP model requests', () => {
     expect(recorded.text).not.toContain('my dog')
     // The counts beside them are no secrets.
     expect(recorded.text).toContain('"totalTokens":240')
+  })
+
+  describe('with the home folder written as ~', () => {
+    const mask = createRedactor({
+      home: '/Users/ann',
+      platform: 'darwin',
+      secrets: () => ['made-up-value-42'],
+    })
+
+    it('keeps the text under a name that is a path in the home folder', async () => {
+      const args = { '/Users/ann/project': 'trusted by the user', '/Users/ann': ['one', 'two'] }
+      const call = { type: 'toolCall', id: 'c', name: 'trust', arguments: args }
+      const { reader } = await setup(
+        user('u', 0, 'Hi') + reply('a', 3_000, { content: [call] }),
+        mask,
+      )
+      const page = (await reader.page(target, null))!
+      const raw = await reader.raw(target, page.turns[0]!.requests[0]!.raw, true)
+      expect(raw.records.at(-1)).toMatchObject({ message: { content: [{ arguments: args }] } })
+    })
+
+    it('hides the value of a secret name, wherever the name lies', () => {
+      const masked = maskStrings(
+        {
+          password: 'my dog',
+          '/Users/ann/.api_key': 'my dog',
+          '/Users/ann/notes': 'uses made-up-value-42 here',
+          '/Users/ann/max_tokens': '4096',
+        },
+        mask,
+      )
+      expect(masked).toEqual({
+        password: '<redacted>',
+        '/Users/ann/.api_key': '<redacted>',
+        '/Users/ann/notes': 'uses <redacted> here',
+        '/Users/ann/max_tokens': '4096',
+      })
+    })
+
+    it('hides every text of a list under a secret name', () => {
+      const lists = { api_keys: ['first one', 'second'], '/Users/ann/x': ['first one', 'second'] }
+      expect(maskStrings(lists, mask)).toEqual({
+        api_keys: ['<redacted>', '<redacted>'],
+        '/Users/ann/x': ['first one', 'second'],
+      })
+    })
+
+    it('hides nested object strings under a secret name while keeping plain counts and flags', () => {
+      const nested = {
+        api_key: {
+          value: 'fake plain text',
+          nested: { label: 'fake inner value', list: ['fake item one', { raw: 'fake item two' }] },
+          startsWithDigits: '123 fake words',
+          braced: '{fake-braced-value}',
+          count: 3,
+          enabled: true,
+          empty: '',
+        },
+        credentials: {
+          user: 'fake-user',
+          pass: 'fake pass phrase',
+        },
+        output_tokens_details: {
+          thinking_tokens: 1379,
+          cached: '4096',
+        },
+        ordinary: {
+          value: 'visible text',
+        },
+      }
+      expect(maskStrings(nested, mask)).toEqual({
+        api_key: {
+          value: '<redacted>',
+          nested: { label: '<redacted>', list: ['<redacted>', { raw: '<redacted>' }] },
+          startsWithDigits: '<redacted>',
+          braced: '<redacted>',
+          count: 3,
+          enabled: true,
+          empty: '',
+        },
+        credentials: {
+          user: '<redacted>',
+          pass: '<redacted>',
+        },
+        output_tokens_details: {
+          thinking_tokens: 1379,
+          cached: '4096',
+        },
+        ordinary: {
+          value: 'visible text',
+        },
+      })
+    })
+
+    it('masks Cookie, Set-Cookie, auth, session, bearer, and spaced secret keys while preserving session ids and lookalikes', () => {
+      const payload = {
+        headers: {
+          Cookie: 'sid=abc123; csrf=xyz789',
+          'Set-Cookie': ['a=1; Path=/; HttpOnly', 'b=2; Secure'],
+          'sEt-CoOkIe': 'c=3; HttpOnly',
+          'X-Auth': 'x-auth-value',
+        },
+        auth: 'auth-value',
+        session: 'session-value',
+        bearer: 'bearer-value',
+        'api key': 'api-key-value',
+        'private key': 'private-key-value',
+        author: 'Alice',
+        authMode: 'oauth',
+        sessionCount: 4,
+        sessionId: 'kettu-session-1',
+        session_id: 'claude-session-2',
+      }
+      expect(maskStrings(payload, mask)).toEqual({
+        headers: {
+          Cookie: '<redacted>',
+          'Set-Cookie': ['<redacted>', '<redacted>'],
+          'sEt-CoOkIe': '<redacted>',
+          'X-Auth': '<redacted>',
+        },
+        auth: '<redacted>',
+        session: '<redacted>',
+        bearer: '<redacted>',
+        'api key': '<redacted>',
+        'private key': '<redacted>',
+        author: 'Alice',
+        authMode: 'oauth',
+        sessionCount: 4,
+        sessionId: 'kettu-session-1',
+        session_id: 'claude-session-2',
+      })
+    })
   })
 })

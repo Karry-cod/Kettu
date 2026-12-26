@@ -4,7 +4,12 @@
 // host picker.
 
 import { useContext, useEffect, useState } from 'react'
-import { ArrowRight01Icon, ComputerTerminal01Icon, Tick02Icon } from '@hugeicons/core-free-icons'
+import {
+  ArrowRight01Icon,
+  ComputerTerminal01Icon,
+  InformationCircleIcon,
+  Tick02Icon,
+} from '@hugeicons/core-free-icons'
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
 import { deriveBrowserExtensionUpdateOffer } from '@shared/browser-extension-updates'
@@ -107,6 +112,7 @@ import { NoUpdates, UpdateRow } from './about-section'
 import { ControlError, Pill, SetButton } from './controls'
 import { openHostSettingsItem } from './host-sections'
 import { FlashContext } from './model'
+import { openProxySettings } from './proxy-action'
 import { DeviceTile, HostIcon } from './remote-parts'
 import { GroupLabel, GroupNote, PageHeader } from './rows'
 
@@ -134,7 +140,8 @@ function nodeTone(node: FleetNodeSnapshot): 'bad' | 'warn' | 'new' | null {
     node.phase === 'awaiting_confirmation' ||
     node.phase === 'awaiting_host' ||
     (node.phase === 'restarting' && node.restartTimedOut) ||
-    isActionableManualSkipReason(node.skipReason)
+    isActionableManualSkipReason(node.skipReason) ||
+    (node.phase === 'uptodate' && Boolean(node.status?.discardedInstallsOnQuit))
   ) {
     return 'warn'
   }
@@ -222,6 +229,9 @@ function nodeSubtext(
       if (node.skipReason === 'offline') return t('fleet.nodeOffline')
       return t('fleet.nodeUpToDate')
     default:
+      if (node.status?.discardedInstallsOnQuit) {
+        return t('version.discardedInstalls', { version: node.status.discardedInstallsOnQuit })
+      }
       return shownSkippedVersion(node.status)
         ? t('version.skippedVersion', { version: node.status?.skipped ?? '' })
         : t('fleet.nodeUpToDate')
@@ -808,6 +818,15 @@ export function UpdatesOverview() {
                       >
                         {t('updates:review.skip')}
                       </SetButton>
+                      {item.failure?.network && (
+                        <SetButton
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => openProxySettings(item.hostId)}
+                        >
+                          {t('settings:agents.task.proxySettings')}
+                        </SetButton>
+                      )}
                       <SetButton
                         variant="secondary"
                         size="sm"
@@ -819,7 +838,9 @@ export function UpdatesOverview() {
                           )
                         }
                       >
-                        {t('updates:harness.retry')}
+                        {item.failure?.network
+                          ? t('settings:agents.task.tryAgain')
+                          : t('updates:harness.retry')}
                       </SetButton>
                     </>
                   )}
@@ -1423,7 +1444,7 @@ export function UpdatesOverview() {
                           {t('updates:fleet.checkOne')}
                         </SetButton>
                       )}
-                      {node.phase === 'uptodate' && (
+                      {node.phase === 'uptodate' && !node.status?.discardedInstallsOnQuit && (
                         <span className="k-fleet-done-tag">
                           <Icon icon={Tick02Icon} size={13} />
                           {t('updates:fleet.nodeUpToDate')}
@@ -1443,6 +1464,16 @@ export function UpdatesOverview() {
                   {commandOpen && inlineCommand && (
                     <div className="k-fleet-inline-cmd">
                       <CommandLine command={inlineCommand} wrap />
+                    </div>
+                  )}
+                  {node.status?.discardedInstallsOnQuit && node.phase !== 'uptodate' && (
+                    <div className="k-beta-inline-note" role="status">
+                      <Icon icon={InformationCircleIcon} size={13} />
+                      <span>
+                        {t('updates:version.discardedInstalls', {
+                          version: node.status.discardedInstallsOnQuit,
+                        })}
+                      </span>
                     </div>
                   )}
                   {node.isSelf && <BetaVerificationWell />}

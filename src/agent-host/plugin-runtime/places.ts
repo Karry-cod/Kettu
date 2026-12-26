@@ -21,6 +21,7 @@ import {
   segments as segmentsOf,
   type Args,
 } from './args'
+import type { PluginFilePlace } from '@shared/plugin-slot-content'
 import { chosenFolder, type ChosenTarget } from './chosen-place'
 
 /** A project's key follows its repository's address, which may change without a word to Kettu. */
@@ -76,9 +77,12 @@ export interface PlacesParts {
     sessionFolder(sessionId: string): string | null
     /** The project of the session worktree at `folder`. */
     worktreeProject?(folder: string): string | null
-    list?(projectPath: string): readonly { id: string }[]
-    /** Which sessions plugins may know of: a Bot's private work is no place for them. */
-    pluginSessions: { knows(sessionId: string): boolean }
+    pluginSessions: {
+      /** Which sessions plugins may know of: a Bot's private work is no place for them. */
+      knows(sessionId: string): boolean
+      /** The sessions of a project, a task's steps and a routine's runs too, and unknown ones. */
+      within?(projectPath: string): readonly { id: string }[]
+    }
   }
   /**
    * What a `folder` or `file` setting of a plugin holds; throws for any other key. Only the file
@@ -198,13 +202,14 @@ export class PluginPlaces {
     const p = platform === 'win32' ? path.win32 : path.posix
     const own = sessions.worktreeProject?.(folder)
     if (own) {
-      const session = sessions.list?.(own).find(({ id }) => {
+      const { pluginSessions } = sessions
+      const here = (pluginSessions.within?.(own) ?? []).filter(({ id }) => {
         const at = sessions.sessionFolder(id)
         return at !== null && pathKey(at, platform) === pathKey(folder, platform)
       })
-      if (session) {
-        return sessions.pluginSessions.knows(session.id) ? { session: session.id, path: '' } : null
-      }
+      const session = here.find(({ id }) => pluginSessions.knows(id))
+      if (session) return { session: session.id, path: '' }
+      if (here.length > 0) return null
     }
     const holder = this.holderOf(folder)
     const project = projects.find(folder)?.path ?? holder?.path
@@ -215,6 +220,54 @@ export class PluginPlaces {
       project: key,
       path: inside ? p.relative(holder.path, folder).split(p.sep).join('/') : '',
     }
+  }
+
+  /**
+   * How a plugin's file calls name the file at `file` below the open folder `folder`: in the session
+   * whose folder it is, or in its project. Each name is resolved as the calls would before it is
+   * given, so it leads to this very file or is not given at all. A folder the user added to a project
+   * has no name but its own path, which only a plugin that may see `paths` is told; a session that
+   * plugins may not know of is never named.
+   */
+  async fileAt(
+    folder: string,
+    file: string,
+    { paths, sessionId }: { paths: boolean; sessionId?: string },
+  ): Promise<PluginFilePlace | null> {
+    const { projects, sessions, platform } = this.parts()
+    const p = platform === 'win32' ? path.win32 : path.posix
+    const root = await this.real(folder)
+    if (root === null) return null
+    const below = (base: string): string => p.relative(base, folder).split(p.sep).join('/')
+    const leads = async (name: { project: string } | { session: string }, inner: string) => {
+      const place = await this.named(name).catch(() => null)
+      const found = place && (await this.real(p.join(place.root, inner)))
+      if (!found || pathKey(found, platform) !== pathKey(root, platform)) return null
+      return { ...name, path: inner === '' ? file : `${inner}/${file}` }
+    }
+    const inSession = async (owner: string): Promise<PluginFilePlace | null> => {
+      const ids = sessions.pluginSessions.within?.(owner).map(({ id }) => id) ?? []
+      for (const id of sessionId === undefined ? ids : [sessionId, ...ids]) {
+        const at = sessions.pluginSessions.knows(id) ? sessions.sessionFolder(id) : null
+        if (at === null || !within(folder, [at], platform)) continue
+        const place = await leads({ session: id }, below(at))
+        if (place) return place
+      }
+      return null
+    }
+    const worktreeOf = sessions.worktreeProject?.(folder)
+    if (worktreeOf) return inSession(worktreeOf)
+    const holder = this.holderOf(folder)
+    const key = holder && (await this.keyOf(holder.path))
+    return (
+      (key ? await leads({ project: key }, below(holder.path)) : null) ??
+      (paths && projects.find(folder) ? await leads({ project: folder }, '') : null) ??
+      inSession(folder)
+    )
+  }
+
+  private real(folder: string): Promise<string | null> {
+    return canonicalizePath(folder, this.parts().platform, (at) => realpath(at)).catch(() => null)
   }
 
   /**

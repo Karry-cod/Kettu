@@ -1,5 +1,6 @@
 // What the session manager is given: its timings and the parts of the host it calls.
 
+import type { AttentionParts } from '@shared/attention-parts'
 import type { NotificationSoundScenario } from '@shared/notification-sounds'
 import type { RemoteSessionPermission } from '@shared/host-dispatch'
 import type { SessionImportDiscoveryService } from '../session-import/discovery-service'
@@ -12,6 +13,7 @@ import type { Platform } from '@shared/platform'
 import type { PluginControls } from '@shared/plugin-controls'
 import type { PluginHookEvent } from '@shared/plugins'
 import type { PluginMentionRef } from '@shared/plugin-refs'
+import type { PluginAsker } from '@shared/plugin-views'
 import type { PortDevice } from '@shared/remote/device'
 import type {
   BotGrantLevel,
@@ -50,6 +52,7 @@ import type { Attachments } from '../attachments'
 import type { AgentManager } from '../agents'
 import type { AgentConnection, McpServer, SessionOptions } from '../connection'
 import type { Diagnostics } from '../diagnostics'
+import type { McpProblem } from '../host/mcp-problems'
 import type { McpTransports } from '../marketplace/servers'
 import type { SessionSkill } from '../marketplace/skill-tools'
 import type { CommandNeeds } from '../commands/format'
@@ -67,10 +70,13 @@ import type { OutsideReader } from '../outside-sessions'
 import type { CacheTtlReader } from '../prompt-cache'
 import type { PromptPrefixStore } from '../prompt-prefix-store'
 import type { ModelRequestsReader } from '../model-requests/reader'
+import type { SubagentRecordReader } from '../claude/subagent-record'
 import type { IdleRelease } from '../idle-release'
 import type { RoutineSessionHooksRef } from '../routines/hooks'
 import type { SessionStart } from '../turn-origin'
 import type { SendsFile } from '../sends'
+import type { DrawingsNet } from './drawings'
+import type { TurnSender as LiveTurnSender } from './live'
 import type { TurnSender } from './outside-turns'
 import type { TaskSessionHooksRef } from '../workflow/engine'
 import type { StepPathsGit } from '../workflow/step-paths'
@@ -89,6 +95,7 @@ import type { ScratchFolders } from '../scratch'
 import type { WorktreeManager } from '../worktrees/manager'
 import type { JsonFile, ReturnedFile, SessionRecord, SessionsFile } from '../storage'
 import type { RunningSessionsFile } from './running-file'
+import type { SessionToolSets } from './session-tool-sets'
 import type { ServiceSuggestMode } from '../artifacts/service'
 import type { MapperEffect } from '../session-updates'
 import type { TurnUsage } from '@shared/turn-usage'
@@ -98,6 +105,7 @@ import type {
   AntigravitySessionUsageTarget,
   AntigravitySubagentUsageTarget,
 } from '../usage/antigravity-subagents'
+import type { GivenTools } from './tool-reminders'
 import type { UsageRow } from '../usage/model'
 
 export interface SessionTimings {
@@ -197,13 +205,20 @@ export const SESSION_TIMINGS: SessionTimings = {
 
 export interface SessionEvents {
   /**
-   * 向订阅端口广播合并后的补丁批次；当批次包含 `entry.appendOutput` 时，附带 `legacy` 工厂，
-   * 供未协商 `tool-output-append` 的旧设备按需降级为等价的 `entry.update` 批次。
+   * Broadcasts coalesced patch batches to watching ports. `legacy` downgrades `entry.appendOutput`
+   * for peers without `tool-output-append`; `withImageRefs` extracts large inline images into
+   * stored blob refs for local windows and peers advertising `patch-image-refs`.
    */
-  patches(batch: PatchBatch, portIds: readonly string[], legacy?: () => PatchBatch): void
+  patches(
+    batch: PatchBatch,
+    portIds: readonly string[],
+    legacy?: () => PatchBatch,
+    withImageRefs?: (source: PatchBatch) => PatchBatch,
+  ): void
   /** To every port, or to `portIds` alone for a prepared session. */
   summary(summary: SessionSummary, portIds?: readonly string[], rev?: number): void
-  removed(sessionId: string, portIds?: readonly string[], rev?: number): void
+  /** To every port. `prepared`: it was one window's alone and never listed. */
+  removed(sessionId: string, rev?: number, prepared?: boolean): void
   /** Sessions archived or deleted: what belongs to them outside this host, their terminals, ends. */
   ended(sessionIds: string[]): void
   /**
@@ -230,6 +245,8 @@ export interface SessionEvents {
       changedFiles?: number
       backgroundTasks?: number
       soundScenario?: NotificationSoundScenario
+      /** What the title and body are made of, for a device that writes them itself. */
+      parts?: AttentionParts
     },
   ): void
   /** A native subagent finished a running turn (sound-only cue; emits no OS banner). */
@@ -259,7 +276,10 @@ export interface SessionMcp {
     connection: AgentConnection,
     suggests: ServiceSuggestMode,
     plan?: boolean,
+    bridge?: boolean,
   ): McpServer[]
+  /** Whether the local stdio MCP bridge helper binary is available on this host. */
+  hasBridge?(): boolean
   /**
    * Resolves the session's upfront direct MCP tool names (e.g. for Pi deferred-exposure sync
    * with `#4435` empty-memory deferring). Optional for tests and non-deferred hosts.
@@ -292,6 +312,8 @@ export interface SessionMcp {
    * tools are not known. A server that left the library keeps the tools it last had here.
    */
   toolNames?(sessionId: string): ReadonlyMap<string, readonly string[] | null>
+  /** The library servers, or tools of theirs, that the session's agent does not have, and why. */
+  problems?(sessionId: string): McpProblem[]
   /** The session left memory, closed, released or deleted: its token ends. */
   detached(sessionId: string): void
   /**
@@ -299,6 +321,8 @@ export interface SessionMcp {
    * request from its agent; `null` when the session has no active own-server grant.
    */
   hasConnected?(sessionId: string): boolean | null
+  /** Kettu's tools as the session's agent has them now; null for one that was given none. */
+  given?(sessionId: string): GivenTools | null
   toolsChanged?(sessionId: string): void
   turnEnded(sessionId: string): void
   /**
@@ -321,6 +345,10 @@ export interface SessionMcp {
   memoryTools?(sessionId: string): MemoryToolAccess | null
 }
 
+/** What decides the skills and servers of a session; one still being made has no folder here. */
+export type CommandSession = Pick<SessionRecord, 'bot' | 'startedBy' | 'parentId'> &
+  Partial<Pick<SessionRecord, 'projectPath' | 'projectOwner'>>
+
 /** Kettu's own slash commands, as sessions use them. */
 export interface SessionCommands {
   /**
@@ -328,8 +356,8 @@ export interface SessionCommands {
    * none, or with a name the agent has itself. Throws when the command cannot go.
    */
   expand(text: string, agentOwn: ReadonlySet<string>): Promise<CommandExpansion | null>
-  /** What of `needs` the agent is not handed anyway, which its session must be given. */
-  extra(agentId: AgentId, needs: CommandNeeds): CommandNeeds
+  /** What of `needs` the session `of` is not handed anyway, which it must be given. */
+  extra(agentId: AgentId, needs: CommandNeeds, of?: CommandSession | null): CommandNeeds
 }
 
 /** Kettu's own events as plugins hear of them, and the hooks that may act. */
@@ -367,7 +395,7 @@ export interface SessionPlugins {
   /** What the items the user mentioned add to the message, or why one could not be added. */
   mentions(
     session: SessionSummary,
-    mentioned: readonly PluginMentionRef[],
+    mentioned: readonly (PluginMentionRef & PluginAsker)[],
   ): Promise<PluginAttachment[]>
   /**
    * The plugin that denies a permission request within the deadline or, for one it `may`, that
@@ -474,6 +502,8 @@ export interface BotWorkPermissionSnapshot {
 }
 
 export interface SessionManagerDeps {
+  /** The skills and servers Bots and remote workflow steps carry of their own. */
+  botTools?: Pick<SessionToolSets, 'arrived' | 'arrivedFromCreate' | 'leavesOwnOut'>
   platform: Platform
   /** Why no run may start now, as while a project's folder is changed; null when they may. */
   runsHeld?(): string | null
@@ -506,6 +536,13 @@ export interface SessionManagerDeps {
     sessionId: string,
     write: Extract<MapperEffect, { kind: 'artifactWrite' }>,
   ) => void
+  /** Synchronizes artifact comment batches with the exact session turns and queue entries they bind to. */
+  commentBatches?: {
+    turnStarted(sessionId: string, batchId: string): void
+    turnEnded(sessionId: string, batchIds: readonly string[]): void
+    dropped(sessionId: string, batchId: string): void
+    queueChanged(sessionId: string): void
+  }
   /** The user's answers about each folder's own MCP servers; without them none start. */
   projectMcp?: ProjectMcpAnswers
   /**
@@ -528,6 +565,10 @@ export interface SessionManagerDeps {
   computerUseEnabled?(): boolean
   /** The paired device an open port serves, null for a window's; without it every port is one. */
   portDevice?(portId: string): PortDevice | null
+  /** The paired desktop app whose browser a session uses now; null when it uses none. */
+  browserInUse?(sessionId: string): LiveTurnSender | null
+  /** The host has a browser of its own, which work the user sets off keeps using. */
+  hasOwnBrowser?: boolean
   /** Whether at least one full local desktop window port is connected to this host. */
   hasLocalPort?(): boolean
   /** Where threads are stored; without it every session opens through its agent. */
@@ -586,6 +627,8 @@ export interface SessionManagerDeps {
   }
   /** Reads how long a session's prompt cache lasts from the agent's own transcript. */
   cacheTtl?: CacheTtlReader
+  /** Reads a subagent's effort and speed from the agent's own record of it. */
+  subagentRecord?: SubagentRecordReader
   /** Reads a session's requests to its model from the agent's own record of the session. */
   modelRequests?: ModelRequestsReader
   /**
@@ -608,6 +651,8 @@ export interface SessionManagerDeps {
     removeSessionCopies: (sessionId: string) => Promise<void>
     stopped?: (sessionId: string) => void
   }
+  /** Reads and downloads the pictures tools make; without it a web address brings none. */
+  drawings?: { homeDir: string; net: DrawingsNet }
   /** The artifacts service; without it every attach passes no MCP servers. */
   mcp?: SessionMcp
   /**
@@ -617,7 +662,7 @@ export interface SessionManagerDeps {
   skills?: (
     record: SessionRecord,
     kettu: boolean,
-  ) => Promise<Pick<SessionOptions, 'skillRoots' | 'localPlugins'>>
+  ) => Promise<Pick<SessionOptions, 'skillRoots' | 'localPlugins' | 'skillsOff'>>
   /**
    * Skills delivered through Kettu's `read_skill` MCP tool for agents that do not load skill
    * folders themselves; null for folder-based agents.

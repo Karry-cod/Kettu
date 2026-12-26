@@ -3,7 +3,6 @@ import {
   ArrowRight01Icon,
   Comment01Icon,
   MinusSignIcon,
-  PencilEdit02Icon,
   PlusSignIcon,
   TextAlignCenterIcon,
   TextAlignLeftIcon,
@@ -30,6 +29,7 @@ import { useEditorState, type ArtifactEditor, type Picked } from './editor'
 import { expectedDomText, isDomTextMismatch } from './edit-text'
 import { CardHead, KeptNote, Notice, SaveChip, UndoButton } from './tool-parts'
 import { useUnsaved } from './unsaved'
+import { CLIENT } from './viewer-edits'
 import { trackEdits, useViewerEdits } from './viewer-edits'
 import { useEditRun } from './use-edit-run'
 
@@ -272,6 +272,7 @@ export function EditPanel({
   onAsk,
   onComment,
   onOpenSession,
+  onFollow,
 }: {
   id: string
   /** The version shown, where the element was picked. */
@@ -288,6 +289,7 @@ export function EditPanel({
   onAsk: () => void
   onComment: () => void
   onOpenSession: (sessionId: string) => void
+  onFollow?: (sessionId: string) => void
 }) {
   const { t } = useTranslation('artifacts')
   const { selection } = picked
@@ -454,6 +456,7 @@ export function EditPanel({
           offset: to.offset,
           style: Object.keys(change.style).length > 0 ? change.style : null,
           text: change.text,
+          client: CLIENT,
         })
         wrote.current = made
         landed.current = snapshot
@@ -644,6 +647,11 @@ export function EditPanel({
             <Button variant="secondary" size="sm" onClick={onAsk}>
               {t('edit.askShort')}
             </Button>
+            {heldBy && onFollow && (
+              <Button variant="secondary" size="sm" onClick={() => onFollow(heldBy.sessionId)}>
+                {t('viewer.follow.follow')}
+              </Button>
+            )}
             {heldBy && (
               <Button variant="ghost" size="sm" onClick={() => onOpenSession(heldBy.sessionId)}>
                 {t('ask.openSession')}
@@ -831,9 +839,8 @@ export function EditPanel({
     <aside aria-label={t('edit.title')} className="k-av-side k-vt-card">
       <SettingsStyles />
       <CardHead
-        icon={PencilEdit02Icon}
         title={heldBy ? t(HELD_NAME[heldBy.piece]) : name}
-        sub={
+        line={
           heldBy ? (
             t('edit.heldSub')
           ) : (
@@ -985,18 +992,16 @@ export function ColorInput({
 export function HeldCard({
   heldBy,
   onOpenSession,
+  onFollow,
 }: {
   heldBy: HeldBy
   onOpenSession: (sessionId: string) => void
+  onFollow?: (sessionId: string) => void
 }) {
   const { t } = useTranslation('artifacts')
   return (
     <aside aria-label={t('edit.title')} className="k-av-side k-vt-card">
-      <CardHead
-        icon={PencilEdit02Icon}
-        title={t(HELD_NAME[heldBy.piece])}
-        sub={t('edit.heldSub')}
-      />
+      <CardHead title={t(HELD_NAME[heldBy.piece])} line={t('edit.heldSub')} />
       <div className="k-vt-body">
         <Notice
           head={
@@ -1014,9 +1019,16 @@ export function HeldCard({
             </>
           }
           actions={
-            <Button variant="ghost" size="sm" onClick={() => onOpenSession(heldBy.sessionId)}>
-              {t('ask.openSession')}
-            </Button>
+            <>
+              {onFollow && (
+                <Button variant="secondary" size="sm" onClick={() => onFollow(heldBy.sessionId)}>
+                  {t('viewer.follow.follow')}
+                </Button>
+              )}
+              <Button variant="ghost" size="sm" onClick={() => onOpenSession(heldBy.sessionId)}>
+                {t('ask.openSession')}
+              </Button>
+            </>
           }
         >
           {t(heldBy.piece === 'page' ? 'edit.heldWhole' : 'edit.held')}

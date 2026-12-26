@@ -79,6 +79,7 @@ import { toast } from '@renderer/components/ui/toast'
 import { deliveryBaseName } from '@renderer/features/bots/bot-tasks'
 import { openBotChat } from '@renderer/features/bots/open-bot-chat'
 import { DecisionFullCard } from '@renderer/features/session/decision/decision-card'
+import { PausedTitle } from '@renderer/components/paused-title'
 import { answeredBy, respondToPermission } from '@renderer/features/session/entries/helpers'
 import {
   openReminded,
@@ -92,12 +93,12 @@ import { SHEET_HEAD } from '@renderer/features/shell/sheet'
 import { CaptionSpace, CornerControlsSpace } from '@renderer/features/shell/top-bar'
 import { eventOriginTarget } from '@renderer/lib/affect-popover'
 import { basename, longAgo } from '@renderer/lib/format'
-import { errorMessage, host } from '@renderer/lib/host'
+import { errorMessage, host, resolveRecordTargetHost, sessionKeyForHost } from '@renderer/lib/host'
 import { sendErrorMessage } from '@renderer/lib/send-once'
 import { sendNote } from './send-note'
 import { hostPath } from '@renderer/lib/host-paths'
 import { pageGlide } from '@renderer/lib/row-glide'
-import { isMod, isWeb } from '@renderer/lib/platform'
+import { isMod } from '@renderer/lib/platform'
 import {
   queryProtectedEntryControl,
   queryProtectedOverlayLayers,
@@ -148,6 +149,7 @@ import { ResolvedView, type ResolvedHistoryEntry } from './resolved-view'
 import { useTopbarFit } from './topbar-fit'
 import { useReviewContextChips, type ContextDrawerSubject } from './use-context-drawer'
 import { openRequestSession, refreshSessionRequests, useInboxRequests } from './use-inbox-requests'
+import { blockingAnswerKey, stageItem, useStagePause } from './use-stage-pause'
 import {
   matchesOverviewHostFilter,
   useOverviewTaskRows,
@@ -296,9 +298,9 @@ export default function OverviewPage() {
   const recordDoneBlocking = useOverviewUiStore((s) => s.recordDoneBlocking)
   const resetSeq = useViewStore((s) => s.sidebarResetSeq.overview)
 
-  // Effective host filter drops stale remote IDs and ignores filtering on single-host / web.
+  // Effective host filter drops stale remote IDs and ignores filtering with one host.
   const effectiveHostFilter = useMemo(() => {
-    if (!namesHosts || isWeb || rawHostFilter === null) return null
+    if (!namesHosts || rawHostFilter === null) return null
     if (rawHostFilter === THIS_COMPUTER) return THIS_COMPUTER
     return remotes.some((h) => h.id === rawHostFilter) ? rawHostFilter : null
   }, [namesHosts, rawHostFilter, remotes])
@@ -697,6 +699,31 @@ export default function OverviewPage() {
     )
     return match?.item ?? null
   }, [enlargedKey, enlargedBlockingDecision, allReviewItems])
+
+  const batchKept = batchKeys.length > 0
+  const stageShown = () => {
+    if (tab !== 'review') return null
+    if (enlargedBlockingDecision) {
+      const { item } = enlargedBlockingDecision
+      return stageItem({ kind: 'blocking', key: item.key, item })
+    }
+    if (enlargedMessagePick) {
+      const key = messageKey(enlargedMessagePick.id)
+      return stageItem({ kind: 'message', key, item: enlargedMessagePick })
+    }
+    if (picking) return { kind: 'batch' as const }
+    const hold = answeredHold ?? messageSentHold
+    if (!hold) return selectedReview ? stageItem(selectedReview) : null
+    const answerKey = answeredHold?.item ? blockingAnswerKey(answeredHold.item) : null
+    return { kind: 'hold' as const, key: hold.key, answerKey, nextKey: hold.nextKey }
+  }
+  const stagePause = useStagePause({
+    stage: detailRef,
+    shown: stageShown(),
+    picked: pickedOpen,
+    view: [tab, queueFilter, rawHostFilter, resetSeq, enlargedKey, batchKept].join(),
+    busy: batchBusy || archivingReports,
+  })
 
   // ---- Tag label & tone helpers ----
   const blockingTagOf = useCallback(
@@ -1629,6 +1656,10 @@ export default function OverviewPage() {
         isSentAnimation: messageSentHold !== null,
       })
       if (!action) return
+      if (stagePause.dropsKey(action, event)) {
+        event.preventDefault()
+        return
+      }
 
       switch (action.type) {
         case 'undo':
@@ -1807,6 +1838,7 @@ export default function OverviewPage() {
     markActed,
     handleBatchRespond,
     sendMessageAnswer,
+    stagePause,
   ])
 
   // ---- Context Drawer subject & clickable body chips ----
@@ -1826,7 +1858,10 @@ export default function OverviewPage() {
         sessionId: req.sessionId,
         workSessionId:
           req.source === 'entry' && req.entry.kind === 'bot_work_request'
-            ? req.entry.workSessionId
+            ? sessionKeyForHost(
+                req.entry.workSessionId,
+                resolveRecordTargetHost(req.hostId, req.entry.workHostId),
+              )
             : null,
         taskId: req.summary.task?.taskId ?? null,
         projectPath: req.projectPath,
@@ -1907,9 +1942,9 @@ export default function OverviewPage() {
     }
   }, [answeredHold, flatVisibleQueue])
 
-  // ---- Host filter dropdown choices (multi-host desktop only) ----
+  // ---- Host filter dropdown choices (with several hosts) ----
   const hostMenuItems = useMemo<MenuItem[]>(() => {
-    if (!namesHosts || isWeb) return []
+    if (!namesHosts) return []
     const current = effectiveHostFilter ?? ALL_HOSTS_MENU
     return [
       {
@@ -2205,8 +2240,8 @@ export default function OverviewPage() {
             <Icon icon={pageIcon('overview')} size={16} />
           </span>
           <h1 className="k-ov-topbar__title">{t('title')}</h1>
-          {namesHosts && !isWeb && hostMenuItems.length > 0 && (
-            <div className="app-region-no-drag">
+          {namesHosts && hostMenuItems.length > 0 && (
+            <div>
               <Dropdown
                 align="start"
                 items={hostMenuItems}
@@ -2229,7 +2264,7 @@ export default function OverviewPage() {
           )}
         </div>
 
-        <div className="k-ov-topbar__center app-region-no-drag">
+        <div className="k-ov-topbar__center">
           <SegmentedControl<OverviewTab>
             aria-label={t('workbench.tabsLabel')}
             value={tab}
@@ -2242,7 +2277,7 @@ export default function OverviewPage() {
           />
         </div>
 
-        <div className="k-ov-topbar__right app-region-no-drag">
+        <div className="k-ov-topbar__right">
           {canArchiveReports && (
             <Button
               variant="ghost"
@@ -2535,7 +2570,9 @@ export default function OverviewPage() {
                 ref={detailRef}
                 className="k-ov-stage"
                 aria-label={t('workbench.tabs.review')}
+                {...stagePause.handlers}
               >
+                <PausedTitle pause={stagePause.pause} />
                 {narrow && (
                   <div className="k-ov-narrow-bar">
                     <Button variant="ghost" size="xs" onClick={() => setNarrowView('list')}>

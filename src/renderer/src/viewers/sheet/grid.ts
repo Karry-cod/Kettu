@@ -51,6 +51,7 @@ import {
   type BookSelection,
   type BookStats,
 } from '@shared/artifact-runtime/workbook-sheet'
+import { limitCells, overlongTyping, type Overlong } from './cell-limit'
 import { copyOutside } from './copy'
 import { deferLongCells } from './long-cell'
 import {
@@ -82,6 +83,8 @@ export interface GridEvents {
   hovered: (at: CellAt | null) => void
   /** A long cell's text is about to be laid out for an edit, which blocks the page, or was. */
   opening: (now: boolean) => void
+  /** Text too long for a cell was typed or pasted; null once what is typed fits or is dropped. */
+  overlong: (over: Overlong | null) => void
   /** The user copied or cut cells; false leaves them to the grid to write to the clipboard. */
   copied: (text: string, html: string) => boolean
 }
@@ -96,10 +99,16 @@ export interface ShownChart {
 
 type Api = FUniver
 
-/** The font the grid gives cells that name none: the interface face. */
+/**
+ * The font the grid gives cells that name none: the interface face, as every name before the
+ * Chinese ones, since the platform's font goes by another name on each system.
+ */
 function interfaceFace(): string {
-  const family = getComputedStyle(document.body).fontFamily.split(',')[0] ?? ''
-  return family.replace(/["']/g, '').trim() || 'Inter'
+  const names = getComputedStyle(document.body)
+    .fontFamily.split(',')
+    .map((name) => name.replace(/["']/g, '').trim())
+  const chinese = names.indexOf('Platform Chinese')
+  return names.slice(0, chinese > 0 ? chinese : 1).join(', ') || 'system-ui'
 }
 
 export class Grid {
@@ -111,6 +120,9 @@ export class Grid {
   private loading = 0
   private editable = false
   private longCells: IDisposable | null = null
+  private limit: IDisposable | null = null
+  /** Edit was left with too much typed in a cell: a read-only grid would drop it on closing. */
+  private keptOpen = false
   private disposed = false
   private highlights: IDisposable[] = []
   /** Who redraws what lies over the grid when it scrolls, switches sheet or recalculates. */
@@ -180,8 +192,15 @@ export class Grid {
       this.events.moved()
       this.notify()
     })
-    on('SheetEditChanging', () => this.events.typing(true))
-    on('SheetEditEnded', () => this.events.typing(false))
+    on('SheetEditChanging', () => {
+      this.events.typing(true)
+      this.events.overlong(overlongTyping(this.univer))
+    })
+    on('SheetEditEnded', () => {
+      this.keptOpen = false
+      this.events.typing(false)
+      this.events.overlong(null)
+    })
     on('CellPointerUp', () => this.events.released())
     const hover = (api.Event as unknown as Record<string, string>).CellHover
     if (hover) {
@@ -261,6 +280,11 @@ export class Grid {
         () => this.editable,
         (now) => this.events.opening(now),
       )
+      this.limit ??= limitCells(
+        this.univer,
+        () => this.keptOpen,
+        (over) => this.events.overlong(over),
+      )
       this.sheetsKept = new Map(book.sheets.map((s, i) => [sheetId(i), keptOfSheet(s)] as const))
       this.showSheet(sheet)
       if (keep?.selection) this.select(keep.selection, false)
@@ -284,6 +308,7 @@ export class Grid {
     }
     this.listeners.length = 0
     this.longCells?.dispose()
+    this.limit?.dispose()
     this.clearHighlights()
     this.univer.dispose()
   }
@@ -293,6 +318,7 @@ export class Grid {
   }
 
   setEditable(editable: boolean): void {
+    this.keptOpen = !editable && (this.keptOpen || overlongTyping(this.univer) !== null)
     this.editable = editable
     this.book?.setEditable(editable)
   }
@@ -380,6 +406,47 @@ export class Grid {
         },
       ]
     })
+  }
+
+  /** The A1 address of the visible cell containing iframe point `(x, y)`, or null if none. */
+  cellAt(x: number, y: number): string | null {
+    const sheet = this.sheet()
+    if (!sheet) return null
+    const scroll = this.scrollOf(sheet)
+    const frozenRows = Math.max(0, sheet.getFrozenRows())
+    const frozenCols = Math.max(0, sheet.getFrozenColumns())
+    const maxRows = Math.min(SHEET_LIMITS.rows, Math.max(80, sheet.getMaxRows()))
+    const maxCols = Math.min(SHEET_LIMITS.columns, Math.max(30, sheet.getMaxColumns()))
+    const startRow = scroll?.sheetViewStartRow ?? 0
+    const startCol = scroll?.sheetViewStartColumn ?? 0
+    const rows: number[] = []
+    for (let r = 0; r < Math.min(frozenRows, maxRows); r++) rows.push(r)
+    for (let r = Math.max(frozenRows, startRow); r < Math.min(maxRows, startRow + 60); r++) {
+      rows.push(r)
+    }
+    const cols: number[] = []
+    for (let c = 0; c < Math.min(frozenCols, maxCols); c++) cols.push(c)
+    for (let c = Math.max(frozenCols, startCol); c < Math.min(maxCols, startCol + 30); c++) {
+      cols.push(c)
+    }
+    let hitRow = -1
+    for (const r of rows) {
+      const rect = this.cellRect(sheet, r, cols[0] ?? 0)
+      if (!rect) continue
+      if (y >= rect.top && y <= rect.bottom) {
+        hitRow = r
+        break
+      }
+      if (r >= frozenRows && rect.top > y) break
+    }
+    if (hitRow < 0) return null
+    for (const c of cols) {
+      const rect = this.cellRect(sheet, hitRow, c)
+      if (!rect) continue
+      if (x >= rect.left && x <= rect.right) return cellName({ row: hitRow, col: c })
+      if (c >= frozenCols && rect.left > x) break
+    }
+    return null
   }
 
   /**
