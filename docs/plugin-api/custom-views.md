@@ -108,7 +108,7 @@ The page's `kettu` is not the script's: it has no `kettu.call`.
 | In the page                                | Meaning                                                                                                          |
 | ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
 | `kettu.view`, `kettu.params`               | The view it is, and what it was opened with.                                                                     |
-| `kettu.locale`, `kettu.onLocale(listener)` | The language of the interface, and each change of it. It is also the `lang` of the page.                         |
+| `kettu.locale`, `kettu.onLocale(listener)` | The language of the app the page is in, and each change of it. It is also the `lang` of the page.                |
 | `kettu.theme`, `kettu.onTheme(listener)`   | `mode` (`light` or `dark`) and `tokens`, and each change of them.                                                |
 | `kettu.postMessage(message)`               | Tells the script something, as `ui.message`.                                                                     |
 | `kettu.onMessage(listener)`                | Hears what the script says with `ui.postMessage`. What came before the first listener is kept for it, up to 100. |
@@ -131,7 +131,7 @@ What a page said. It needs no permission and no entry under `events`, and it wak
 | `message` | JSON                     | What the page said.                                                                                           |
 | `frame`   | `string`                 | This one page, for an answer to it alone. It lasts as long as the page is open.                               |
 | `params`  | `Record<string, string>` | What it was opened with.                                                                                      |
-| `locale`  | `string`                 | The language of the interface.                                                                                |
+| `locale`  | `string`                 | [The language of the app that asks](./views.md#the-language-of-the-app-that-asks), when the page said it.     |
 | `subject` | `object`                 | In a [slot](./slots.md#views-in-slots): the card, file, code block or call of a tool the page is shown for.   |
 | `context` | `object`                 | Only with `sessions.summary`: [the session and project](./views.md#what-a-view-is-shown-beside) it is beside. |
 
@@ -139,7 +139,7 @@ The messages of a page come in the order it sent them, and a listener does not w
 
 `subject` comes with every message of the page, a whole file included, so keep a page about a large file from sending one for each move of the mouse. It does not change while the page is open: when the file is saved or the call ends, the page starts over.
 
-A message sent while the user is clicking or typing in the page is [the answer to a click](./interface.md#the-answer-to-a-click), so `ui.focusSession`, `ui.openArtifact` and `ui.openView` work from its listener.
+A message sent while the user is clicking or typing in the page is [the answer to a click](./interface.md#the-answer-to-a-click), so `ui.focusSession`, `ui.openArtifact`, `ui.compose` and `ui.openView` work from its listener.
 
 ## `ui.postMessage`
 

@@ -22,6 +22,7 @@ import {
   count,
   flag,
 } from '../fields'
+import { parseBotToolSet } from '@shared/bot-tools'
 import {
   type HostParams,
   MAX_ARCHIVED_LIST_LIMIT,
@@ -59,6 +60,7 @@ import {
   isBotHostProjectMode,
   BOT_MAX_TARGETS,
 } from '@shared/bots'
+import { parseCommentBatchMessage, type CommentBatchMessage } from '@shared/artifact-comments'
 import {
   type FromSession,
   parseFromSession,
@@ -71,6 +73,7 @@ import {
 import type { RemoteStarterRef } from '@shared/host-dispatch'
 import { IDLE_ARCHIVE_DAYS, isIdleArchiveDays } from '@shared/idle-archive'
 import { inspection, worktreeRequest } from '../git'
+import { isSessionGoalAction } from '@shared/session-goal'
 import {
   isSessionImportTier,
   MAX_DISCOVER_LIMIT,
@@ -116,6 +119,12 @@ const SEARCH_QUERY_CHARS = 200
 const RAW_HANDLE_CHARS = 16_384
 
 /** Checks the parameters of the `sessions.*`, `commands.*`, `permissions.*` methods. */
+/** The project a session is started from, which only means something in a folder it can have. */
+function projectOwner(o: Fields, platform: Platform): { projectOwner?: string } {
+  if (o.projectOwner === undefined || o.projectPath === null) return {}
+  return { projectOwner: absolutePath(o, 'projectOwner', platform) }
+}
+
 export function sessionsValidators(
   platform: Platform,
 ): ValidatorsOf<'sessions' | 'commands' | 'permissions'> {
@@ -259,6 +268,7 @@ export function sessionsValidators(
           hostId: refHostId,
           sessionId: refSessionId,
           ...(refHostName !== undefined ? { hostName: refHostName } : {}),
+          ...(parseBotToolSet(ref.tools) ? { tools: parseBotToolSet(ref.tools)! } : {}),
         }
       }
       const registerProject = optionalFlag(o, 'registerProject')
@@ -306,6 +316,7 @@ export function sessionsValidators(
         agentId: agentId(o),
         // null: no project, so the host makes a scratch folder.
         projectPath: validatedProjectPath,
+        ...projectOwner(o, platform),
         ...(parentId !== undefined ? { parentId } : {}),
         ...(options !== undefined ? { options } : {}),
         ...(provider !== undefined ? { provider } : {}),
@@ -324,6 +335,7 @@ export function sessionsValidators(
         ...(authorizedRoots !== undefined ? { authorizedRoots } : {}),
         ...(from !== undefined ? { from } : {}),
         ...(remoteStartedBy !== undefined ? { remoteStartedBy } : {}),
+        ...(bot && parseBotToolSet(o.botTools) ? { botTools: parseBotToolSet(o.botTools)! } : {}),
         ...(o.worktree !== undefined ? { worktree: worktreeRequest(o.worktree, platform) } : {}),
         ...(routable ? { routable: true as const } : {}),
         ...optionalRequestId(o),
@@ -340,6 +352,7 @@ export function sessionsValidators(
       return {
         agentId: agentId(o),
         projectPath: o.projectPath === null ? null : absolutePath(o, 'projectPath', platform),
+        ...projectOwner(o, platform),
         ...(parentId !== undefined ? { parentId } : {}),
         ...(options !== undefined ? { options } : {}),
         ...(provider !== undefined ? { provider } : {}),
@@ -722,6 +735,13 @@ export function sessionsValidators(
     },
     'sessions.attachEarly': session,
     'sessions.cancel': session,
+    'sessions.goalAction': (params) => {
+      const o = fields(params)
+      if (!isSessionGoalAction(o.action)) {
+        throw invalidParams('action must be pause, resume or cancel')
+      }
+      return { sessionId: sessionId(o), action: o.action }
+    },
     'sessions.runningWork': (params) => {
       const o = fields(params)
       if (!Array.isArray(o.sessionIds)) throw invalidParams('sessionIds must be a list')
@@ -799,6 +819,7 @@ export function sessionsValidators(
       }
     },
     'sessions.cancelContinue': session,
+    'sessions.planContinue': session,
     'sessions.resumeInterrupted': session,
     'sessions.dismissInterrupted': session,
     'sessions.dismissNotice': (params) => {
@@ -931,6 +952,34 @@ export function sessionsValidators(
       return { sessionId: sessionId(o), ...(o.undo === true ? { undo: true } : {}) }
     },
     'sessions.sideAgents': session,
+    'sessions.sides': session,
+    'sessions.sideOpen': session,
+    'sessions.sideAccess': (params) => {
+      const o = fields(params)
+      const { access } = o
+      if (access !== 'read' && access !== 'follow') {
+        throw invalidParams('access must be "read" or "follow"')
+      }
+      return { sessionId: sessionId(o), access }
+    },
+    'sessions.sideMark': (params) => {
+      const o = fields(params)
+      const passage = fields(o.passage)
+      const start = nonNegInt(passage, 'start')
+      const end = nonNegInt(passage, 'end')
+      if (end <= start) throw invalidParams('end must come after start')
+      return {
+        sessionId: sessionId(o),
+        passage: { entryId: string(passage, 'entryId', ACP_ID_CHARS), start, end },
+      }
+    },
+    'sessions.sideKeep': session,
+    'sessions.sideDigest': (params) => {
+      const o = fields(params)
+      const language = optionalLanguageTag(o)
+      return { sessionId: sessionId(o), ...(language === undefined ? {} : { language }) }
+    },
+    'sessions.sideApart': session,
     'sessions.fork': (params) => {
       const o = fields(params)
       const entryId = optionalString(o, 'entryId', ACP_ID_CHARS)
@@ -1172,12 +1221,19 @@ export function sessionsValidators(
           ...(o.expected === undefined ? {} : { expected: inspection(o.expected, platform) }),
         }
       }
+      if (o.op === 'recheck_gone') {
+        return {
+          sessionId: id,
+          op: 'recheck_gone' as const,
+          ...(o.turnEndedAt === undefined ? {} : { turnEndedAt: count(o, 'turnEndedAt') }),
+        }
+      }
       if (o.op === 'sync') {
         const delivery = parseBotDelivery(o.delivery)
         if (!delivery) throw invalidParams('delivery must be a Bot delivery')
         return { sessionId: id, op: 'sync' as const, delivery }
       }
-      throw invalidParams('op must be read, sync or clean')
+      throw invalidParams('op must be read, sync, clean or recheck_gone')
     },
     'sessions.dispatchRemote': (params) => {
       const o = fields(params)
@@ -1232,6 +1288,12 @@ export function sessionsValidators(
           `comments must be a count from 1 and a text of 1 to ${QUEUED_COMMENTS_TEXT} characters`,
         )
       }
+      let commentBatch: CommentBatchMessage | undefined
+      if (o.commentBatch !== undefined) {
+        const parsed = parseCommentBatchMessage(o.commentBatch)
+        if (!parsed) throw invalidParams('commentBatch must be a valid artifact comment batch')
+        commentBatch = parsed
+      }
       const language = optionalLanguageTag(o)
       return {
         sessionId: sessionId(o),
@@ -1239,6 +1301,7 @@ export function sessionsValidators(
         ...(o.comments === undefined
           ? {}
           : { comments: { count: o.comments.count, text: o.comments.text } }),
+        ...(commentBatch !== undefined ? { commentBatch } : {}),
         ...(language !== undefined ? { language } : {}),
         ...optionalRequestId(o),
       }
@@ -1278,7 +1341,21 @@ export function sessionsValidators(
     },
     'sessions.restoreUnqueued': queueItem,
     'sessions.discardUnqueued': queueItem,
-    'sessions.steer': queueItem,
+    'sessions.steer': (params) => {
+      const o = fields(params)
+      if (o.quickReply !== undefined && o.quickReply !== true) {
+        throw invalidParams('quickReply must be true')
+      }
+      return {
+        sessionId: sessionId(o),
+        itemId: string(o, 'itemId', ID_CHARS),
+        ...(o.quickReply === true ? { quickReply: true as const } : {}),
+      }
+    },
+    'sessions.interruptSteer': (params) => {
+      const o = fields(params)
+      return { sessionId: sessionId(o), entryId: string(o, 'entryId', ACP_ID_CHARS) }
+    },
     'sessions.sendOriginal': (params) => {
       const o = fields(params)
       return { sessionId: sessionId(o), entryId: string(o, 'entryId', ACP_ID_CHARS) }
@@ -1310,7 +1387,13 @@ export function sessionsValidators(
       if (typeof value === 'string' && (value.length === 0 || value.length > TEXT_CHARS)) {
         throw invalidParams(`value must be 1 to ${TEXT_CHARS} characters`)
       }
-      return { sessionId: sessionId(o), optionId: string(o, 'optionId', ID_CHARS), value }
+      const remember = optionalFlag(o, 'remember')
+      return {
+        sessionId: sessionId(o),
+        optionId: string(o, 'optionId', ID_CHARS),
+        value,
+        ...(remember !== undefined ? { remember } : {}),
+      }
     },
     'sessions.refreshModels': session,
     'sessions.applyMcp': session,
@@ -1356,7 +1439,7 @@ export function sessionsValidators(
       let scope: SessionPinScope | undefined
       if (o.scope !== undefined) {
         if (!isSessionPinScope(o.scope)) {
-          throw invalidParams('scope must be global or project')
+          throw invalidParams('scope must be global, project or sidebar')
         }
         scope = o.scope
       }

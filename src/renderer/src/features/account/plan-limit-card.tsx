@@ -10,7 +10,7 @@ import { ProviderMark } from '@renderer/components/providers/provider-mark'
 import { PlanRings } from '@renderer/components/plan-rings'
 import { HoverCard, HoverCardContent, HoverCardTrigger } from '@renderer/components/ui/hover-card'
 import { useHostInfo } from '@renderer/features/session/composer/host-info'
-import { PlanPart } from '@renderer/features/session/composer/usage'
+import { PlanPart } from '@renderer/features/session/composer/usage-popover'
 import { HostIcon } from '@renderer/features/settings/remote-parts'
 import { opensOnPress } from '@renderer/features/theme-components/opens-on-press'
 import { LimitsPart } from '@renderer/features/usage/limits-part'
@@ -219,7 +219,7 @@ function ResetBadge({ resets, inline = false }: { resets: CardResets; inline?: b
   return (
     <span
       className={cn(
-        'flex h-3.5 shrink-0 items-center justify-center gap-0.5 rounded-full bg-[color-mix(in_srgb,var(--shell-accent)_14%,var(--bg-surface))] px-1.25 text-badge leading-3.5 font-medium text-(--primary-foreground) tabular',
+        'flex h-3.5 shrink-0 items-center justify-center gap-0.5 rounded-full bg-[color-mix(in_srgb,var(--shell-accent)_9%,var(--bg-surface))] px-1.25 text-badge leading-3.5 font-medium text-link tabular',
         !inline && 'absolute -right-1.5 -bottom-px shadow-[0_0_0_1.5px_var(--bg-surface)]',
       )}
     >

@@ -126,15 +126,33 @@ export function isMultiRepoProject(
   return projectGitRepositories(project).length > 1
 }
 
+/** Whether `folderPath` is one of the project's folders or a repository found in them. */
+function projectHasRepoPath(
+  project: Pick<Project, 'path' | 'folders' | 'repositories'>,
+  folderPath: string,
+): boolean {
+  return (
+    sameRepoPath(project.path, folderPath) ||
+    (project.folders?.some((folder) => sameRepoPath(folder, folderPath)) ?? false) ||
+    (project.repositories?.some((repo) => sameRepoPath(repo.path, folderPath)) ?? false)
+  )
+}
+
 /**
  * Finds the project that owns `folderPath` directly (primary path or added folders) or contains it
- * as one of its discovered repositories.
+ * as one of its discovered repositories. `startedFrom`, the project of the session that works
+ * there, is the one when it has the folder too.
  */
 export function findProjectForRepoPath(
   projects: readonly Project[],
   folderPath: string | null | undefined,
+  startedFrom?: string | null,
 ): Project | undefined {
   if (!folderPath) return undefined
+  if (startedFrom) {
+    const project = projects.find((p) => sameRepoPath(p.path, startedFrom))
+    if (project && projectHasRepoPath(project, folderPath)) return project
+  }
   const direct =
     projects.find((p) => sameRepoPath(p.path, folderPath)) ??
     projects.find((p) => p.folders?.some((f) => sameRepoPath(f, folderPath))) ??
@@ -163,6 +181,13 @@ export function findProjectForRepoPath(
   return best
 }
 
+/** Every project that has `folderPath`, the one it is found for first. */
+export function projectsWithRepoPath(projects: readonly Project[], folderPath: string): Project[] {
+  const found = findProjectForRepoPath(projects, folderPath)
+  const others = projects.filter((p) => p !== found && projectHasRepoPath(p, folderPath))
+  return found ? [found, ...others] : others
+}
+
 /** Total uncommitted file count from a live `GitStatus`. */
 export function statusChangedCount(status: GitStatus | undefined): number {
   if (!status?.repo) return 0
@@ -178,7 +203,8 @@ export function taskRepositoryBranch(
   summary: RepositorySummary | undefined,
   taskBranch: string,
 ): string | null {
-  return summary && !summary.failed ? summary.branch : taskBranch
+  if (!summary || summary.failed) return taskBranch
+  return summary.branch ?? summary.detachedAt?.slice(0, 7) ?? null
 }
 
 export interface ResolveActiveRepositoryInput {
@@ -353,7 +379,7 @@ export function mergeRepositoryItems(
     const liveReady = !!live?.repo
     const branch = liveReady
       ? (live.head.branch ?? (live.head.detached ? (live.head.oid?.slice(0, 7) ?? null) : null))
-      : (summary?.branch ?? null)
+      : (summary?.branch ?? summary?.detachedAt?.slice(0, 7) ?? null)
     const upstream = liveReady ? (live.upstream?.name ?? null) : (summary?.upstream ?? null)
     const ahead = liveReady ? (live.upstream?.ahead ?? 0) : (summary?.ahead ?? 0)
     const behind = liveReady ? (live.upstream?.behind ?? 0) : (summary?.behind ?? 0)

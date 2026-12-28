@@ -20,6 +20,7 @@ import {
   type MessagePortMain,
 } from 'electron'
 import { ATTENTION_SETTING } from '@shared/attention'
+import { hostOfSessionKey, rawSessionId } from '@shared/session-keys'
 import { electronApp } from '@electron-toolkit/utils'
 import { ARTIFACT_ID, parseArtifactRef } from '@shared/artifacts'
 import { BROWSER_PARTITION, isDraftBrowserSession, sessionBrowserTabsOf } from '@shared/browser'
@@ -70,9 +71,11 @@ import type { ComputerHold } from '@shared/computer-use'
 import type { SettingFacts } from '@shared/host-control'
 import {
   DEFAULT_INBOX_DIR_NAME,
-  marketplaceCatalogEnabled,
+  effectiveDesktopCloudEnabled,
+  isOnboardingModeSelected,
   orderedEnabledOwnRelays,
   resolveEffectiveBrowserProxy,
+  shownReduceMotion,
   stepZoom,
   type SettingsFile,
   type ZoomStep,
@@ -92,19 +95,15 @@ import { accountFile, loadAccountDeviceId } from './account/store'
 import { AgentFolders } from './agent-folders'
 import { AgentHost, followProjectMoves } from './agent-host'
 import { Artifacts, disableDnsPrefetching } from './artifacts'
+import { artifactsHostBridge } from './artifacts/host-bridge'
 import { artifactScheme } from './artifacts/protocol'
 import { RemoteArtifacts } from './artifacts/remote'
-import {
-  GenUiFrames,
-  genUiHost,
-  genUiScheme,
-  guardGenUiFrames,
-  serveGenUiFrames,
-} from './genui/frames'
+import { GenUiFrames, genUiScheme, guardGenUiFrames, serveGenUiFrames } from './genui/frames'
 import { renderDecisionHtmlPng } from './genui/render-png'
 import { appPageUrl, appScheme, serveAppPage } from './app-page'
 import { AppStateStore } from './app-state'
 import { cleanStaleMounts } from './appimage'
+import { cleanStaleCrashpadHandlers } from './mac-crashpad'
 import { BetaVerificationService } from './beta-verification'
 import {
   APP_USER_MODEL_ID,
@@ -148,14 +147,25 @@ import { AreaCapture } from './area-capture'
 import { GlobalShortcut, toggleMainWindow } from './global-shortcut'
 import { HostAdmin } from './host-admin'
 import { HostMedia } from './host-media'
-import { HostSessions } from './host-sessions'
+import { createOnDemandHostWaker, HostSessions } from './host-sessions'
 import type { BotRemoteAnswer, BotRemoteCall } from '@shared/bots'
-import type { HostBridgeAnswer, HostBridgeCall } from '@shared/host-dispatch'
+import {
+  toHostTargetProject,
+  type HostBridgeAnswer,
+  type HostBridgeCall,
+} from '@shared/host-dispatch'
 import { MAX_PINNED_MODELS, type HostEvent } from '@shared/agent-host'
 import { DYNAMIC_ISLAND_PLUGIN_ID, PROTOCOL_BRIDGE_PLUGIN_ID } from '@shared/native-plugins'
 import type { PortChannel } from '@shared/port-channel'
 import { locale as currentLocale, islandHelperStrings, islandT, setLocale, t } from './i18n'
+import {
+  enableMainExposeGcSwitch,
+  scheduleMainStartupGc,
+  type MainStartupGcHandle,
+} from './idle-gc'
 import { IslandBridge } from './island/bridge'
+import { listIslandDisplays, watchIslandDisplays, watchWindowDisplay } from './island/displays'
+import { registerIslandDriver } from './island/driver'
 import { ISLAND_HOST_EVENTS } from './island/host-feed'
 import { appUpdate } from './island/notices'
 import { bundledIslandHelperFile, spawnIslandHelper } from './island/helper'
@@ -220,6 +230,7 @@ import {
 import { Sharing } from './sharing'
 import { KettuUnauthorized } from './sharing/kettu'
 import { onceFetch, type OnceSession } from './sharing/once'
+import { createDesktopNetworkGate, reconcileDesktopAccountChange } from './onboarding-network-gate'
 import { restrictPermissions } from './permissions'
 import { QuitFlow } from './quit'
 import { loadStoredDevices } from './remote-devices'
@@ -313,7 +324,7 @@ import { BUILTIN_THEME_ID, resolveThemeIcons } from '@shared/themes'
 import type { PowerState } from '@shared/ipc'
 import { KettuTray } from './tray'
 import { TrayHostAgentsFeed } from './tray-host-agents'
-import { openTrayTarget, TrayPanel } from './tray-panel'
+import { openIslandTarget, openTrayTarget, TrayPanel } from './tray-panel'
 import { TRAY_HOST_EVENTS } from '@shared/tray'
 import { Updater } from './updater'
 import { clearUpdateResume, saveUpdateResume } from './update-resume'
@@ -384,6 +395,7 @@ const chromiumFeatures = [
   ...(process.platform === 'linux' ? ['OverlayScrollbar'] : []),
 ]
 app.commandLine.appendSwitch('enable-features', chromiumFeatures.join(','))
+enableMainExposeGcSwitch(app.commandLine)
 
 // Set before anything reads the data folder and before the single-instance lock, which Electron
 // keys on it.
@@ -595,39 +607,36 @@ async function start(): Promise<void> {
   // Chromium's native Windows/macOS/Linux proxy stack (including PAC and bypass rules).
   const systemProxySession = session.fromPartition('kettu-system-proxy', { cache: false })
   const systemProxyReady = systemProxySession.setProxy({ mode: 'system' })
-  // Off, nothing of this computer reaches Kettu's services: the account, relay, push and sharing.
-  const cloudOn = (): boolean => settings.get().cloud.enabled
-  const marketCatalogOn = (): boolean => marketplaceCatalogEnabled(settings.get().cloud)
   let accountBase = ACCOUNT_URL
   try {
     accountBase = accountBaseUrl(process.env)
   } catch (error) {
     log.error(`Signing in to ${ACCOUNT_URL} instead`, error)
   }
+  const networkGate = createDesktopNetworkGate(() => settings.get(), accountBase)
+  const { modeSelected, cloudOn, marketCatalogOn } = networkGate
   // The Kettu account's requests and avatars, on a session of their own for the same reasons.
   const accountSession = session.fromPartition('kettu-account')
   let accountProxy = accountSession.setProxy(sessionProxy(settings.get().proxy))
-  const accountFetch = guardKettuFetch(
-    async (url, init) => {
-      await accountProxy
-      return accountSession.fetch(url, init) as unknown as Promise<Response>
-    },
-    cloudOn,
-    [accountBase],
-  )
-  // Anonymous public Marketplace catalog reads stay isolated from `accountSession` so Local-mode
-  // catalog calls carry no account cookies, cache, or account-fetch access.
+  const accountFetch = networkGate.sessionFetch(accountSession, () => accountProxy, {
+    extraUrls: [accountBase],
+  })
+  // Anonymous public Marketplace catalog reads stay isolated from `accountSession`.
   const marketPublicSession = session.fromPartition('kettu-marketplace-public', { cache: false })
   let marketPublicProxy = marketPublicSession.setProxy(sessionProxy(settings.get().proxy))
-  const marketPublicFetch = guardKettuFetch(
-    async (url, init) => {
-      await marketPublicProxy
-      return marketPublicSession.fetch(url, init) as unknown as Promise<Response>
-    },
-    cloudOn,
-    [accountBase],
-    { publicMarketplace: marketCatalogOn },
-  )
+  const marketPublicFetch = networkGate.sessionFetch(marketPublicSession, () => marketPublicProxy, {
+    extraUrls: [accountBase],
+    publicMarketplace: true,
+  })
+  networkGate.guardSessions([
+    session.defaultSession,
+    avatarsSession,
+    releaseNotesSession,
+    extensionUpdatesSession,
+    nativePluginsSession,
+    accountSession,
+    marketPublicSession,
+  ])
   const accountAvatars = new Avatars(accountFetch, (url) =>
     accountAvatarRequestUrl(url, accountBase),
   )
@@ -824,6 +833,8 @@ async function start(): Promise<void> {
   setBadgeEnabled(settings.get().notifications.badge)
   // Shown while general.trayIcon is on, whatever closing the window does. The updater is made later.
   let checkForUpdates = (): void => {}
+  // Bound once QuitFlow is constructed so tray, panel, and menu all share one restart path.
+  let restartApp = (): void => {}
   // Bound to hide covering BrowserViews once BrowserViews is created below.
   let reloadAppWindow = (target: BrowserWindow | null): boolean => reloadMainWindow(target)
   // The panel's page reads its settings as it starts, so it opens only once main answers calls.
@@ -834,6 +845,7 @@ async function start(): Promise<void> {
       ? new TrayPanel({
           systemLocale,
           open: (target) => openTrayTarget(target),
+          restart: () => restartApp(),
           quit: () => app.quit(),
           toggle: (which, action) => {
             if (which === 'island') {
@@ -884,8 +896,10 @@ async function start(): Promise<void> {
       target.focus()
       reloadAppWindow(target)
     },
+    restart: () => restartApp(),
     quit: () => app.quit(),
     newSession: () => sendCommand({ kind: 'new-session' }),
+    shortcuts: () => settings.get().shortcuts,
     // As the app menu's item does: Updates shows the answer, the window being closed or not.
     checkForUpdates: () => {
       sendCommand({ kind: 'open-settings', section: 'updates' })
@@ -939,13 +953,19 @@ async function start(): Promise<void> {
   const hostSessionsRef: { current: HostSessions | null } = { current: null }
   let remoteBrowserRef: RemoteBrowser | null = null
   const browserSessionHostOf = (sessionId: string): string | null =>
-    remoteBrowserRef?.hostOf(sessionId) ?? hostSessionsRef.current?.hostOfSession(sessionId) ?? null
+    hostOfSessionKey(sessionId) ??
+    remoteBrowserRef?.hostOf(sessionId) ??
+    hostSessionsRef.current?.hostOfSession(sessionId) ??
+    null
   const browserTabsReporter = new BrowserTabsReporter({
     hostOf: browserSessionHostOf,
     reportLocal: (sessionId, tabs) => hostRef.current?.browserTabs(sessionId, tabs),
     syncLocal: (sessions) => hostRef.current?.syncBrowserTabs(sessions),
     reportRemote: (hostId, sessionId, tabs) =>
-      hostSessionsRef.current?.request(hostId, 'browser.reportTabs', { sessionId, tabs }) ?? false,
+      hostSessionsRef.current?.request(hostId, 'browser.reportTabs', {
+        sessionId: rawSessionId(sessionId),
+        tabs,
+      }) ?? false,
   })
   const browserViews = new BrowserViews({
     window: currentWindow,
@@ -958,6 +978,7 @@ async function start(): Promise<void> {
       }
     },
     dialogOpened: (tabId, type, accepted) => browserTools?.dialogOpened(tabId, type, accepted),
+    navigationNotice: (tabId, message) => browserTools?.navigationNotice(tabId, message),
     control: (sessionId) => browserTools?.control(sessionId) ?? IDLE_CONTROL,
     isInjecting: (tabId) => browserTools?.isInjecting(tabId) ?? false,
     overlayRequest: (sessionId, request) => {
@@ -1071,10 +1092,7 @@ async function start(): Promise<void> {
     appVersion: app.getVersion(),
     platform: process.platform,
     arch: process.arch,
-    fetch: async (url, init) => {
-      await extensionUpdatesProxy
-      return extensionUpdatesSession.fetch(url, init) as unknown as Promise<Response>
-    },
+    fetch: networkGate.sessionFetch(extensionUpdatesSession, () => extensionUpdatesProxy),
     settings: () => settings.get(),
     appState,
     listInstances: () => externalBrowser.listExtensionInstances(),
@@ -1205,7 +1223,7 @@ async function start(): Promise<void> {
     file: marketKeysFile(userDataPath),
     cipher: identityCipher,
     plainTextAllowed: false,
-    servers: () => settings.get().marketplace.mcp,
+    servers: () => settings.marketServers(),
     changed: (contents) => {
       hostRef.current?.pushMarketKeys(contents)
       configSyncRef?.localChanged()
@@ -1269,16 +1287,19 @@ async function start(): Promise<void> {
       const mirrors = mirrorSourcesFromSignedList(appState.get().updateSources)
       return {
         downloadSource: settings.get().updates.source,
-        cloudEnabled: settings.get().cloud.enabled,
+        cloudEnabled: cloudOn(),
         mirrorSources: mirrors.mirrorSources,
         connectTimeoutMs: mirrors.connectTimeoutMs,
         stallTimeoutMs: mirrors.stallTimeoutMs,
       }
     },
-    fetcher: async (url, init) => {
-      await nativePluginsProxy
-      return nativePluginsSession.fetch(url, init) as unknown as Promise<NativePluginFetchResponse>
-    },
+    fetcher: networkGate.sessionFetch(
+      nativePluginsSession,
+      () => nativePluginsProxy,
+    ) as unknown as (
+      url: string,
+      init?: { headers?: Record<string, string>; signal?: AbortSignal },
+    ) => Promise<NativePluginFetchResponse>,
     // A development run installs a bridge built by `pnpm build:bridge`; releases download it.
     bundledSource: (id) =>
       id === DYNAMIC_ISLAND_PLUGIN_ID
@@ -1292,8 +1313,6 @@ async function start(): Promise<void> {
     keptRecalls: () => keptRecalls(userDataPath, logNativePlugins),
     onChanged: (snapshot) => broadcast('native-plugins:changed', snapshot),
   })
-  // 防止 nativePlugins 与 settings.notifications.island 双向同步时产生重入循环。
-  let syncingIslandSetting = false
   // Every host signed in to an account says its plan limit notices; this computer says each once.
   const repeatedNotices = new RepeatedNotices()
   const colorMode = (): 'light' | 'dark' => (nativeTheme.shouldUseDarkColors ? 'dark' : 'light')
@@ -1314,8 +1333,9 @@ async function start(): Promise<void> {
         : settings.get().notifications[ATTENTION_SETTING[kind]],
     windowFocused: appFocused,
     colorMode,
-    reduceMotion: () => settings.get().appearance.reduceMotion,
+    reduceMotion: () => shownReduceMotion(settings.get().appearance),
     style: () => settings.get().notifications.islandStyle,
+    display: () => settings.get().notifications.islandDisplay,
     version: app.getVersion(),
     locale: () => currentLocale(),
     limitView: () => settings.get().usage.limits,
@@ -1336,31 +1356,7 @@ async function start(): Promise<void> {
     // Another host's session is read and answered through the relay the windows use.
     callRemote: (hostId, method, params) => hostSessions.call(hostId, method, params),
     openRemotes: () => hostSessions.openHosts(),
-    open: (target) => {
-      if (target?.kind === 'task') {
-        sendCommand({ kind: 'open-task', taskId: target.taskId })
-        return
-      }
-      if (target?.kind === 'overview-request') {
-        sendCommand({
-          kind: 'open-overview-request',
-          sessionId: target.sessionId,
-          entryId: target.entryId,
-        })
-        return
-      }
-      openTrayTarget(
-        target === null
-          ? { kind: 'app' }
-          : target.kind === 'new-session'
-            ? { kind: 'new-session' }
-            : {
-                kind: 'session',
-                sessionId: target.sessionId,
-                ...(target.entryId !== undefined ? { entryId: target.entryId } : {}),
-              },
-      )
-    },
+    open: openIslandTarget,
     updateStatus: () => updaterMade?.getStatus() ?? null,
     pluginLines: () =>
       Object.entries(settings.get().appearance.pluginSlots)
@@ -1390,42 +1386,11 @@ async function start(): Promise<void> {
     localPlatform: process.platform,
     snapshot: islandSnapshot,
   })
-  // 将 Dynamic Island 注册为 ClientNativePluginHost 的首个官方 Tier 3 试点驱动。
-  nativePlugins.registerDriver({
-    id: DYNAMIC_ISLAND_PLUGIN_ID,
-    getRunState: () => island.state(),
-    sync: ({ installed, enabled }) => {
-      const active = installed && enabled
-      if (settings.get().notifications.island !== active) {
-        syncingIslandSetting = true
-        try {
-          settings.update({ notifications: { island: active } })
-        } finally {
-          syncingIslandSetting = false
-        }
-      }
-      island.settingsChanged()
-    },
-    restart: async ({ installed, enabled }) => {
-      if (!installed) return
-      if (enabled && !settings.get().notifications.island) {
-        syncingIslandSetting = true
-        try {
-          settings.update({ notifications: { island: true } })
-        } finally {
-          syncingIslandSetting = false
-        }
-      }
-      if (island.state().state === 'failed') {
-        island.retry()
-        return
-      }
-      await island.stopAndWait()
-      island.settingsChanged()
-    },
-    stop: async () => {
-      await island.stopAndWait()
-    },
+  const islandDriver = registerIslandDriver({
+    nativePlugins,
+    settings,
+    island,
+    log: nativePluginsLog,
   })
   registerProtocolBridge(nativePlugins, {
     appVersion: app.getVersion(),
@@ -1475,25 +1440,23 @@ async function start(): Promise<void> {
     .catch((error: unknown) => {
       nativePluginsLog.error('初始化客户端原生插件宿主失败', error)
     })
-  // 启动后延迟静默检查独立频道原生插件更新，之后每 6 小时周期复查，避免拖慢冷启动。
-  const NATIVE_PLUGINS_UPDATE_INTERVAL_MS = 6 * 60 * 60_000
-  const checkNativePluginUpdates = (): void => {
-    void nativePluginsReady.then(() => nativePlugins.checkForUpdates().catch(() => undefined))
-  }
-  const nativePluginsUpdateTimer = setTimeout(checkNativePluginUpdates, 30_000)
-  nativePluginsUpdateTimer.unref?.()
-  const nativePluginsUpdateInterval = setInterval(
-    checkNativePluginUpdates,
-    NATIVE_PLUGINS_UPDATE_INTERVAL_MS,
-  )
-  nativePluginsUpdateInterval.unref?.()
+  const startNativePluginUpdateChecks = (immediate: boolean): void =>
+    nativePlugins.startBackgroundUpdateChecks({
+      immediate,
+      delayMs: 30_000,
+      intervalMs: 6 * 60 * 60_000,
+      ready: nativePluginsReady,
+    })
+  if (modeSelected()) startNativePluginUpdateChecks(false)
   nativeTheme.on('updated', () => island.appearanceChanged())
   nativeTheme.on('updated', () => agentHost.pushColorMode(colorMode()))
+  let startupGc: MainStartupGcHandle | null = null
   const stopWatchingThemes = watchThemeFolder(themesDir, () => themes.refresh({ rescan: true }))
   app.on('will-quit', () => {
+    startupGc?.cancel()
+    startupGc = null
     stopWatchingThemes()
-    clearTimeout(nativePluginsUpdateTimer)
-    clearInterval(nativePluginsUpdateInterval)
+    nativePlugins.stopBackgroundUpdateChecks()
     island.quit()
     void nativePlugins.dispose()
   })
@@ -1520,11 +1483,12 @@ async function start(): Promise<void> {
     return keys.default ?? null
   }
   const buildHostSettings = (file: SettingsFile = settings.get()) => {
+    const selected = isOnboardingModeSelected(file.onboarding)
     const keys = ownRelayKeysRef()
     const own = file.remote.ownRelay
     const orderedOwns = orderedEnabledOwnRelays(file.remote)
     const resolved = resolveBotWebhookRoute({
-      cloudEnabled: file.cloud.enabled,
+      cloudEnabled: effectiveDesktopCloudEnabled(file),
       signedIn: accountSignedInRef(),
       officialRelayEnabled: file.remote.relay,
       officialAccessToken: null,
@@ -1543,7 +1507,7 @@ async function start(): Promise<void> {
       webhookRelayId: file.remote.webhookRelayId,
     })
     return {
-      ...hostSettings(file, systemLocale),
+      ...hostSettings(file, systemLocale, { onboardingPending: !selected }),
       webhookRoute: resolved.info,
     }
   }
@@ -2111,7 +2075,6 @@ async function start(): Promise<void> {
     const status = account.status()
     if (status.state === 'signed-in') {
       facts['account.account'] = status.account.email
-      facts['account.plan'] = status.plan?.name ?? null
       facts['account.subscription'] = status.subscription
       facts['account.points'] = status.points
       if (status.plan && status.usage) {
@@ -2161,7 +2124,11 @@ async function start(): Promise<void> {
         attention as HostAttention,
         settings.get(),
         (sessionId, requestId, optionId) =>
-          hostSessions.request(hostId, 'permissions.respond', { sessionId, requestId, optionId }),
+          hostSessions.request(hostId, 'permissions.respond', {
+            sessionId: rawSessionId(sessionId),
+            requestId,
+            optionId,
+          }),
         { id: hostId, name: hostDisplayName(host) },
       )
     },
@@ -2197,10 +2164,24 @@ async function start(): Promise<void> {
       island.remoteEvent(hostId, event)
       closeRemoteReminder(hostId, event)
       trayHostAgents?.event(hostId, event)
+      const typed = event as HostEvent
+      if (typed?.type === 'projects.changed') {
+        const known = remoteHost.hosts?.find((h) => h.id === hostId)
+        const projects = known
+          ? typed.projects
+              .filter((p) => !p.missing)
+              .map((p) => toHostTargetProject(p, known.platform))
+          : undefined
+        agentHost.pushBotRemoteEvent({
+          kind: 'projects_changed',
+          hostId,
+          ...(projects ? { projects } : {}),
+        })
+        return
+      }
       const wantsBot = agentHost.wantsBotRemoteEvents
       const wantsBridge = agentHost.wantsHostBridgeEvents
       if (!wantsBot && !wantsBridge) return
-      const typed = event as HostEvent
       if (typed?.type === 'session.summary') {
         const s = typed.summary
         if (wantsBot) {
@@ -2213,6 +2194,19 @@ async function start(): Promise<void> {
             summary: s,
           })
         }
+      } else if (typed?.type === 'bot.handoffSettled' && wantsBot) {
+        agentHost.pushBotRemoteEvent({
+          kind: 'handoff_settled',
+          hostId,
+          handoffId: typed.handoffId,
+          botId: typed.botId,
+          botName: typed.botName,
+          botHandle: typed.botHandle,
+          status: typed.status,
+          summary: typed.summary,
+          endedAt: typed.endedAt,
+          ...(typed.files ? { files: typed.files } : {}),
+        })
       } else if (typed?.type === 'session.removed') {
         if (wantsBot) {
           agentHost.pushBotRemoteEvent({
@@ -2242,6 +2236,13 @@ async function start(): Promise<void> {
     },
     media: hostMedia,
     directWindowEvents: true,
+    wakeOnDemand: (hostId) => onDemandWaker.trigger(hostId),
+  })
+  const onDemandWaker = createOnDemandHostWaker({
+    hosts: () => remoteHost.hosts,
+    sessions: hostSessions,
+    wakeSsh: (hostId) => remoteHost.manageSshHost(hostId, { kind: 'reconnect' }),
+    wakeWsl: (hostId) => remoteHost.manageWslHost(hostId, { kind: 'wake' }),
   })
   hostSessionsRef.current = hostSessions
   if (trayPanel) {
@@ -2272,7 +2273,7 @@ async function start(): Promise<void> {
               ? await ownRelayCaps.ensure(own.url, own.pin)
               : null
         const resolved = resolveBotWebhookRoute({
-          cloudEnabled: file.cloud.enabled,
+          cloudEnabled: effectiveDesktopCloudEnabled(file),
           signedIn: signedIn(),
           officialRelayEnabled: file.remote.relay,
           officialAccessToken: current?.token ?? null,
@@ -2298,6 +2299,7 @@ async function start(): Promise<void> {
         }
       },
       callHost: (hostId, method, payload) => hostSessions.call(hostId, method, payload),
+      ensureHostOnline: (hostId) => onDemandWaker.ensureOnline(hostId),
     })
   }
   hostBridgeHandler = async (call: HostBridgeCall): Promise<HostBridgeAnswer> => {
@@ -2306,6 +2308,7 @@ async function start(): Promise<void> {
       hosts: remoteHost.hosts ?? [],
       openHostIds: new Set(hostSessions.openHosts()),
       callHost: (hostId, method, payload) => hostSessions.call(hostId, method, payload),
+      ensureHostOnline: (hostId) => onDemandWaker.ensureOnline(hostId),
       remoteDesktopAgentCall: (agentCall) =>
         remoteDesktop.handleAgentCall(
           agentCall.deviceId,
@@ -2855,36 +2858,15 @@ async function start(): Promise<void> {
     })
   const genUiFrames = new GenUiFrames()
   const artifacts = new Artifacts({
-    content: (ref, version) => {
-      const { hostId, id } = artifactOn(ref)
-      return hostId === null
-        ? agentHost.artifactContent(id, version)
-        : remoteArtifacts.content(hostId, id, version)
-    },
-    ready: (ref, version, paths) => {
-      const { hostId, id } = artifactOn(ref)
-      return hostId === null ? Promise.resolve() : remoteArtifacts.fetch(hostId, id, version, paths)
-    },
+    ...artifactsHostBridge(agentHost, remoteArtifacts, artifactOn),
     contentDir: join(userDataPath, 'artifacts', 'content'),
     remoteDir: remoteArtifactsDir,
     thumbnailDir: join(userDataPath, 'artifacts', 'thumbnails'),
     importFile: (path, project) => agentHost.artifactImport(path, project),
-    runtime: (ref, message, answer) => {
-      const { hostId, id } = artifactOn(ref)
-      return hostId === null
-        ? agentHost.artifactRuntime(id, message, answer)
-        : remoteArtifacts.runtime(hostId, id, message, answer)
-    },
     viewersDir: join(__dirname, '../viewers'),
     shortcuts: () => settings.get().shortcuts.overrides,
     captureArea: () => settings.get().shortcuts.captureArea,
     passesKeys: (frame) => genUiFrames.passesKeys(frame),
-    exportVersion: (ref, version, format, sheet, results) => {
-      const { hostId, id } = artifactOn(ref)
-      return hostId === null
-        ? agentHost.artifactExport(id, version, format, sheet, results)
-        : remoteArtifacts.exportVersion(hostId, id, version, format, sheet, results)
-    },
   })
   await artifacts.install(session.defaultSession)
   renderArtifactFrame = (id, version, frame) => artifacts.renderFramePng(id, version, frame)
@@ -2904,6 +2886,7 @@ async function start(): Promise<void> {
   // A session of its own, so publishing follows the proxy setting rather than the artifacts'
   // window proxy, and keeps no cookies or storage of its own.
   const sharingSession = session.fromPartition('kettu-sharing')
+  networkGate.guardSessions([sharingSession])
   await sharingSession.setProxy(sessionProxy(settings.get().proxy))
   const sharing = await Sharing.load({
     userDataPath,
@@ -2912,7 +2895,9 @@ async function start(): Promise<void> {
       content: (id, version) => agentHost.artifactContent(id, version),
       artifacts: () => agentHost.artifacts(),
       claimOwner: (id, accountId) => agentHost.claimArtifactOwner(id, accountId),
+      embeddedDiagrams: (id, version) => agentHost.artifactEmbeddedDiagrams(id, version),
     },
+    rasterizeDiagram: (svg, width, height) => artifacts.rasterizeDiagram(svg, width, height),
     kettu: {
       base: accountBase,
       account: () => (cloudOn() ? account.signedIn() : null),
@@ -2980,10 +2965,7 @@ async function start(): Promise<void> {
     userDataDir: userDataPath,
     beforeCacheCleanup: waitForRunningMarked,
     releaseNotesCachePath: join(userDataPath, RELEASE_NOTES_CACHE_FILE),
-    fetchReleaseNotes: async (url, init) => {
-      await releaseNotesProxy
-      return releaseNotesSession.fetch(url, init) as unknown as Promise<Response>
-    },
+    fetchReleaseNotes: networkGate.sessionFetch(releaseNotesSession, () => releaseNotesProxy),
     changed: (status) => {
       hostAdmin?.updatesChanged(status)
       island.updatesChanged()
@@ -3077,11 +3059,12 @@ async function start(): Promise<void> {
       computerOverlay.setRemoteDesktop(null)
       browserViews.closeAll()
     },
-    onCleanExit: () => {
+    onCleanExit: (reason) => {
       clearThemeStabilityTimer()
       themeSafeGuard.markCleanExit()
       windowsSessionEnd?.stop()
-      updater.recordPendingQuitInstall()
+      if (reason === 'restart') updater.skipInstallOnQuit()
+      else updater.recordPendingQuitInstall()
       markCleanExit()
     },
     installUpdate: () => updater.installNow(),
@@ -3097,6 +3080,9 @@ async function start(): Promise<void> {
   })
   const quitFlow = quit
   isAppQuitting = () => quitFlow.quitting
+  restartApp = () => {
+    quitFlow.restart(() => prepareRelaunch(isDebugRun()))
+  }
   configurePageRecovery({
     restart: () => quitFlow.restart(() => prepareRelaunch(isDebugRun(), { pageRecovery: true })),
     quit: () => app.quit(),
@@ -3109,6 +3095,11 @@ async function start(): Promise<void> {
     join(homedir(), KETTU_HOME_FOLDER, AGENTS_FOLDER),
     (folder) => shell.trashItem(folder),
     (message) => log.warn(message),
+    homedir(),
+    {
+      beforeRemove: (id) => agentHost.prepareAgentRemove(id),
+      onRemoveFailed: (id) => agentHost.prepareAgentRemove(id, { release: true }),
+    },
   )
   agentFoldersRef = agentFolders
   await agentFolders.moveCreatedAgents(join(userDataPath, 'agent-config'))
@@ -3116,7 +3107,7 @@ async function start(): Promise<void> {
   const reports = new Reports(
     {
       build: async (params) => {
-        if (agentHost.state === 'ready') return agentHost.report(params)
+        if (agentHost.answers) return agentHost.report(params)
         // The agent host is what the report is often about; main reads the logs itself then.
         return writeReport(
           {
@@ -3346,6 +3337,7 @@ async function start(): Promise<void> {
       const target = win && !win.isDestroyed() ? win : currentWindow()
       if (target) reloadAppWindow(target)
     },
+    restart: () => restartApp(),
     reportProblem: () => sendCommand({ kind: 'report-problem' }),
     enterThemeSafeMode,
   }
@@ -3408,6 +3400,8 @@ async function start(): Promise<void> {
     )
   syncCaptureShortcut(settings.get().shortcuts)
   settings.onChange((next, changed) => {
+    const transition = networkGate.observeChange(next)
+
     broadcast('settings:changed', next)
     configSync.localChanged()
     if (changed.has('appearance') || changed.has('general')) {
@@ -3425,25 +3419,15 @@ async function start(): Promise<void> {
       remoteHost.localeChanged()
       terminalHost.localeChanged()
       deviceHost.localeChanged()
-    } else if (changed.has('shortcuts')) {
-      // 快捷键覆写变更时立即重建 macOS 原生菜单以同步加速器展示。
-      installMenu(menuDeps)
     }
     if (changed.has('shortcuts')) {
+      if (!localeChanged) installMenu(menuDeps)
+      tray.updateMenu()
       globalToggleShortcut.sync(next.shortcuts.toggleWindow)
       syncCaptureShortcut(next.shortcuts)
     }
-    if (
-      !syncingIslandSetting &&
-      changed.has('notifications') &&
-      nativePlugins.isInstalled(DYNAMIC_ISLAND_PLUGIN_ID) &&
-      nativePlugins.isEnabled(DYNAMIC_ISLAND_PLUGIN_ID) !== next.notifications.island
-    ) {
-      void nativePlugins
-        .setEnabled(DYNAMIC_ISLAND_PLUGIN_ID, next.notifications.island)
-        .catch((error: unknown) => {
-          nativePluginsLog.warn(`同步灵动岛启用状态失败: ${String(error)}`)
-        })
+    if (changed.has('notifications')) {
+      islandDriver.syncFromSettings(next.notifications.island)
     }
     island.settingsChanged()
     // The agent host reads `general.sessionTitles`, `general.lightModel`,
@@ -3455,7 +3439,8 @@ async function start(): Promise<void> {
       localeChanged ||
       changed.has('general') ||
       changed.has('remote') ||
-      changed.has('cloud')
+      changed.has('cloud') ||
+      transition.modeSelectionChanged
     ) {
       agentHost.pushSettings(buildHostSettings(next))
     }
@@ -3484,10 +3469,8 @@ async function start(): Promise<void> {
       void broadcastInboxChanged()
       hostsChanged()
     }
-    if (changed.has('cloud')) {
-      // The window signs out first, while the service can still be told; this forgets it here.
-      if (!next.cloud.enabled && account.status().state !== 'signed-out') void account.signOut()
-      if (next.cloud.enabled) void account.syncClientName()
+    if (changed.has('cloud') || transition.effectiveCloudChanged) {
+      reconcileDesktopAccountChange(account, next, transition)
       relayToken.update()
       remoteHost.accountChanged()
       remoteHost.relayChanged()
@@ -3495,12 +3478,16 @@ async function start(): Promise<void> {
       agentHost.pushAccount(activeAccountId())
       artifacts.accountChanged()
       sharing.kettuChanged()
+      if (transition.nextCloudOn && transition.effectiveCloudChanged) reconcileSharing?.()
       remoteChanged()
       void remoteOffers.check()
       agentHost.pushMarketAccount(marketAccount())
       void configSync.onAccountChanged()
       betaVerification.onAccountOrCloudChanged()
     }
+    if (transition.modeJustSelected) startNativePluginUpdateChecks(true)
+    else if (transition.modeSelectionChanged && !transition.nextModeSelected)
+      nativePlugins.stopBackgroundUpdateChecks()
     if (changed.has('terminal')) {
       terminalHost.pushSettings(terminalSettings(next))
     }
@@ -3573,10 +3560,12 @@ async function start(): Promise<void> {
     if (changed.has('updates')) {
       betaVerification.onChannelChanged()
     }
-    if (changed.has('updates') || changed.has('cloud')) {
+    if (changed.has('updates') || changed.has('cloud') || transition.modeSelectionChanged) {
       browserExtensionUpdater.settingsChanged()
     }
   })
+
+  watchIslandDisplays((displays) => broadcast('island:displays-changed', displays))
 
   registerIpcHandlers({
     settings,
@@ -3611,7 +3600,7 @@ async function start(): Promise<void> {
       if (hostId === null) {
         hostRef.current?.browserBound([sessionId])
       } else {
-        hostSessions.request(hostId, 'browser.bind', { sessionId })
+        hostSessions.request(hostId, 'browser.bind', { sessionId: rawSessionId(sessionId) })
       }
     },
     browserExtensionUpdater,
@@ -3643,6 +3632,7 @@ async function start(): Promise<void> {
     reports,
     storage: storageCleanup,
     island,
+    islandDisplays: listIslandDisplays,
     nativePlugins,
     globalShortcuts: { toggleWindow: globalToggleShortcut, captureArea: globalCaptureShortcut },
     areaCapture,
@@ -3765,6 +3755,7 @@ async function start(): Promise<void> {
     // 主窗口进入/退出 HTML 全屏（如视频全屏）时暂隐并无损恢复内置浏览器视图，防止原生子视图压盖全屏内容。
     window.on('enter-html-full-screen', () => browserViews.setHtmlFullscreen(window, true))
     window.on('leave-html-full-screen', () => browserViews.setHtmlFullscreen(window, false))
+    watchWindowDisplay(window, (id) => island.windowDisplayChanged(id))
     // A real app window receives Windows session-end directly, so the tray-only fallback is not needed.
     windowsSessionEnd?.dispose()
     // Handle revoked-window recovery reloads and dev/debug DevTools shortcuts without globally
@@ -3795,7 +3786,6 @@ async function start(): Promise<void> {
     watchSubframes(contents, {
       isOpenedArtifact: (url) => artifacts.origins.isOpenedIn(contents, url),
       isOpenedIsolatedFrame: (url) => genUiFrames.isOpenedIn(contents, url),
-      mayHoldFrames: (url) => genUiFrames.kindOf(genUiHost(url) ?? '') === 'plugin',
       onRevoked: () => {
         browserViews.hideWindow(window)
         agentHost.revoke(contents)
@@ -3891,8 +3881,9 @@ async function start(): Promise<void> {
   })
 
   agentHost.start()
-  // A sign-in left from before Kettu cloud was turned off is forgotten here, without the service.
-  if (!cloudOn() && account.status().state !== 'signed-out') void account.signOut()
+  // While onboarding has not selected a mode yet, leave any stored account untouched and offline.
+  if (modeSelected() && !settings.get().cloud.enabled && account.status().state !== 'signed-out')
+    void account.signOut()
   if (accountInUse()) void account.syncClientName()
   relayToken.update()
   if (start === 'hidden' || start === 'minimized') {
@@ -3929,12 +3920,21 @@ async function start(): Promise<void> {
       void cleanStaleMounts({ log }).catch((error: unknown) =>
         log.warn(`Could not look for mounts left by earlier versions: ${String(error)}`),
       )
+    } else if (process.platform === 'darwin' && app.isPackaged) {
+      void cleanStaleCrashpadHandlers({
+        isPackaged: true,
+        crashDumpsDir: app.getPath('crashDumps'),
+        productName: app.name,
+        currentVersion: app.getVersion(),
+        log,
+      }).catch(() => log.warn('Could not check for stale crashpad handlers from earlier versions'))
     }
     browserExtensionUpdater.start()
     betaVerification.start()
     // Remembers access that works now, so that a later refusal reads as stale.
     void fullDiskAccessStatus()
     scheduleShortcutSync()
+    startupGc = scheduleMainStartupGc({ log })
   }
   if (start === 'hidden') {
     hiddenShortcutSyncTimer = setTimeout(() => {

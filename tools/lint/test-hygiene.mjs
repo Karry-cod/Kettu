@@ -29,6 +29,8 @@ const FORBIDDEN_TEST_PREFIXES = [
 // Audited security, isolation, privacy, or sign-in boundary tests explicitly permitted inside
 // otherwise UI/non-core directories. Keep this list tight; new entries require a real boundary.
 const ALLOWED_CORE_EXCEPTIONS = new Set([
+  // Which connection's answer may write another host's lists, and when its watches come back.
+  'src/renderer/src/app/host-lists-retry.test.ts',
   'src/renderer/src/app/host-sessions.test.ts',
   'src/renderer/src/features/board/use-task-log.test.ts',
   'src/renderer/src/features/files/use-preview-chat-resize.test.ts',
@@ -45,11 +47,14 @@ const ALLOWED_CORE_EXCEPTIONS = new Set([
   'src/renderer/src/features/session/markdown/mermaid-render.test.ts',
   'src/renderer/src/features/settings/providers/providers-section.test.ts',
   'src/renderer/src/features/sidebar/use-import-sessions.test.ts',
+  // Stops replayed xterm history from echoing old terminal query responses back into a live pty.
+  'src/renderer/src/features/terminal/xterm-replay.test.ts',
   'src/renderer/src/features/usage/plan-limits.test.ts',
   'src/renderer/src/lib/host.test.ts',
   'src/renderer/src/lib/markdown-reader-safe-html.test.ts',
   'src/renderer/src/lib/protected-surface-core.test.ts',
   'src/renderer/src/stores/artifacts-isolation.test.ts',
+  'src/renderer/src/stores/bots-targets-isolation.test.ts',
   'src/renderer/src/stores/media-grants.test.ts',
   'src/renderer/src/stores/routines-isolation.test.ts',
   'src/renderer/src/stores/store-sync.test.ts',
@@ -66,6 +71,8 @@ const ALLOWED_CORE_EXCEPTIONS = new Set([
   'src/agent-host/vendor-usage/stored-sign-in.test.ts',
   // These rules guard against crashes that only show at runtime.
   'tools/lint/eslint-plugin.test.mjs',
+  // Guards harness lag/drift classification and issue deduplication without touching harness-checks.json.
+  'tools/harness-checks/drift-logic.test.mjs',
 ])
 
 // Only `src/agent-host/integration/**/*.test.ts` may use a wildcard in INTEGRATION_TESTS; other

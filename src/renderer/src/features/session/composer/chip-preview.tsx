@@ -2,6 +2,7 @@ import { Alert02Icon, BubbleChatIcon, GlobalIcon, SparklesIcon } from '@hugeicon
 import { useTranslation } from 'react-i18next'
 import { isFullAccessMode } from '@shared/agents'
 import { githubReferenceFromLink } from '@shared/git'
+import { platformName } from '@shared/platform'
 import type { SlashCommand } from '@shared/thread'
 import { AgentDotWrap, AgentMark } from '@renderer/components/agents/agent-mark'
 import { useAgentDot } from '@renderer/components/agents/use-agent-dot'
@@ -13,8 +14,10 @@ import {
   type FileHoverPreviewKind,
 } from '@renderer/features/files/file-hover-preview'
 import { REFERENCE_CARD_CLASS, ReferenceCard } from '@renderer/features/git/gh-reference'
+import { HostIcon } from '@renderer/features/settings/remote-parts'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { compactAgo, fileUrlPath, relativePath } from '@renderer/lib/format'
+import { sessionKeyForHost } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { hostPlatform, isMac } from '@renderer/lib/platform'
 import { useSiteDomains } from '@renderer/lib/site-domain'
@@ -28,6 +31,7 @@ import { useSettingsStore } from '@renderer/stores/settings'
 import { defaultDestination } from '../link-open'
 import type { Chip } from './chips'
 import { commandSourceName } from './command-source'
+import { useHostMentionLiveInfo } from './host-mentions'
 import { MODE_GLYPH, modeLook } from './modes'
 import {
   sessionMentionHost,
@@ -39,7 +43,10 @@ import { useLevelName } from './level-name'
 function SessionChipPreview({ chip }: { chip: Extract<Chip, { kind: 'session' }> }) {
   const { t } = useTranslation('composer')
   const now = useNow()
-  const summary = useSessionsStore((s) => s.byId[chip.session.sessionId])
+  const targetSessionId =
+    sessionKeyForHost(chip.session.sessionId, sessionMentionHost(chip.session)) ??
+    chip.session.sessionId
+  const summary = useSessionsStore((s) => s.byId[targetSessionId])
   const deleted = useSessionMentionDeleted(chip.session)
   const clientHostId =
     summary !== undefined ? hostOfSession(summary) : sessionMentionHost(chip.session)
@@ -50,7 +57,7 @@ function SessionChipPreview({ chip }: { chip: Extract<Chip, { kind: 'session' }>
     chip.session.hostName ||
     (clientHostId ? t('place.unknownHost') : null)
   const { turnCount, lastReply } = useSessionMentionPreview(
-    chip.session.sessionId,
+    targetSessionId,
     clientHostId,
     offline || deleted,
   )
@@ -152,6 +159,88 @@ function SessionChipPreview({ chip }: { chip: Extract<Chip, { kind: 'session' }>
   )
 }
 
+function HostChipPreview({
+  chip,
+  hostId,
+}: {
+  chip: Extract<Chip, { kind: 'host' }>
+  hostId?: string | null
+}) {
+  const { t } = useTranslation('composer')
+  const live = useHostMentionLiveInfo(chip.host, hostId ?? null)
+  const name = live?.name ?? chip.host.name
+  const originalHostName = live?.hostName ?? chip.host.hostName ?? null
+  const hostPlatform = live?.platform ?? chip.host.platform
+  const status = live?.status ?? chip.host.status ?? 'online'
+  const removed = live?.removed ?? false
+
+  const statusNode = removed ? (
+    <span className="text-tertiary">{t('chips.hostRemoved')}</span>
+  ) : status === 'online' ? (
+    <span className="inline-flex items-center gap-1 text-success">
+      <span aria-hidden className="size-1.5 rounded-full bg-success" />
+      <span>{t('crossHostDelegation.hostOnline')}</span>
+    </span>
+  ) : status === 'standby' ? (
+    <span className="text-tertiary">{t('mentions.computerStandby')}</span>
+  ) : status === 'connecting' ? (
+    <span className="text-tertiary">{t('crossHostDelegation.hostConnecting')}</span>
+  ) : (
+    <span className="text-tertiary">{t('mentions.sessionsOffline')}</span>
+  )
+
+  return (
+    <div className="flex w-72 max-w-full flex-col gap-1.5 p-2.5">
+      <div className="flex items-center gap-2 text-small">
+        <HostIcon
+          platform={hostPlatform}
+          className={cn('size-4 shrink-0', removed ? 'text-tertiary' : 'text-control-on')}
+        />
+        <span className="min-w-0 flex-1 truncate font-medium text-primary">{name}</span>
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5 text-caption text-tertiary">
+        <span className="text-secondary">{platformName(hostPlatform)}</span>
+        <span aria-hidden className="text-tertiary/60">
+          ·
+        </span>
+        {statusNode}
+        {originalHostName && originalHostName !== name && (
+          <>
+            <span aria-hidden className="text-tertiary/60">
+              ·
+            </span>
+            <span className="truncate font-mono">{originalHostName}</span>
+          </>
+        )}
+      </div>
+      {live && !removed && (live.projectCount > 0 || live.runningSessions > 0) && (
+        <div className="flex flex-wrap items-center gap-1.5 text-caption text-secondary tabular-nums">
+          {live.projectCount > 0 && (
+            <span>{t('chips.hostProjectsCount', { count: live.projectCount })}</span>
+          )}
+          {live.projectCount > 0 && live.runningSessions > 0 && (
+            <span aria-hidden className="text-tertiary/60">
+              ·
+            </span>
+          )}
+          {live.runningSessions > 0 && (
+            <span>{t('chips.hostRunningCount', { count: live.runningSessions })}</span>
+          )}
+        </div>
+      )}
+      {!removed && status === 'offline' && (
+        <div className="flex items-start gap-1.5 text-caption text-warning">
+          <Glyph icon={Alert02Icon} className="mt-0.25 size-3.25 shrink-0" />
+          <span>{t('chips.hostOfflineWarning', { name })}</span>
+        </div>
+      )}
+      <div className="flex gap-3 text-caption text-tertiary">
+        <span>{t('chips.backspaceRemoves', { key: isMac ? '⌫' : 'Backspace' })}</span>
+      </div>
+    </div>
+  )
+}
+
 function ModelChipPreview({
   chip,
   hostId,
@@ -161,7 +250,9 @@ function ModelChipPreview({
 }) {
   const levelName = useLevelName()
   const { t } = useTranslation('composer')
-  const dot = useAgentDot(chip.model.agentId, hostId)
+  const targetHostId =
+    chip.model.clientHostId !== undefined ? chip.model.clientHostId : (hostId ?? null)
+  const dot = useAgentDot(chip.model.agentId, targetHostId)
   const modeId = chip.model.mode ?? null
   const modeLabel = chip.model.modeLabel ?? modeId
   const look = modeId ? modeLook(modeId) : null
@@ -170,13 +261,23 @@ function ModelChipPreview({
     <div className="flex w-76 max-w-full flex-col gap-1.5 p-2.5">
       <div className="flex items-center gap-2 text-small">
         <AgentDotWrap color={dot} size={16}>
-          <AgentMark agent={chip.model.agentId} size={16} hostId={hostId} />
+          <AgentMark agent={chip.model.agentId} size={16} hostId={targetHostId} />
         </AgentDotWrap>
         <span className="min-w-0 flex-1 truncate font-medium text-primary">
           {chip.model.agentName} · {chip.model.modelName}
         </span>
       </div>
       <div className="flex flex-col gap-0.5 text-caption text-secondary">
+        {chip.model.hostName && (
+          <div className="flex items-center gap-1 truncate">
+            <span className="text-tertiary">{t('chips.modelTargetHost')}: </span>
+            <HostIcon
+              platform={chip.model.hostPlatform ?? 'linux'}
+              className="size-3 shrink-0 text-icon"
+            />
+            <span className="truncate">{chip.model.hostName}</span>
+          </div>
+        )}
         <div className="truncate">
           <span className="text-tertiary">{t('chips.modelTargetId')}: </span>
           <span className="font-mono">{chip.model.modelId}</span>
@@ -225,6 +326,7 @@ export function ChipPreview({
   hostId,
   inSession,
   onOpen,
+  onSwitch,
 }: {
   chip: Chip
   item: DraftAttachment | undefined
@@ -237,21 +339,36 @@ export function ChipPreview({
   inSession: boolean
   /** Opens the referenced file/image from the scrollable preview card's header action. */
   onOpen?: (() => void) | null
+  /** Has a side chat's quote hold its summary or the whole of it. */
+  onSwitch?: (id: string) => void
 }) {
   const { t } = useTranslation('composer')
   const thread = useSettingsStore((s) => s.settings.thread)
   useSiteDomains()
   if (chip.kind === 'command') return null
   if (chip.kind === 'quote') {
-    const canJump = Boolean(chip.quote.entryId && onOpen)
+    const { side } = chip.quote
+    const canJump = Boolean((chip.quote.entryId || side) && onOpen)
     return (
       <div className="w-85 max-w-full px-3 py-2.5">
         <div className="mb-1.5 flex items-center justify-between gap-3 text-caption text-tertiary">
           <span className="min-w-0 truncate">
-            {chip.quote.turnNumber != null
-              ? t('chips.quotedTurn', { turn: chip.quote.turnNumber })
-              : t('chips.quotedText')}
+            {side
+              ? chip.label
+              : chip.quote.turnNumber != null
+                ? t('chips.quotedTurn', { turn: chip.quote.turnNumber })
+                : t('chips.quotedText')}
           </span>
+          {side?.other && onSwitch && (
+            <button
+              type="button"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => onSwitch(chip.quote.id)}
+              className="ml-auto shrink-0 cursor-pointer text-caption text-tertiary transition-colors hover:text-primary"
+            >
+              {side.what === 'whole' ? t('chips.side.useSummary') : t('chips.side.useWhole')}
+            </button>
+          )}
           {canJump && (
             <button
               type="button"
@@ -259,7 +376,7 @@ export function ChipPreview({
               onClick={() => onOpen?.()}
               className="shrink-0 cursor-pointer text-caption text-tertiary transition-colors hover:text-primary"
             >
-              {t('chips.clickToJump')}
+              {side ? t('chips.side.open') : t('chips.clickToJump')}
             </button>
           )}
         </div>
@@ -271,6 +388,9 @@ export function ChipPreview({
   }
   if (chip.kind === 'session') {
     return <SessionChipPreview chip={chip} />
+  }
+  if (chip.kind === 'host') {
+    return <HostChipPreview chip={chip} hostId={hostId} />
   }
   if (chip.kind === 'model') {
     return <ModelChipPreview chip={chip} hostId={hostId} />

@@ -25,13 +25,7 @@ import type {
 } from '@shared/git'
 import type { Platform } from '@shared/platform'
 import { HostError, invalidParams, notFound } from '../errors'
-import {
-  commandFailureText,
-  failureText,
-  GIT_TIMEOUT_MS,
-  type Exec,
-  type ExecResult,
-} from '../git/exec'
+import { execBaseEnv, failureText, GIT_TIMEOUT_MS, type Exec, type ExecResult } from '../git/exec'
 import { t } from '../i18n'
 import { mapLimit } from '../map-limit'
 import { canonicalizePath, folderName, isAbsolutePath, isInside, pathKey, samePath } from '../paths'
@@ -49,6 +43,8 @@ import {
   type WorktreeRequest,
 } from './api'
 import { copyLocalFiles } from './copy'
+import { createWorktreeLister } from './list'
+import { dropEntries, gitError, ok, type ListedWorktree } from './stale-entries'
 import { sameWorktreeState, worktreeHeld, worktreeUnsettled } from './held-work'
 import {
   branchFromTemplate,
@@ -62,6 +58,7 @@ import {
 } from './names'
 import { SavedCommits, type LeavingCommit } from './saved-commits'
 import { runSetup } from './setup'
+import type { AgentDirCopy } from './agent-copies'
 import {
   computeTaskFolderLayout,
   countContainerExtraFiles,
@@ -79,6 +76,7 @@ import {
 } from './task-folder'
 import { worktreeTurns } from './turns'
 import { upstreamRef } from './upstream'
+import { matchRegisteredLinkedWorktree } from './mutual-links'
 
 /** Checking out a large repository takes a while. */
 export const WORKTREE_ADD_TIMEOUT_MS = 300_000
@@ -125,6 +123,8 @@ export interface WorktreeGitDeps {
   realpath?: (value: string) => Promise<string>
   /** 可选读取目录 `.git` 指针文件的实现，默认读取磁盘文件；测试可注入。 */
   readDotGitPointer?: (dir: string) => Promise<string | null>
+  /** Optional environment supplier used to resolve the active `git` binary; defaults to `exec`'s env. */
+  env?: () => NodeJS.ProcessEnv
   log?: (level: 'info' | 'warn' | 'error', message: string) => void
 }
 
@@ -219,14 +219,6 @@ function normalizeRelativeRepoPath(value: string): string | null {
 function isWorktreeGitdirPointer(pointer: string): boolean {
   const normalized = pointer.replace(/\\/g, '/').replace(/\/+$/, '')
   return /(?:^|\/)worktrees\/[^/]+$/i.test(normalized)
-}
-
-function gitError(label: string, result: ExecResult): HostError {
-  return new HostError('git_error', commandFailureText(label, result))
-}
-
-function ok(result: ExecResult): boolean {
-  return result.failure === null && result.code === 0
 }
 
 export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
@@ -357,11 +349,9 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
       }
       // Windows 上 git worktree remove 可能已注销 Git 登记但因目录句柄占用而 rmdir 失败；
       // 若已不在 listWorktrees 中且目录仍在，改走安全残留目录清理（自带 EBUSY 重试）。
-      const stillListed = (await listWorktrees(repoPath))
-        .slice(1)
-        .some((entry) => samePath(entry.path, worktreePath, platform))
-      if (!stillListed) {
+      if (!(await entryOf(repoPath, worktreePath))) {
         await prune(repoPath)
+        if (await dropEmptiedLink(worktreePath)) return
         if (await isSafeLeftoverDir(repoPath, worktreePath, containerRoot)) {
           await removeContainerSafely(worktreePath, platform, {
             retryDelaysMs: removeRetryDelaysMs,
@@ -582,51 +572,32 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
     return false
   }
 
-  interface ListedWorktree {
-    path: string
-    head: string | null
-    branch: string | null
-    bare: boolean
-    detached: boolean
-    prunable: boolean
+  const listWorktrees = createWorktreeLister({
+    git: (cwd, args) => git(cwd, args),
+    canonical,
+    platform,
+    env: deps.env ?? (() => execBaseEnv(exec) ?? process.env),
+    now,
+  })
+
+  /** Git's entry of the worktree recorded at `target`, which may lead there through a link. */
+  async function entryOf(repo: string, target: string): Promise<ListedWorktree | undefined> {
+    const real = await canonicalOrResolved(target)
+    return (await listWorktrees(repo))
+      .slice(1)
+      .find(({ path: at }) => samePath(at, real, platform) || samePath(at, target, platform))
   }
 
-  async function listWorktrees(projectPath: string): Promise<ListedWorktree[]> {
-    const result = await git(projectPath, ['worktree', 'list', '--porcelain', '-z'])
-    if (!ok(result)) throw gitError('git worktree list', result)
-    const listed: ListedWorktree[] = []
-    let current: ListedWorktree | null = null
-    for (const field of result.stdout.split('\0')) {
-      if (field.startsWith('worktree ')) {
-        current = {
-          path: field.slice('worktree '.length),
-          head: null,
-          branch: null,
-          bare: false,
-          detached: false,
-          prunable: false,
-        }
-        listed.push(current)
-      } else if (current && field.startsWith('HEAD ')) {
-        const oid = field.slice('HEAD '.length).trim()
-        // All zeros is a branch without a commit.
-        current.head = COMMIT_OID_RE.test(oid) && !/^0+$/.test(oid) ? oid : null
-      } else if (current && field.startsWith('branch refs/heads/')) {
-        current.branch = field.slice('branch refs/heads/'.length)
-      } else if (current && field === 'bare') {
-        current.bare = true
-      } else if (current && field === 'detached') {
-        current.detached = true
-      } else if (current && (field === 'prunable' || field.startsWith('prunable '))) {
-        current.prunable = true
-      }
+  /** Git empties a folder that a link leads to, but fails on the link: drops both once empty. */
+  async function dropEmptiedLink(target: string): Promise<boolean> {
+    try {
+      if (!(await lstat(target)).isSymbolicLink()) return false
+      await rmdir(await canonical(target))
+      await unlink(target)
+      return true
+    } catch {
+      return false
     }
-    return Promise.all(
-      listed.map(async (entry) => ({
-        ...entry,
-        path: await canonical(entry.path).catch(() => entry.path),
-      })),
-    )
   }
 
   /**
@@ -696,30 +667,16 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
         reason: error instanceof Error ? error.message : String(error),
       }
     }
-    if (listed.length === 0) {
-      return {
-        kind: 'invalid',
-        reason: 'Git did not report any registered worktrees for this repository.',
-      }
-    }
-    const mainEntry = listed[0]!
-    const matched = listed.slice(1).find((entry) => samePath(entry.path, toplevel, platform))
-    if (!matched) {
-      if (samePath(mainEntry.path, toplevel, platform)) {
-        return { kind: 'not_linked_worktree' }
-      }
-      return {
-        kind: 'invalid',
-        reason:
-          'This folder is not registered as an active linked worktree in its main repository.',
-      }
-    }
-    if (matched.prunable) {
-      return {
-        kind: 'invalid',
-        reason: 'This linked worktree is marked prunable in Git metadata.',
-      }
-    }
+    const check = await matchRegisteredLinkedWorktree(
+      listed,
+      toplevel,
+      gitDir,
+      commonDir,
+      deps.readDotGitPointer === undefined,
+      { platform, canonical, parseDotGitPointer, resolveGitPath, listWorktrees },
+    )
+    if (check.kind !== 'ok') return check
+    const { mainEntry, matched } = check
 
     const branch = matched.detached ? null : matched.branch
     const headOid = matched.head ?? (await resolveCommit(toplevel, 'HEAD').catch(() => null))
@@ -1541,14 +1498,15 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
       const ownerIsRepo = allProjectRepos.some(
         (repo) => samePath(ownerRoot, repo, platform) || isInside(ownerRoot, repo, platform),
       )
+      let agentCopies: AgentDirCopy[] = []
       if (!ownerIsRepo) {
-        await sharePlainProjectEntries({
+        ;({ agentCopies } = await sharePlainProjectEntries({
           sourceDir: ownerRoot,
           targetDir: layout.projectRoot,
           repositoryRoots: allProjectRepos,
           platform,
           log: deps.log ? (level, message) => deps.log!(level, message) : undefined,
-        })
+        }))
       }
 
       await mkdir(layout.cwd, { recursive: true })
@@ -1573,6 +1531,7 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
         base: primary.base,
         baseOid: primary.baseOid,
         repositories: orderedRepos,
+        ...(agentCopies.length > 0 ? { agentCopies } : {}),
       }
     } catch (error) {
       await rollbackTaskFolder(canonicalContainer, chosenBranch, attempted)
@@ -2067,9 +2026,7 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
       throw new HostError('git_error', `Repository directory does not exist: ${repoPath}`)
     }
     // Git still knows what a folder that is gone had checked out.
-    const own = (await listWorktrees(repoPath))
-      .slice(1)
-      .find((entry) => samePath(entry.path, worktreePath, platform))
+    const own = await entryOf(repoPath, worktreePath)
     const there = folderThere && own !== undefined
     // 若 Git 登记已移除但 Kettu 托管目录仍残留在磁盘（例如先前 Windows EBUSY 半完成态），
     // 保持 exists: true 以便用户看见并重试清理残留目录。
@@ -2179,6 +2136,7 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
         repositoryPaths: canonicalRepoPaths,
         platform,
         ...(sharedRoot === undefined ? {} : { sharedRoot }),
+        ...(record.agentCopies ? { agentCopies: record.agentCopies } : {}),
       })
     }
     const existsOnDisk = containerThere || repoStates.some((r) => r.exists)
@@ -2265,9 +2223,8 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
 
     const saved = await keepCommits(projectPath, record, state, options.branch)
     if (state.exists) {
-      const listed = await listWorktrees(projectPath)
-      const own = listed.slice(1).some((entry) => samePath(entry.path, record.path, platform))
-      if (own && !samePath(record.path, projectPath, platform)) {
+      const own = await entryOf(projectPath, record.path)
+      if (own && !samePath(own.path, await canonicalOrResolved(projectPath), platform)) {
         // Changed files go only when the user was shown them and they are still what was shown; a
         // single --force still leaves a locked worktree alone.
         const force = state.uncommitted > 0 ? ['--force'] : []
@@ -2307,9 +2264,7 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
     removal: RemoveWorktreeOptions['branch'],
   ): Promise<{ saved?: WorktreeSavedCommits[] }> {
     if (!(await isDirectory(repo))) return {}
-    const own = (await listWorktrees(repo))
-      .slice(1)
-      .find((entry) => samePath(entry.path, at.path, platform))
+    const own = await entryOf(repo, at.path)
     if ((own?.head ?? undefined) !== state.checkout) {
       throw new HostError('conflict', t('worktree.changedSinceInspected'))
     }
@@ -2343,46 +2298,42 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
       merged: boolean
     }> = []
     let allBranchesDeleted = options.branch !== 'keep'
+    // What stays is known first, so that nothing is saved, or told, of what is not removed.
+    const going: typeof ordered = []
+    for (const entry of ordered) {
+      const uncommitted = currentByKey.get(pathKey(entry.path, platform))?.uncommitted ?? 0
+      const nested = kept.some((item) => isInside(item.path, entry.path, platform))
+      if (uncommitted === 0 && !nested) {
+        going.push(entry)
+        continue
+      }
+      const repo = folderName(entry.repo, platform)
+      kept.push({
+        repo: entry.repo,
+        path: entry.path,
+        reason:
+          uncommitted > 0
+            ? t('worktree.keptUncommitted', { repo, count: uncommitted })
+            : t('worktree.keptNested', { repo }),
+      })
+    }
     // Every repository's before the first one goes, so a failure leaves the folder whole.
     const saved: WorktreeSavedCommits[] = []
-    for (const entry of ordered) {
+    for (const entry of going) {
       const repoState = currentByKey.get(pathKey(entry.path, platform))
-      if (!repoState || repoState.uncommitted > 0) continue
+      if (!repoState) continue
       const at = { path: entry.path, branch: record.branch }
       saved.push(...((await keepCommits(entry.repo, at, repoState, options.branch)).saved ?? []))
     }
 
-    for (const entry of ordered) {
+    for (const entry of going) {
       const repoState = currentByKey.get(pathKey(entry.path, platform))
-      if (repoState && repoState.uncommitted > 0) {
-        kept.push({
-          repo: entry.repo,
-          path: entry.path,
-          reason: t('worktree.keptUncommitted', {
-            repo: folderName(entry.repo, platform),
-            count: repoState.uncommitted,
-          }),
-        })
-        allBranchesDeleted = false
-        continue
-      }
-      if (kept.some((item) => isInside(item.path, entry.path, platform))) {
-        kept.push({
-          repo: entry.repo,
-          path: entry.path,
-          reason: t('worktree.keptNested', { repo: folderName(entry.repo, platform) }),
-        })
-        allBranchesDeleted = false
-        continue
-      }
-
       if (repoState?.exists) {
-        const listed = await listWorktrees(entry.repo)
-        const own = listed.slice(1).find((item) => samePath(item.path, entry.path, platform))
+        const own = await entryOf(entry.repo, entry.path)
         if ((own?.head ?? undefined) !== repoState.checkout) {
           throw new HostError('conflict', t('worktree.changedSinceInspected'))
         }
-        if (own && !samePath(entry.path, entry.repo, platform)) {
+        if (own && !samePath(own.path, await canonicalOrResolved(entry.repo), platform)) {
           await removeRegisteredWorktreeWithRetry(entry.repo, entry.path, [], record.path)
         } else if (await isSafeLeftoverDir(entry.repo, entry.path, record.path)) {
           await prune(entry.repo, undefined, entry.path)
@@ -2602,12 +2553,12 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
     projectPath: string,
     record: WorktreeRecord,
     options?: RecreateWorktreeOptions,
-  ): Promise<void> {
+  ): Promise<AgentDirCopy[]> {
     checkWorktreeBranch(record.branch)
     if (!record.repositories || record.repositories.length === 0) {
       await recreateOne(projectPath, record.path, record.branch)
       if (record.cwd) await mkdir(record.cwd, { recursive: true })
-      return
+      return []
     }
 
     await mkdir(record.path, { recursive: true })
@@ -2645,6 +2596,7 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
       allProjectRepos.some(
         (repo) => samePath(ownerRoot, repo, platform) || isInside(ownerRoot, repo, platform),
       ) || (await exists(p.join(ownerRoot, '.git')))
+    let agentCopies: AgentDirCopy[] = []
     if (!ownerIsRepo) {
       const targetProjectRoot = inferTaskFolderProjectRoot({
         containerRoot: canonicalContainer,
@@ -2656,22 +2608,24 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
         repositories: record.repositories,
         platform,
       })
-      await sharePlainProjectEntries({
+      ;({ agentCopies } = await sharePlainProjectEntries({
         sourceDir: ownerRoot,
         targetDir: targetProjectRoot,
         repositoryRoots: allProjectRepos,
         platform,
         log: deps.log ? (level, message) => deps.log!(level, message) : undefined,
-      })
+      }))
     }
 
     if (record.cwd) await mkdir(record.cwd, { recursive: true })
+    return agentCopies
   }
 
   /**
    * Drops the entries of worktrees whose folders are gone, after giving their commits a ref. One
    * whose parent folder is missing too may be on a drive that is not there, so it stays, except
-   * for `gone`, which the caller knows about.
+   * for `gone`, which the caller knows about. Only an entry of `gone` that cannot be dropped fails
+   * it; the others have nothing to do with what the caller does, so they are logged.
    */
   async function prune(projectPath: string, record?: WorktreeRecord, gone?: string): Promise<void> {
     if (record?.repositories && record.repositories.length > 0) {
@@ -2681,12 +2635,17 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
       )
       return
     }
+    const folders = gone === undefined ? [] : [gone, await canonicalOrResolved(gone)]
+    const asked = (entry: ListedWorktree): boolean =>
+      folders.some(
+        (folder) =>
+          isInside(entry.path, folder, platform) || samePath(entry.path, folder, platform),
+      )
     await inTurn([projectPath], async () => {
       const stale = (await listWorktrees(projectPath)).slice(1).filter((entry) => entry.prunable)
       const going: ListedWorktree[] = []
       for (const entry of stale) {
-        const known = gone !== undefined && isInside(entry.path, gone, platform)
-        if (known || (gone !== undefined && samePath(entry.path, gone, platform))) going.push(entry)
+        if (asked(entry)) going.push(entry)
         else if (await isDirectory(p.dirname(entry.path))) going.push(entry)
       }
       await savedCommits.keep(
@@ -2695,12 +2654,12 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
           oid === null ? [] : [{ oid, branch: branch ?? 'detached', goes: false, tell: false }],
         ),
       )
-      if (going.length === stale.length) {
-        const result = await git(projectPath, ['worktree', 'prune'])
-        if (!ok(result)) throw gitError('git worktree prune', result)
-        return
-      }
-      for (const entry of going) await runWorktreeRemove(projectPath, entry.path, ['--force'])
+      await dropEntries(going, going.length === stale.length, asked, {
+        prune: () => git(projectPath, ['worktree', 'prune']),
+        remove: (entry) => runWorktreeRemove(projectPath, entry.path, ['--force']),
+        list: () => listWorktrees(projectPath),
+        log: (message) => deps.log?.('warn', message),
+      })
     })
   }
 

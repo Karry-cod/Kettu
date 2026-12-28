@@ -10,7 +10,13 @@ import {
 } from '@shared/git'
 import { errorMessage, host } from '@renderer/lib/host'
 import { i18n } from '@renderer/lib/i18n'
+import { refreshFiles } from '@renderer/stores/files'
 import { refreshGitProject, runGitOperation, setLeftOut, useGitStore } from '@renderer/stores/git'
+import {
+  clearPartialForFiles,
+  collectPartialFileCommits,
+  reconcilePartialSelections,
+} from '@renderer/stores/git-partial-selection'
 import { pushRequest } from '../sync'
 import {
   afterCommit,
@@ -119,7 +125,17 @@ export async function runPrGuide({
         return failed('commit', errorMessage(failure))
       }
       if (!isAlive()) return { kind: 'stopped' }
-      const check = checkCommit(selection.ticked, files, selection.leftOut)
+      const reconciled = await reconcilePartialSelections(
+        projectPath,
+        files,
+        selection.ticked.map((file) => file.path),
+      )
+      if (!isAlive()) return { kind: 'stopped' }
+      const leftOutBeforeBranch =
+        reconciled.movedToLeftOut.length > 0
+          ? [...new Set([...selection.leftOut, ...reconciled.movedToLeftOut])]
+          : selection.leftOut
+      const check = checkCommit(selection.ticked, files, leftOutBeforeBranch)
       if (check.kind !== 'ok') return refused(check)
     }
     advance({ selection })
@@ -143,15 +159,40 @@ export async function runPrGuide({
       return isAlive() ? failed('commit', errorMessage(failure)) : { kind: 'stopped' }
     }
     if (!isAlive()) return { kind: 'stopped' }
+    const reconciled = await reconcilePartialSelections(
+      projectPath,
+      files,
+      selection.ticked.map((file) => file.path),
+    )
+    if (!isAlive()) return { kind: 'stopped' }
+    const effectiveSelection =
+      reconciled.movedToLeftOut.length > 0
+        ? {
+            ticked: selection.ticked,
+            leftOut: [...new Set([...selection.leftOut, ...reconciled.movedToLeftOut])],
+          }
+        : selection
     // The switch, a hook or an agent may have changed the files again.
-    const check = checkSelection(selection, files)
+    const check = checkSelection(effectiveSelection, files)
     if (check.kind !== 'ok') return refused(check)
     const { paths } = check
     if (paths.length > 0) {
-      const committed = await runGitOperation(projectPath, { kind: 'commit', message, paths })
+      const partialFiles = collectPartialFileCommits(projectPath, paths)
+      const committed = await runGitOperation(projectPath, {
+        kind: 'commit',
+        message,
+        paths,
+        ...(partialFiles.length > 0 ? { partialFiles } : {}),
+      })
       if (committed) {
+        clearPartialForFiles(projectPath, paths)
         const leftOut = useGitStore.getState().leftOut[projectPath] ?? []
         setLeftOut(projectPath, afterCommit(files, leftOut, paths))
+        refreshFiles(projectPath)
+      } else if (partialFiles.length > 0) {
+        refreshFiles(projectPath)
+        refreshGitProject(projectPath)
+        await reconcilePartialSelections(projectPath, undefined, paths)
       }
       if (!isAlive()) return { kind: 'stopped' }
       if (!committed) return failed('commit')

@@ -13,8 +13,16 @@ type TurnEndedFn = (summary: SessionSummary) => void
 
 /** Short timer for batching session.summary bursts while the page is hidden and rAF is paused. */
 const HIDDEN_SUMMARY_FLUSH_MS = 100
+/** Minimum spacing between visible streaming rAF flushes (~60 Hz ceiling on 120 Hz+ displays). */
+export const MIN_VISIBLE_FLUSH_GAP_MS = 16
 
 let frameId = 0
+/** Extra minimum interval between visible flushes (e.g. power-saving); 0 uses the 60 Hz ceiling. */
+let flushGap = 0
+let flushedAt = 0
+let lastRafFlushAt = Number.NEGATIVE_INFINITY
+let inRequestFlush = false
+let gapTimer: ReturnType<typeof setTimeout> | null = null
 let hiddenSummaryTimer: ReturnType<typeof setTimeout> | null = null
 let pendingFallbackCommit: ((summary: SessionSummary) => void) | undefined
 let threadFlush: ThreadFlushFn | null = null
@@ -51,6 +59,7 @@ function ensureVisibilityFlush(): void {
     if (!hidden) {
       if (
         frameId !== 0 ||
+        gapTimer !== null ||
         hiddenSummaryTimer !== null ||
         pendingSummaries.size > 0 ||
         pendingTurnEnded.size > 0
@@ -79,18 +88,69 @@ export function registerSummaryFrameHandlers(
   summaryLookup = lookup
 }
 
+/**
+ * Leaves at least `ms` between two flushes of a visible window, so that a fast stream is drawn a
+ * few times a second instead of on every frame. What comes after a pause still shows at once.
+ */
+export function setFlushGap(ms: number): void {
+  if (ms === flushGap) return
+  flushGap = ms
+  if (clearGapTimer()) scheduleFrameFlush()
+}
+
+function clearGapTimer(): boolean {
+  if (gapTimer === null) return false
+  clearTimeout(gapTimer)
+  gapTimer = null
+  return true
+}
+
 /** Schedules a unified animation-frame flush (visible/pinned/urgent patches plus summaries). */
 export function scheduleFrameFlush(): void {
   ensureVisibilityFlush()
-  if (frameId !== 0) return
+  if (frameId !== 0 || gapTimer !== null) return
+  // Power-saving mode sleeps on a timer instead of spinning rAF; normal 60 Hz pacing rides rAF
+  // directly so 60 Hz displays never miss a vsync due to setTimeout jitter.
+  const wait =
+    flushGap > MIN_VISIBLE_FLUSH_GAP_MS && !isPageHidden()
+      ? flushedAt + flushGap - performance.now()
+      : 0
+  if (wait > 0) {
+    gapTimer = setTimeout(() => {
+      gapTimer = null
+      requestFlush()
+    }, wait)
+    return
+  }
+  requestFlush()
+}
+
+function requestFlush(): void {
   if (typeof requestAnimationFrame !== 'function') {
     flushFrame('all')
     return
   }
-  frameId = requestAnimationFrame(() => {
-    frameId = 0
-    flushFrame('frame')
-  })
+  const effectiveGap = Math.max(MIN_VISIBLE_FLUSH_GAP_MS, flushGap)
+  inRequestFlush = true
+  try {
+    frameId = requestAnimationFrame((frameTime) => {
+      frameId = 0
+      const hasFrameTime = typeof frameTime === 'number' && Number.isFinite(frameTime)
+      if (
+        !inRequestFlush &&
+        hasFrameTime &&
+        !isPageHidden() &&
+        frameTime >= lastRafFlushAt &&
+        frameTime - lastRafFlushAt < effectiveGap
+      ) {
+        requestFlush()
+        return
+      }
+      runFlush('frame', hasFrameTime ? frameTime : Number.NEGATIVE_INFINITY)
+    })
+  } finally {
+    inRequestFlush = false
+  }
 }
 
 /**
@@ -173,17 +233,24 @@ function flushSummaries(fallbackCommit?: (summary: SessionSummary) => void): voi
   }
 }
 
+function runFlush(mode: ThreadFlushMode, rafTime: number): void {
+  if (frameId !== 0) {
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frameId)
+    frameId = 0
+  }
+  clearGapTimer()
+  clearHiddenSummaryTimer()
+  flushedAt = flushGap > MIN_VISIBLE_FLUSH_GAP_MS ? performance.now() : 0
+  lastRafFlushAt = rafTime
+  threadFlush?.(mode)
+  flushSummaries()
+}
+
 /**
  * Synchronously flushes queued patches and summaries in strict order (patches -> summaries ->
  * turn-end callbacks). `'frame'` drains only visible/pinned/urgent thread batches so background
  * batches stay on their timer; `'all'` drains every queued thread batch.
  */
 export function flushFrame(mode: ThreadFlushMode = 'all'): void {
-  if (frameId !== 0) {
-    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frameId)
-    frameId = 0
-  }
-  clearHiddenSummaryTimer()
-  threadFlush?.(mode)
-  flushSummaries()
+  runFlush(mode, Number.NEGATIVE_INFINITY)
 }

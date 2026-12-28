@@ -13,8 +13,11 @@ import {
   takesStartMode,
 } from '@shared/agents'
 import { startingAgent } from '@shared/agent-availability'
+import { harnessOf } from '@shared/agents'
+import { ownMcpLimit } from '@shared/own-mcp'
 import { piPermissionModesEnabled } from '@shared/settings'
 import { Icon } from '@renderer/components/affect/app-shell'
+import { AgentMark } from '@renderer/components/agents/agent-mark'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -27,6 +30,8 @@ import {
 } from '@renderer/components/ui/alert-dialog'
 import { signInTerminal } from '@renderer/features/agents/sign-in-terminal'
 import { usePluginName } from '@renderer/features/marketplace/plugin-hooks'
+import { MODE_GLYPH, modeLook } from '@renderer/features/session/composer/modes'
+import { Glyph } from '@renderer/features/shell/glyph'
 import {
   optionsFailed,
   optionsLoaded,
@@ -194,6 +199,7 @@ export function RunGroup({ status }: { status: AgentStatus }) {
 export function FilesAndServersGroup({ status }: { status: AgentStatus }) {
   const { hostId, useAgentsStore } = useHostScope()
   const { t } = useTranslation('settings')
+  const limit = ownMcpLimit(harnessOf(status.id))
   const details = useAgentsStore((s) => s.details[status.id])
   return (
     <section className="k-group" aria-label={t('agents.filesAndServersGroup')}>
@@ -212,7 +218,10 @@ export function FilesAndServersGroup({ status }: { status: AgentStatus }) {
           text={
             <RowText
               name={t('agents.mcpServers.name')}
-              description={t('agents.mcpServers.description')}
+              description={
+                t('agents.mcpServers.description') +
+                (limit ? t(`agents.mcpServers.limit.${limit}`, { agent: status.name }) : '')
+              }
             />
           }
         >
@@ -388,14 +397,31 @@ function StartModeRow({ status }: { status: AgentStatus }) {
                   status.harnessId === 'omp'
                     ? t(`agents.startMode.follow.${status.harnessId}`)
                     : t('agentSettings.agent.followAgent'),
+                icon: <AgentMark agent={status.id} size={14} hostId={hostId} />,
               },
-              ...view.choices.map((choice) => ({
-                value: choice.value,
-                label: choice.offered
-                  ? choice.name
-                  : t('agents.startMode.unoffered', { mode: choice.name }),
-                danger: isFullAccessMode(choice.value) || isUnrestrictedSandboxMode(choice.value),
-              })),
+              ...view.choices.map((choice, index) => {
+                const danger =
+                  isFullAccessMode(choice.value) || isUnrestrictedSandboxMode(choice.value)
+                const prev = view.choices[index - 1]
+                const prevDanger =
+                  prev !== undefined &&
+                  (isFullAccessMode(prev.value) || isUnrestrictedSandboxMode(prev.value))
+                return {
+                  value: choice.value,
+                  label: choice.offered
+                    ? choice.name
+                    : t('agents.startMode.unoffered', { mode: choice.name }),
+                  icon: (
+                    <Glyph
+                      icon={MODE_GLYPH[modeLook(choice.value)]}
+                      size={14}
+                      className={danger ? undefined : 'text-icon'}
+                    />
+                  ),
+                  ...(index === 0 || (danger && !prevDanger) ? { divider: true } : {}),
+                  danger,
+                }
+              }),
             ]}
             onChange={(next) =>
               apply({ startModes: { [status.id]: next === FOLLOW_AGENT ? null : next } })

@@ -12,14 +12,21 @@ import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { Project } from '@shared/agent-host'
+import { activeBotGrants, isBotPrivate } from '@shared/bots'
+import { EXTERNAL_NAMES } from '@shared/external-bots'
+import { pluginText } from '@shared/plugins'
 import { listed } from '@shared/session-groups'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
+import { useBotChannels } from '@renderer/features/bots/bot-page-model'
+import { usesChannel } from '@renderer/features/bots/channel-view'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { NO_PROJECT_ICON } from '@renderer/features/shell/no-project-icon'
 import { ProjectMark } from '@renderer/features/shell/project-icon'
 import { mediumAgo } from '@renderer/lib/format'
 import { hostOfPath } from '@renderer/lib/host-paths'
+import { optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
+import { useHostModelProviders } from '@renderer/stores/agent-providers'
 import { agentName } from '@renderer/stores/agents'
 import { useBotsStore } from '@renderer/stores/bots'
 import { loadProjectRepositories, useGitStore } from '@renderer/stores/git'
@@ -39,7 +46,7 @@ import {
 } from '@renderer/stores/sessions'
 import { useTasksStore } from '@renderer/stores/tasks'
 import { THIS_COMPUTER } from '@renderer/stores/view'
-import { formatBotModelShort } from './bot-row-line'
+import { botRoleSummary, formatBotModelShort } from './bot-row-line'
 import { useHostLabel } from './host-label'
 import { HostHoverContext } from './host-hover-context'
 import { HostWhere } from './host-where'
@@ -116,18 +123,19 @@ function blocked(): boolean {
 }
 
 /** Marks every row on `hostKey` with the accent line, and clears the line from every other row. */
-function markRail(container: HTMLElement, hostKey: string | null): void {
+function markRail(container: HTMLElement, hostKey: string | null, scope?: Element | null): void {
   for (const el of container.querySelectorAll('[data-same-host]')) {
     el.removeAttribute('data-same-host')
   }
   if (!hostKey) return
-  for (const el of container.querySelectorAll(`[data-row-host="${CSS.escape(hostKey)}"]`)) {
+  const root: ParentNode = scope ?? container
+  for (const el of root.querySelectorAll(`[data-row-host="${CSS.escape(hostKey)}"]`)) {
     el.setAttribute('data-same-host', '')
   }
   // Pinned sessions and tasks sit together whatever their computer, so each is looked up.
   const sessions = useSessionsStore.getState().byId
   const tasks = useTasksStore.getState().summaries
-  for (const el of container.querySelectorAll('[data-pinned-rows] > *')) {
+  for (const el of root.querySelectorAll('[data-pinned-rows] > *')) {
     const row = el.querySelector('[data-task-id], [data-session-id]')
     if (!row) continue
     const taskId = row.getAttribute('data-task-id')
@@ -145,12 +153,12 @@ function markRail(container: HTMLElement, hostKey: string | null): void {
   }
 }
 
-function useDupHosts(flat: boolean, hosts: readonly (string | null)[] | null) {
+function useDupHosts(hosts: readonly (string | null)[] | null) {
   const projects = useProjectsStore((s) => s.projects)
   const others = useOtherHosts()
   return useMemo(() => {
     const map = new Map<string, string>()
-    if (!flat || !hosts) return map
+    if (!hosts || hosts.length < 2) return map
     const names = new Map(others.map((host) => [host.id, host.name]))
     const shown = new Set(hosts)
     const byName = new Map<string, Project[]>()
@@ -170,7 +178,7 @@ function useDupHosts(flat: boolean, hosts: readonly (string | null)[] | null) {
       if (hostId !== null) map.set(noProjectGroup(hostId), names.get(hostId) ?? hostId)
     }
     return map
-  }, [flat, hosts, others, projects])
+  }, [hosts, others, projects])
 }
 
 /**
@@ -194,8 +202,9 @@ export function HostHover({
   const [rested, setRested] = useState(false)
   const restTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const dupHosts = useDupHosts(flat, hosts)
-  const context = useMemo(() => ({ flat, dupHosts }), [flat, dupHosts])
+  const multiHost = (hosts?.length ?? 0) > 1
+  const dupHosts = useDupHosts(hosts)
+  const context = useMemo(() => ({ flat, multiHost, dupHosts }), [flat, multiHost, dupHosts])
 
   const cancelClose = useCallback(() => {
     if (closeTimer.current) clearTimeout(closeTimer.current)
@@ -213,11 +222,19 @@ export function HostHover({
     closeTimer.current = setTimeout(clear, CLOSE_MS)
   }, [cancelClose, clear])
 
+  const hoveredInPins = Boolean(hovered && multiHost && hovered.row.closest('[data-pins]'))
+
   useEffect(() => clear, [clear])
   useEffect(() => {
     const container = ref.current
     if (!container) return
-    markRail(container, flat && hovered ? hostGroup(hovered.hostId) : null)
+    if (flat && hovered) {
+      markRail(container, hostGroup(hovered.hostId))
+    } else if (hoveredInPins && hovered) {
+      markRail(container, hostGroup(hovered.hostId), hovered.row.closest('[data-pins]'))
+    } else {
+      markRail(container, null)
+    }
   })
 
   const onPointerOver = (event: PointerEvent<HTMLDivElement>) => {
@@ -248,7 +265,7 @@ export function HostHover({
   const showCard = rested && hovered && (hovered.kind === 'bot' || hovered.kind === 'project')
   // A session's own hover card takes over from the tag once it has rested.
   const showTag =
-    flat &&
+    (flat || hoveredInPins) &&
     hovered &&
     !showCard &&
     !(rested && (hovered.kind === 'session' || hovered.kind === 'task'))
@@ -350,8 +367,16 @@ function CardRows({ rows }: { rows: [string, ReactNode][] }) {
 }
 
 function BotCard({ botId, hostId }: { botId: string; hostId: string | null }) {
-  const { t } = useTranslation('sidebar')
+  const { t, i18n } = useTranslation('sidebar')
   const bot = useBotsStore((s) => s.byId[botId])
+  const channels = useBotChannels(botId)
+  const { providers: hostProviders } = useHostModelProviders(hostId)
+  const modelChoices = useAgentOptionsStore((s) =>
+    bot
+      ? optionsOn(s, hostId)[bot.agentId]?.config?.find((option) => option.category === 'model')
+          ?.choices
+      : undefined,
+  )
   const [chats, lastChatAt] = useSessionsStore(
     useShallow((s): [number, number] => {
       let count = 0
@@ -367,7 +392,7 @@ function BotCard({ botId, hostId }: { botId: string; hostId: string | null }) {
   )
   if (!bot) return <HostWhere hostId={hostId} className="kettu-host-card__where" />
   const agent = agentName(bot.agentId, hostId)
-  const model = formatBotModelShort(bot.agentId, bot.model, agent)
+  const model = formatBotModelShort(bot.agentId, bot.model, agent, modelChoices, hostProviders)
   const state = bot.paused
     ? ['paused', t('hostHover.state.paused')]
     : bot.needsYouCount > 0
@@ -382,33 +407,77 @@ function BotCard({ botId, hostId }: { botId: string; hostId: string | null }) {
         ? t('hostHover.botActive', { count: bot.activeCount })
         : t('hostHover.botIdle')
   const lastAt = Math.max(lastChatAt, bot.lastActivityAt ?? 0)
+  const role = botRoleSummary(bot)
+  const rows: [string, ReactNode][] = [
+    [t('hostHover.now'), now],
+    [
+      t('hostHover.chats'),
+      chats > 0 && lastAt > 0
+        ? t('hostHover.chatsLine', { count: chats, ago: mediumAgo(lastAt) })
+        : t('hostHover.chatsCount', { count: chats }),
+    ],
+  ]
+  if (!bot.external) {
+    const channelNames = channels
+      .filter((channel) => usesChannel(bot, channel))
+      .map((channel) => pluginText(channel.title, channel.pluginTitle, i18n.language))
+    const webhookCount = bot.webhooks?.filter((hook) => hook.enabled).length ?? 0
+    const entryParts = [
+      ...channelNames,
+      webhookCount > 0 ? t('hostHover.webhooks', { count: webhookCount }) : null,
+    ].filter(Boolean)
+    if (entryParts.length > 0) {
+      rows.push([t('hostHover.entries'), entryParts.join(t('hostHover.sep'))])
+    }
+
+    const grants = activeBotGrants(bot)
+    let projects = 0
+    let computers = 0
+    let ssh = 0
+    for (const grant of grants) {
+      if (grant.kind === 'project' || grant.kind === 'folder') projects++
+      else if (grant.kind === 'computer') computers++
+      else if (grant.kind === 'ssh') ssh++
+    }
+    const accessParts = [
+      isBotPrivate(bot) ? t('hostHover.accessPrivate') : null,
+      projects > 0 ? t('hostHover.accessProjects', { count: projects }) : null,
+      computers > 0 ? t('hostHover.accessHosts', { count: computers }) : null,
+      ssh > 0 ? t('hostHover.accessSsh', { count: ssh }) : null,
+    ].filter(Boolean)
+    if (accessParts.length > 0) {
+      rows.push([t('hostHover.access'), accessParts.join(t('hostHover.sep'))])
+    }
+  }
   return (
     <>
       <HostWhere hostId={hostId} className="kettu-host-card__where" />
       <div className="kettu-host-card__head">
         <BotAvatar avatar={bot.avatar} name={bot.name} botId={bot.id} size={32} surface="sidebar" />
         <div className="kettu-host-card__title">
-          <b>{bot.name}</b>
+          <span className="kettu-host-card__title-line">
+            <b>{bot.name}</b>
+            {bot.handle && <span className="kettu-host-card__handle">@{bot.handle}</span>}
+          </span>
           <small>
-            <AgentMark agent={bot.agentId} size={12} hostId={hostId} />
-            <span>{model === agent ? agent : `${agent} · ${model}`}</span>
+            {bot.external ? (
+              <span>
+                {t('hostHover.botExternal', { service: EXTERNAL_NAMES[bot.external.provider] })}
+              </span>
+            ) : (
+              <>
+                <AgentMark agent={bot.agentId} size={12} hostId={hostId} />
+                <span>{model === agent ? agent : `${agent} · ${model}`}</span>
+              </>
+            )}
           </small>
         </div>
         <span className="kettu-host-card__state" data-tone={state[0]}>
           {state[1]}
         </span>
       </div>
-      <CardRows
-        rows={[
-          [t('hostHover.now'), now],
-          [
-            t('hostHover.chats'),
-            chats > 0 && lastAt > 0
-              ? t('hostHover.chatsLine', { count: chats, ago: mediumAgo(lastAt) })
-              : t('hostHover.chatsCount', { count: chats }),
-          ],
-        ]}
-      />
+      {role && <p className="kettu-host-card__role">{role}</p>}
+      <CardRows rows={rows} />
     </>
   )
 }

@@ -14,11 +14,13 @@ import { useTranslation } from 'react-i18next'
 import type { AgentId } from '@shared/thread'
 import { withStepRoles, type StepPick, type Workflow } from '@shared/workflow'
 import { Button } from '@renderer/components/ui/button'
+import { Skeleton } from '@renderer/components/ui/skeleton'
 import { toast } from '@renderer/components/ui/toast'
 import { itemKey } from '@renderer/features/marketplace/model'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { TurnDots } from '../turn-dots'
 import { errorMessage, hostAt } from '@renderer/lib/host'
+import { prepareWorkflowForHostSave } from '@renderer/lib/workflow-host-save'
 import { cn } from '@renderer/lib/utils'
 import { openMarketplace, openWorkflowEditor } from '@renderer/stores/view'
 import { useHostWorkflows, useWorkflowsStore } from '@renderer/stores/workflows'
@@ -142,10 +144,12 @@ export function WorkflowLaunchCard({
     if (!aiDraft || openingEditor) return
     setOpeningEditor(true)
     try {
+      const prepared = prepareWorkflowForHostSave(aiDraft.yaml, hostId)
       const saved = await hostAt(hostId, 'workflows.save', {
-        text: aiDraft.yaml,
+        text: prepared.text,
         approve: true,
       })
+      prepared.notifyIfStripped()
       await useWorkflowsStore.getState().load(hostId)
       chooseWorkflowSelection(projectPath, { kind: 'library', workflowId: saved.entry.id })
       openWorkflowEditor(saved.entry.id, hostId)
@@ -493,6 +497,22 @@ export function WorkflowLaunchCard({
 
   // ==================== 态② - 已选工作流：P1 精工竖版执行蓝图 ====================
   if (!activeWorkflow) {
+    // A library not read says nothing of the workflow's file.
+    if (!libraryEntry && !workflows.loaded) return <Skeleton className="mt-3.5 h-24 w-full" />
+    if (!libraryEntry && workflows.error) {
+      return (
+        <div className="mt-3.5 flex w-full flex-col items-center gap-2 rounded-2xl bg-surface px-4 py-4 text-center text-meta text-secondary shadow-(--thread-card-shadow)">
+          <span>{t('newSession.workflow.libraryUnread', { error: workflows.error })}</span>
+          <Button
+            size="xs"
+            variant="secondary"
+            onClick={() => void useWorkflowsStore.getState().load(hostId)}
+          >
+            {t('common:actions.retry')}
+          </Button>
+        </div>
+      )
+    }
     return (
       <div className="mt-3.5 w-full rounded-2xl bg-surface px-4 py-4 text-center text-meta text-danger shadow-(--thread-card-shadow)">
         {t('newSession.workflow.unreadableHint')}

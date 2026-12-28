@@ -1229,29 +1229,34 @@ describe('channel chats of a Bot', () => {
   })
 
   it("stops work a group's chat handed out at the time limit, as other outside work", async () => {
-    await manager.dispose()
-    manager = makeManager({ minuteMs: 2 })
-    await manager.load()
     const { botId, chat } = await joinedGroup()
-    // 显式开启可选超时护栏（60 × 2ms = 120ms）后，外部群聊派出的工作会话到点应被中止，避免 15ms 在高负载下抢在 dispatch 返回前触发竞态。
     await manager.update(botId, { limits: { timeLimitMinutes: 60 } })
-    const work = await manager.dispatch({
-      botId,
-      targetHostId: null,
-      projectPath: '',
-      workspace: true,
-      title: 'Check staging',
-      prompt: 'Check staging',
-      source: { kind: 'main', sessionId: chat.sessionId!, hostId: null },
-    })
-    expect(work.status).toBe('running')
-    await vi.waitFor(async () => {
-      const ended = (await manager.workOf(botId)).find((r) => r.id === work.id)
-      expect(ended).toMatchObject({
-        status: 'failed',
-        error: expect.stringContaining('time limit'),
+    // The limit runs from when the work starts, so its clock stands still until that was checked.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const work = await manager.dispatch({
+        botId,
+        targetHostId: null,
+        projectPath: '',
+        workspace: true,
+        title: 'Check staging',
+        prompt: 'Check staging',
+        source: { kind: 'main', sessionId: chat.sessionId!, hostId: null },
       })
-    })
+      const found = async () => (await manager.workOf(botId)).find((r) => r.id === work.id)
+      expect(work.status).toBe('running')
+      vi.advanceTimersByTime(59 * 60_000)
+      expect((await found())?.status).toBe('running')
+      vi.advanceTimersByTime(60_000)
+      await vi.waitFor(async () =>
+        expect(await found()).toMatchObject({
+          status: 'failed',
+          error: expect.stringContaining('time limit'),
+        }),
+      )
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it("marks the Bot unread when a chat's turn ends while it is not shown", async () => {
@@ -1453,6 +1458,73 @@ describe('channel chats of a Bot', () => {
     expect(text).toContain(kept)
     expect(text).not.toContain('bad.bin')
     expect(await readFile(kept, 'utf8')).toBe('boom\n')
+  })
+
+  it('notes omitted inbound files, save failures, and cut text to both the Bot and the sender', async () => {
+    const { botId, say } = await botWithTelegram()
+    const okFile = (n: number) => ({
+      name: `f${n}.txt`,
+      base64: Buffer.from(`file-${n}`).toString('base64'),
+    })
+
+    // 1. More than 5 files: keeps 5, tells the Bot and sender that 1 file could not be received.
+    delivered = []
+    await say('check these', { files: [1, 2, 3, 4, 5, 6].map(okFile) })
+    const sixText = sent.at(-1)?.text ?? ''
+    expect(sixText).toContain('f5.txt')
+    expect(sixText).not.toContain('f6.txt')
+    expect(sixText).toMatch(/1 file.*could not be received/i)
+    expect(
+      delivered.some((d) =>
+        /1 file.*could not be received/i.test(String((d.payload as { body?: string })?.body ?? '')),
+      ),
+    ).toBe(true)
+
+    // 2. Files-only message where every attachment is dropped still notifies Bot and sender.
+    delivered = []
+    const sentBefore = sent.length
+    const onlyBad = await say('', {
+      files: [{ name: 'bad.bin', base64: 'not base64!' }],
+    })
+    expect(onlyBad.accepted).toBe(true)
+    expect(sent.length).toBe(sentBefore + 1)
+    expect(sent.at(-1)?.text ?? '').toMatch(/1 file.*could not be received/i)
+    expect(
+      delivered.some((d) =>
+        /1 file.*could not be received/i.test(String((d.payload as { body?: string })?.body ?? '')),
+      ),
+    ).toBe(true)
+
+    // 3. Text past 16,000 characters is cut with a notice to both the Bot and sender.
+    delivered = []
+    await say('x'.repeat(16_025))
+    const longText = sent.at(-1)?.text ?? ''
+    expect(longText).toContain('x'.repeat(100))
+    expect(longText).toMatch(/cut short.*16,000|truncated.*16,000/i)
+    expect(
+      delivered.some((d) => /16,000/.test(String((d.payload as { body?: string })?.body ?? ''))),
+    ).toBe(true)
+
+    // 4. Workspace save failure is counted and noted to both the Bot and sender.
+    delivered = []
+    const keepSpy = vi
+      .spyOn(
+        (manager as unknown as { storage: { addToSpace: () => Promise<never> } }).storage,
+        'addToSpace',
+      )
+      .mockRejectedValueOnce(new Error('disk full'))
+    try {
+      await say('save check', { files: [okFile(9)] })
+    } finally {
+      keepSpy.mockRestore()
+    }
+    expect(sent.at(-1)?.text ?? '').toMatch(/1 file.*could not be received/i)
+    expect(
+      delivered.some((d) =>
+        /1 file.*could not be received/i.test(String((d.payload as { body?: string })?.body ?? '')),
+      ),
+    ).toBe(true)
+    expect(botId).toBeTruthy()
   })
 
   it('opens a new chat for a group whose chat was archived', async () => {

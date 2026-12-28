@@ -3,6 +3,7 @@
 // rows its permissions make count are shown.
 
 import { useState } from 'react'
+import { Link01Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { NumberFieldSpec } from '@shared/number-field'
 import {
@@ -12,11 +13,14 @@ import {
   type PluginControls,
 } from '@shared/plugin-controls'
 import type { InstalledKettuPlugin } from '@shared/plugins'
+import { MODE_GLYPH, modeLook } from '@renderer/features/session/composer/modes'
 import { ControlError, SettingSelect, SettingSwitch } from '@renderer/features/settings/controls'
 import { NumberField } from '@renderer/features/settings/number-field'
 import { RowFrame, RowText } from '@renderer/features/settings/rows'
+import { Glyph } from '@renderer/features/shell/glyph'
 import { errorMessage } from '@renderer/lib/host'
 import { useHostScope } from '@renderer/stores/host-scope'
+import { Shelf } from './market-ui'
 import { APPROVES_ROW } from './plugin-model'
 
 const LIMIT_FIELDS = {
@@ -43,8 +47,7 @@ export function PluginControlsSection({ plugin }: { plugin: InstalledKettuPlugin
   // A host older than the controls gives none.
   if (!controls || !Object.values(offered).some(Boolean)) return null
   return (
-    <section className="k-plug-sec">
-      <h3>{t('plugin.controls.heading')}</h3>
+    <Shelf title={t('plugin.controls.heading')}>
       <div className="ui-sg-card">
         {offered.limits && (
           <>
@@ -55,7 +58,7 @@ export function PluginControlsSection({ plugin }: { plugin: InstalledKettuPlugin
         {offered.widestMode && <WidestModeRow plugin={plugin} value={controls.widestMode} />}
         {offered.approves && <ApprovesRow plugin={plugin} value={controls.approves} />}
       </div>
-    </section>
+    </Shelf>
   )
 }
 
@@ -125,15 +128,25 @@ function WidestModeRow({
       <SettingSelect
         label={name}
         value={value}
-        options={widestModesOffered(value).map((mode) => ({
-          value: mode,
-          label:
-            mode === 'default' || mode === 'default-to-auto'
+        options={widestModesOffered(value).map((mode) => {
+          const isFollow = mode === 'default' || mode === 'default-to-auto'
+          const danger = mode === 'full-access'
+          return {
+            value: mode,
+            label: isFollow
               ? t(`plugin.controls.widestMode.${mode}`)
               : t(`session:workflow.permission.modes.${mode}.name`),
-          ...(mode === 'ask' ? { divider: true } : {}),
-          ...(mode === 'full-access' ? { danger: true } : {}),
-        }))}
+            icon: (
+              <Glyph
+                icon={isFollow ? Link01Icon : MODE_GLYPH[modeLook(mode)]}
+                size={14}
+                className={danger ? undefined : 'text-icon'}
+              />
+            ),
+            ...(mode === 'ask' || danger ? { divider: true } : {}),
+            ...(danger ? { danger: true } : {}),
+          }
+        })}
         onChange={(widestMode) => set({ widestMode })}
       />
     </RowFrame>

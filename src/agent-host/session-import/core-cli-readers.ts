@@ -10,14 +10,17 @@ import type { Platform } from '@shared/platform'
 import type { PreviewTurn } from '@shared/session-import'
 import { AGY_APP_DATA_DIRS } from '../acp/agy-store'
 import { claudeEntrypoint } from '../claude/entrypoint'
+import { isContextualUserText } from '../codex/context-usage'
 import { HostError } from '../errors'
 import { getEnv } from '../find-command'
 import { t } from '../i18n'
 import { mapLimit } from '../map-limit'
+import { cleanAgyUserPrompt } from '../model-requests/antigravity'
 import { findHolder, readLastRequest } from '../outside-sessions'
 import { normalizeLocalPath } from '../paths'
 import { piSessionsDir } from '../pi/session-files'
 import { parsePiSessionHeader, piModelName, sessionIdFromPiFile } from '../pi/usage'
+import { zstdSource } from '../usage/lines'
 import { readWorkspaceMap } from '../usage/readers/antigravity'
 import { ompSessionsFolder, opensWithOmpTitleSlot } from '../usage/readers/omp'
 import {
@@ -28,10 +31,10 @@ import {
   isRecord,
   MAX_TITLE_CHARS,
   nonEmptyString,
+  openRegularFileReadOnly,
   parseTimestampMs,
   PREVIEW_SLICE_BYTES,
   readBoundedHeadTail,
-  readTextBounded,
   sanitizePreviewText,
   sanitizeSnippet,
   tailLines,
@@ -44,10 +47,10 @@ import {
   newestRollout,
   readRolloutHead,
   readRolloutHeadTail,
-  readRolloutText,
 } from './codex-rollouts'
 import { codexPromptOfLine, readCodexFirstPrompt, readCodexThreadNames } from './codex-titles'
 import { groupClaudeTranscripts, type ClaudeTranscript } from './claude-versions'
+import { readNewestTurns, streamNewestTurns } from './newest-lines'
 import { firstPromptText, takeNewestTurns, withOlderTurns, type NewestTurns } from './newest-turns'
 import type {
   DiskListResult,
@@ -468,21 +471,7 @@ export const claudeDiskReader: DiskSessionReader = {
       )
     }
     if (!file) return []
-    const content = await readTextBounded(file)
-    if (!content) return []
-    const turns: DiskReplicaTurn[] = []
-    for (const line of content.split(/\r?\n/)) {
-      if (!line.trim()) continue
-      const parsed = parseClaudeTurnLine(line)
-      if (parsed?.role && parsed.text) {
-        turns.push({
-          role: parsed.role,
-          text: parsed.text,
-          ...(parsed.at !== undefined ? { at: parsed.at } : {}),
-        })
-      }
-    }
-    return turns
+    return readNewestTurns(file, parseClaudeTurnLine)
   },
 }
 
@@ -492,23 +481,41 @@ export const claudeDiskReader: DiskSessionReader = {
 
 function cleanCodexPrompt(text: string): string {
   const trimmed = text.trim()
-  if (
-    trimmed.startsWith('<environment_context>') ||
-    trimmed.startsWith('# AGENTS.md instructions') ||
-    trimmed.startsWith('<INSTRUCTIONS>')
-  ) {
-    return ''
-  }
+  if (trimmed.startsWith('# AGENTS.md instructions') || isContextualUserText(trimmed)) return ''
   return trimmed
 }
 
+function isInternalCodexSessionMeta(payload: Record<string, unknown>): boolean {
+  const threadSource = nonEmptyString(payload.thread_source ?? payload.threadSource)?.toLowerCase()
+  if (
+    threadSource === 'guardian_review' ||
+    threadSource === 'guardian' ||
+    threadSource === 'subagent' ||
+    threadSource === 'sub_agent'
+  ) {
+    return true
+  }
+  const source = payload.source
+  if (typeof source === 'string') {
+    const lower = source.trim().toLowerCase()
+    return lower === 'subagent' || lower === 'sub_agent' || lower === 'guardian_review'
+  }
+  if (isRecord(source)) {
+    const subagent = source.subagent ?? source.subAgent ?? source.sub_agent
+    if (subagent !== undefined && subagent !== null) return true
+  }
+  return false
+}
+
 function parseCodexLine(line: string): {
+  sessionMeta?: true
   sessionId?: string
   cwd?: string
   model?: string
   role?: 'user' | 'assistant'
   text?: string
   at?: number
+  internal?: boolean
 } | null {
   let rec: unknown
   try {
@@ -522,9 +529,11 @@ function parseCodexLine(line: string): {
 
   if (rec.type === 'session_meta' && payload) {
     return {
+      sessionMeta: true,
       sessionId: nonEmptyString(payload.id) ?? undefined,
       cwd: nonEmptyString(payload.cwd) ?? undefined,
       at: parseTimestampMs(payload.timestamp) ?? at,
+      ...(isInternalCodexSessionMeta(payload) ? { internal: true } : {}),
     }
   }
   if (rec.type === 'turn_context' && payload) {
@@ -586,6 +595,8 @@ interface CodexFile {
   /** The part read had the whole rollout. */
   whole: boolean
   tooLarge: boolean
+  /** Internal subagent or guardian review rollout excluded from user import lists. */
+  internal?: boolean
 }
 
 /** What a listing read from compressed rollouts, which Codex replaces but never writes to. */
@@ -618,13 +629,19 @@ async function readCodexFile(
   let firstPrompt: string | null = null
   let createdAtMs: number | null = null
   let updatedAtMs: number | null = null
+  let internal = false
+  let metaSeen = false
   let headMsgs = 0
   let tailMsgs = 0
 
   for (const line of headLines(slice)) {
     const parsed = parseCodexLine(line)
     if (!parsed) continue
-    if (parsed.sessionId) sessionId = parsed.sessionId
+    if (parsed.sessionMeta && !metaSeen) {
+      metaSeen = true
+      if (parsed.sessionId) sessionId = parsed.sessionId
+      if (parsed.internal) internal = true
+    }
     if (parsed.cwd && !cwd) cwd = parsed.cwd
     if (parsed.model && !model) model = parsed.model
     if (parsed.at !== undefined && createdAtMs === null) createdAtMs = parsed.at
@@ -655,6 +672,7 @@ async function readCodexFile(
     messageCount: messages > 0 && (slice.whole || !compressed) ? messages : null,
     whole: slice.whole,
     tooLarge,
+    ...(internal ? { internal: true } : {}),
   }
   if (compressed) {
     compressedFiles.delete(file)
@@ -716,23 +734,28 @@ export const codexDiskReader: DiskSessionReader = {
     const unreadable = files.filter(
       (file, index) => read[index] === 'unreadable' && !shown.has(file.replace(/\.zst$/, '')),
     ).length
-    const sessions = withoutOlderForms(readable).map((item): DiskSessionRecord => {
-      const title = sanitizeSnippet(names.get(item.sessionId) ?? item.firstPrompt, MAX_TITLE_CHARS)
-      return {
-        nativeSessionId: item.sessionId,
-        title,
-        ...(title === null && !item.whole ? { titlePending: true as const } : {}),
-        firstPrompt: item.firstPrompt,
-        createdAtMs: item.createdAtMs,
-        updatedAtMs: item.updatedAtMs,
-        model: item.model,
-        messageCount: item.messageCount,
-        cwd: item.cwd,
-        ...(item.tooLarge ? { tooLarge: true as const } : {}),
-        preferredTier: 'native',
-        sourceFile: item.file,
-      }
-    })
+    const sessions = withoutOlderForms(readable.filter((item) => !item.internal)).map(
+      (item): DiskSessionRecord => {
+        const title = sanitizeSnippet(
+          names.get(item.sessionId) ?? item.firstPrompt,
+          MAX_TITLE_CHARS,
+        )
+        return {
+          nativeSessionId: item.sessionId,
+          title,
+          ...(title === null && !item.whole ? { titlePending: true as const } : {}),
+          firstPrompt: item.firstPrompt,
+          createdAtMs: item.createdAtMs,
+          updatedAtMs: item.updatedAtMs,
+          model: item.model,
+          messageCount: item.messageCount,
+          cwd: item.cwd,
+          ...(item.tooLarge ? { tooLarge: true as const } : {}),
+          preferredTier: 'native',
+          sourceFile: item.file,
+        }
+      },
+    )
     return { sessions, ...(unreadable > 0 ? { unreadable } : {}) }
   },
 
@@ -805,27 +828,17 @@ export const codexDiskReader: DiskSessionReader = {
   ): Promise<DiskReplicaTurn[]> {
     const file = await findCodexFile(ctx, nativeSessionId, hintFile)
     if (!file) return []
-    const content = await readRolloutText(file)
-    // An import without the history would look like a session that had none.
-    if (content === null && isCompressedRollout(file)) {
+    const options = { skipRepeats: true }
+    if (!isCompressedRollout(file)) return readNewestTurns(file, parseCodexLine, options)
+    const opened = await openRegularFileReadOnly(file)
+    if (!opened) return []
+    await opened.handle.close().catch(() => {})
+    try {
+      return await streamNewestTurns(zstdSource(file), parseCodexLine, options)
+    } catch {
+      // An import without the history would look like a session that had none.
       throw new HostError('internal', t('session.importUnreadable'))
     }
-    if (!content) return []
-    const turns: DiskReplicaTurn[] = []
-    for (const line of content.split(/\r?\n/)) {
-      if (!line.trim()) continue
-      const parsed = parseCodexLine(line)
-      if (parsed?.role && parsed.text) {
-        const prev = turns[turns.length - 1]
-        if (prev && prev.role === parsed.role && prev.text === parsed.text) continue
-        turns.push({
-          role: parsed.role,
-          text: parsed.text,
-          ...(parsed.at !== undefined ? { at: parsed.at } : {}),
-        })
-      }
-    }
-    return turns
   },
 }
 
@@ -1210,21 +1223,7 @@ function createPiLikeReader(harnessId: 'pi' | 'omp'): DiskSessionReader {
         )
       }
       if (!file) return []
-      const content = await readTextBounded(file)
-      if (!content) return []
-      const turns: DiskReplicaTurn[] = []
-      for (const line of content.split(/\r?\n/)) {
-        if (!line.trim()) continue
-        const parsed = parsePiLikeLine(line)
-        if (parsed?.role && parsed.text) {
-          turns.push({
-            role: parsed.role,
-            text: parsed.text,
-            ...(parsed.at !== undefined ? { at: parsed.at } : {}),
-          })
-        }
-      }
-      return turns
+      return readNewestTurns(file, parsePiLikeLine)
     },
   }
 }
@@ -1252,6 +1251,7 @@ function agyIndexedFolders(ctx: DiskReaderContext): Promise<Map<string, string>>
 async function listAgyTranscripts(
   configDir: string,
   platform: Platform,
+  only?: string,
 ): Promise<{ sessionId: string; file: string }[]> {
   const p = pathApi(platform)
   const geminiDir = agyGeminiDir(configDir, platform)
@@ -1267,6 +1267,7 @@ async function listAgyTranscripts(
     for (const entry of entries) {
       if (!entry.isDirectory() && !entry.isSymbolicLink()) continue
       if (!UUID_RE.test(entry.name)) continue
+      if (only !== undefined && entry.name !== only) continue
       const transcript = p.join(
         brainRoot,
         entry.name,
@@ -1286,6 +1287,21 @@ async function listAgyTranscripts(
   return out
 }
 
+/** The user's words of a prompt record, which the CLI wraps in a tag, with its own notes after it. */
+function agyPromptText(raw: string): string {
+  const open = raw.indexOf('<USER_REQUEST>')
+  if (open < 0) return cleanAgyUserPrompt(raw)
+  const start = open + '<USER_REQUEST>'.length
+  // The last one, since the prompt may name the tag itself.
+  const end = raw.lastIndexOf('</USER_REQUEST>')
+  return cleanAgyUserPrompt(raw.slice(start, end < start ? undefined : end))
+}
+
+/**
+ * One record of a transcript. The CLI writes steps with a `type`: `USER_INPUT` is the user's prompt,
+ * `PLANNER_RESPONSE` a reply, and others, as a tool's output in `GENERIC`, no message. Older files
+ * have a `role` instead.
+ */
 function parseAgyLine(line: string): {
   cwd?: string
   title?: string
@@ -1310,11 +1326,16 @@ function parseAgyLine(line: string): {
   const title = nonEmptyString(rec.title) ?? nonEmptyString(rec.summary) ?? undefined
   const model = nonEmptyString(rec.model) ?? nonEmptyString(rec.model_id) ?? undefined
   const roleRaw = (nonEmptyString(rec.role) ?? nonEmptyString(rec.type))?.toLowerCase()
-  if (roleRaw === 'user' || roleRaw === 'human') {
-    const text = extractBlockText(rec.content ?? rec.text ?? rec.prompt).trim()
+  if (roleRaw === 'user' || roleRaw === 'human' || roleRaw === 'user_input') {
+    const text = agyPromptText(extractBlockText(rec.content ?? rec.text ?? rec.prompt))
     return { cwd, title, model, ...(text ? { role: 'user' as const, text } : {}), at }
   }
-  if (roleRaw === 'assistant' || roleRaw === 'model' || roleRaw === 'response') {
+  if (
+    roleRaw === 'assistant' ||
+    roleRaw === 'model' ||
+    roleRaw === 'response' ||
+    roleRaw === 'planner_response'
+  ) {
     const text = extractBlockText(rec.content ?? rec.text ?? rec.response).trim()
     return { cwd, title, model, ...(text ? { role: 'assistant' as const, text } : {}), at }
   }
@@ -1381,8 +1402,8 @@ export const antigravityDiskReader: DiskSessionReader = {
   async preview(ctx, nativeSessionId, hintFile): Promise<DiskPreviewData | null> {
     let file = hintFile
     if (!file) {
-      const items = await listAgyTranscripts(ctx.configDir, ctx.platform)
-      file = items.find((i) => i.sessionId === nativeSessionId)?.file
+      const items = await listAgyTranscripts(ctx.configDir, ctx.platform, nativeSessionId)
+      file = items[0]?.file
     }
     if (!file) return null
     const slice = await readBoundedHeadTail(file, PREVIEW_SLICE_BYTES, PREVIEW_SLICE_BYTES)
@@ -1428,25 +1449,11 @@ export const antigravityDiskReader: DiskSessionReader = {
   async extractTurns(ctx, nativeSessionId, hintFile): Promise<DiskReplicaTurn[]> {
     let file = hintFile
     if (!file) {
-      const items = await listAgyTranscripts(ctx.configDir, ctx.platform)
-      file = items.find((i) => i.sessionId === nativeSessionId)?.file
+      const items = await listAgyTranscripts(ctx.configDir, ctx.platform, nativeSessionId)
+      file = items[0]?.file
     }
     if (!file) return []
-    const content = await readTextBounded(file)
-    if (!content) return []
-    const turns: DiskReplicaTurn[] = []
-    for (const line of content.split(/\r?\n/)) {
-      if (!line.trim()) continue
-      const parsed = parseAgyLine(line)
-      if (parsed?.role && parsed.text) {
-        turns.push({
-          role: parsed.role,
-          text: parsed.text,
-          ...(parsed.at !== undefined ? { at: parsed.at } : {}),
-        })
-      }
-    }
-    return turns
+    return readNewestTurns(file, parseAgyLine)
   },
 }
 

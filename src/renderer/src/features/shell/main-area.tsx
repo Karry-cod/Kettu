@@ -1,4 +1,5 @@
-import { useEffect, useMemo, type ReactNode } from 'react'
+import { memo, useDeferredValue, useEffect, useMemo, type ReactNode } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { lazyPart } from '@renderer/components/lazy-part'
 import { PartBoundary } from '@renderer/components/part-boundary'
 import { ErrorBoundary } from '@renderer/components/ui/error-boundary'
@@ -7,14 +8,16 @@ import { useNarrowWindow, usePhoneWindow } from '@renderer/features/shell/narrow
 import { SHEET } from '@renderer/features/shell/sheet'
 import { SidePanelArea } from '@renderer/features/shell/side-panel-area'
 import { SplitView } from '@renderer/features/split/split-view'
-import { focusedPane } from '@renderer/features/split/layout'
+import { allPanes, focusedPane, type Layout } from '@renderer/features/split/layout'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { cn } from '@renderer/lib/utils'
+import { newBotDraftKey } from '@renderer/stores/form-drafts'
 import { loadProjectRepositories, showProjects, useGitStore } from '@renderer/stores/git'
 import { allowsTerminal, useHostsStore } from '@renderer/stores/hosts'
 import {
   findProjectForRepoPath,
   isPathWithinRepo,
+  isProjectRepository,
   isSingleRootRepoProject,
   needsRepositorySummaries,
   resolveActiveRepository,
@@ -38,7 +41,7 @@ import { useTasksStore } from '@renderer/stores/tasks'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useSessionFolder } from '@renderer/lib/session-folder'
 
-const OverviewPage = lazyPart(() => import('@renderer/features/overview/overview-page'))
+const OverviewPage = lazyPart(() => import('@renderer/features/inbox/inbox-page'))
 const UsagePage = lazyPart(() => import('@renderer/features/usage/usage-page'))
 const RoutinesPage = lazyPart(() => import('@renderer/features/routines/routines-page'))
 const RoutinePage = lazyPart(() => import('@renderer/features/routines/routine-page'))
@@ -91,31 +94,73 @@ function mainResetKey(main: MainView): string {
 }
 
 /**
- * What the main area shows: the split of sessions and New session, the Overview, the usage page, the routines
+ * What the main area shows: the split of sessions and New session, Inbox, the usage page, the routines
  * pages, the Artifacts page, an artifact, the Marketplace or a task. A page shows alone, and the
  * split waits as it was.
  */
 export function MainArea() {
-  const main = useViewStore((s) => s.main)
+  // Defer heavy workspace/session switching via React's concurrent transition so sidebar selection
+  // highlights paint immediately on the click frame and rapid clicks interrupt intermediate renders.
+  const live = useViewStore(
+    useShallow((s) => ({
+      main: s.main,
+      layout: s.layout,
+      projectPath: s.projectPath,
+      visiblePanes: s.visiblePanes,
+      retainedSidePanel: s.retainedSidePanel,
+      settingsOpen: s.settings.open,
+    })),
+  )
+  const deferred = useDeferredValue(live)
   return (
     <ErrorBoundary
       label="main-area"
-      resetKey={mainResetKey(main)}
+      resetKey={mainResetKey(deferred.main)}
       onRecover={() => openNewSession(null, null)}
       className={cn('h-full', SHEET)}
     >
-      <MainAreaContent />
+      <MainAreaContent
+        main={deferred.main}
+        layout={deferred.layout}
+        selected={deferred.projectPath}
+        visiblePanes={deferred.visiblePanes}
+        retainedSidePanel={deferred.retainedSidePanel}
+        settingsOpen={deferred.settingsOpen}
+      />
     </ErrorBoundary>
   )
 }
 
-function MainAreaContent() {
+const MainAreaContent = memo(function MainAreaContent({
+  main,
+  layout,
+  selected,
+  visiblePanes,
+  retainedSidePanel,
+  settingsOpen,
+}: {
+  main: MainView
+  layout: Layout
+  selected: string | null
+  visiblePanes: string[]
+  retainedSidePanel: ReturnType<typeof useViewStore.getState>['retainedSidePanel']
+  settingsOpen: boolean
+}) {
   const projects = useProjectsStore((s) => s.projects)
-  const selected = useViewStore((s) => s.projectPath)
-  const main = useViewStore((s) => s.main)
-  const layout = useViewStore((s) => s.layout)
-  const paths = useViewStore((s) => shownProjects(s, projects))
-  const shownSessions = useViewStore((s) => shownLayoutSessions(s).join('\n'))
+  const paths = useMemo(
+    () => shownProjects({ layout, visiblePanes, projectPath: selected }, projects),
+    [layout, visiblePanes, selected, projects],
+  )
+  const shownSessions = useMemo(
+    () =>
+      shownLayoutSessions({
+        main,
+        layout,
+        visiblePanes,
+        settings: { open: settingsOpen },
+      }).join('\n'),
+    [main, layout, visiblePanes, settingsOpen],
+  )
   const selectedRepos = useGitStore((s) => s.selectedRepo)
   // The worktrees the sessions in view work in, which their panels follow.
   const worktrees = useSessionsStore((s) =>
@@ -138,6 +183,17 @@ function MainAreaContent() {
       })
       .join('\n'),
   )
+  // Which project each extra folder in view is worked in from, one `folder\0project` a line.
+  const startedFrom = useSessionsStore((s) =>
+    allPanes(layout)
+      .flatMap(({ view }) => {
+        const place = view.kind === 'session' ? s.byId[view.sessionId] : view
+        return place?.projectPath && place.projectOwner
+          ? [`${place.projectPath}\0${place.projectOwner}`]
+          : []
+      })
+      .join('\n'),
+  )
   const focused = focusedPane(layout).view
   const focusedFolder = useSessionFolder(focused.kind === 'session' ? focused.sessionId : null)
   const narrow = useNarrowWindow()
@@ -148,10 +204,9 @@ function MainAreaContent() {
   const sidePane = useViewStore((s) => s.sidePane)
   const sideTabs = useViewStore((s) => s.sideTabs)
   // 仅在普通会话分屏视图下订阅 botPagePanel，避免 Bot 页挂载/切换话题写入 botPagePanel 时级联重渲 MainAreaContent。
-  const botPagePanel = useViewStore((s) => (sessionsShown(s.main) ? s.botPagePanel : null))
+  const botPagePanel = useViewStore((s) => (sessionsShown(main) ? s.botPagePanel : null))
   const terminalPlacement = useViewStore((s) => s.terminalPlacement)
   const boardPlacement = useViewStore((s) => s.boardPlacement)
-  const retainedSidePanel = useViewStore((s) => s.retainedSidePanel)
   const resolvedPanel = useMemo(() => {
     void hostsStatus
     return resolveSplitSidePanel(
@@ -239,10 +294,15 @@ function MainAreaContent() {
   useEffect(() => {
     const rawPaths = [paths, worktrees].filter(Boolean).join('\n')
     const rawList = rawPaths ? [...new Set(rawPaths.split('\n'))] : []
+    const places = startedFrom ? startedFrom.split('\n').map((line) => line.split('\0')) : []
+    const worked = rawList.flatMap((folder): [string, string | undefined][] => {
+      const owners = new Set(places.flatMap(([at, owner]) => (at === folder && owner) || []))
+      return owners.size > 0 ? [...owners].map((owner) => [folder, owner]) : [[folder, undefined]]
+    })
     const resolved: string[] = []
-    for (const folder of rawList) {
-      const project = findProjectForRepoPath(projects, folder)
-      if (!project || isSingleRootRepoProject(project)) {
+    for (const [folder, owner] of worked) {
+      const project = findProjectForRepoPath(projects, folder, owner)
+      if (!project || isSingleRootRepoProject(project) || !isProjectRepository(project)) {
         resolved.push(folder)
         continue
       }
@@ -255,7 +315,7 @@ function MainAreaContent() {
       if (active) resolved.push(active)
     }
     showProjects([...new Set(resolved)])
-  }, [paths, worktrees, projects, repositories, selectedRepos, focusedFolder])
+  }, [paths, worktrees, startedFrom, projects, repositories, selectedRepos, focusedFolder])
 
   if (main.kind === 'overview') {
     return (
@@ -323,12 +383,12 @@ function MainAreaContent() {
       <PageSheet>
         <PartBoundary>
           <NewBotPage
-            // Not keyed by host: switching it keeps what was filled in.
-            key={`new:${main.example ?? ''}:${main.prefill?.proposal?.entryId ?? ''}`}
+            key={newBotDraftKey(main.hostId ?? null, main)}
             example={main.example ?? null}
             prefill={main.prefill ?? null}
             hostId={main.hostId ?? null}
             groupName={main.groupName ?? null}
+            connect={main.connect ?? null}
           />
         </PartBoundary>
       </PageSheet>
@@ -454,10 +514,10 @@ function MainAreaContent() {
       focusedProjectPath={focusedPanelPath}
       focusedPanel={focusedPanel}
     >
-      <SplitView />
+      <SplitView layout={layout} visiblePanes={visiblePanes} />
     </SidePanelArea>
   )
-}
+})
 
 /** A page alone on the main area's sheet; SidePanelArea lays out the sheets beside its pane. */
 function PageSheet({ children }: { children: ReactNode }) {

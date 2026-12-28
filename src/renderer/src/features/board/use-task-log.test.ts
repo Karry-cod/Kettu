@@ -226,6 +226,7 @@ vi.mock('@renderer/lib/host', () => ({
 
 import { stopTaskKey, useStopAgent, useStopTask } from './use-stop-task'
 import { useCommandLog } from './use-task-log'
+import { useTaskOutput } from './use-task-output'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -418,6 +419,29 @@ describe('useCommandLog regressions (#7152, #7153, #7155)', () => {
     source = 'fresh\n'
     await poll()
     expect(countLinesSincePause(hook.current, paused)).toBeNull()
+    hook.unmount()
+  })
+
+  it('shows a long command output from its end, a page more each time (#10506)', () => {
+    const run = makeRun({
+      taskId: undefined,
+      status: 'completed',
+      outputReadable: false,
+      entryOutput: makeNumberedLog(150),
+    })
+    const hook = mountHook(() => useCommandLog('s-1', run, true))
+    const shown = () => extractLineNumbers(hook.current.text)
+    expect([shown()[0], shown().at(-1)]).toEqual([87, 150])
+    expect(hook.current.shownBytes).toBe(64 * 1024)
+    expect(hook.current.totalBytes).toBe(150 * 1024)
+    expect(hook.current.hasEarlier).toBe(true)
+
+    hook.current.loadEarlier()
+    expect(shown()[0]).toBe(23)
+    hook.current.loadEarlier()
+    expect(shown()).toHaveLength(150)
+    expect(hook.current.hasEarlier).toBe(false)
+    expect(hostMock).not.toHaveBeenCalled()
     hook.unmount()
   })
 
@@ -872,6 +896,105 @@ describe('useStopTask and useStopAgent isolation (#7080)', () => {
     hook.rerender()
     expect(hook.current.stopping).toBe(false)
     expect(hook.current.error).toBe('cancel A failed')
+
+    hook.unmount()
+  })
+})
+
+describe('hidden-window task log polling pause (C6)', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    hostMock.mockReset()
+  })
+
+  function installVisibilityStub(initialHidden: boolean) {
+    let hidden = initialHidden
+    const listeners = new Set<() => void>()
+    vi.stubGlobal('document', {
+      get hidden() {
+        return hidden
+      },
+      addEventListener(event: string, listener: () => void) {
+        if (event === 'visibilitychange') listeners.add(listener)
+      },
+      removeEventListener(event: string, listener: () => void) {
+        if (event === 'visibilitychange') listeners.delete(listener)
+      },
+    })
+    return {
+      setHidden(next: boolean) {
+        hidden = next
+        for (const listener of [...listeners]) listener()
+      },
+    }
+  }
+
+  it('pauses useCommandLog polling while hidden and immediately catches up when visible again', async () => {
+    vi.useFakeTimers()
+    const vis = installVisibilityStub(false)
+    let pollCount = 0
+    hostMock.mockImplementation(async (method: string) => {
+      if (method === 'sessions.taskLog') {
+        pollCount += 1
+        return sliceTextAsTaskLog(`line-${pollCount}\n`)
+      }
+      throw new Error(`unexpected ${method}`)
+    })
+
+    const run = makeRun({ status: 'running' })
+    const hook = mountHook(() => useCommandLog('session-vis', run, true))
+    await flushMicrotasks()
+    expect(pollCount).toBe(1)
+
+    // Hide the window: multiple poll intervals elapse with zero host RPCs.
+    vis.setHidden(true)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(pollCount).toBe(1)
+
+    // Returning to visibility immediately catches up once and resumes periodic polling.
+    vis.setHidden(false)
+    await flushMicrotasks()
+    expect(pollCount).toBe(2)
+
+    await vi.advanceTimersByTimeAsync(2_000)
+    await flushMicrotasks()
+    expect(pollCount).toBe(3)
+
+    hook.unmount()
+  })
+
+  it('pauses useTaskOutput polling while hidden and catches up immediately on visibility return', async () => {
+    vi.useFakeTimers()
+    const vis = installVisibilityStub(true)
+    let readCount = 0
+    hostMock.mockImplementation(async (method: string) => {
+      if (method === 'sessions.taskOutput') {
+        readCount += 1
+        return { output: `out-${readCount}`, truncated: false }
+      }
+      throw new Error(`unexpected ${method}`)
+    })
+
+    const hook = mountHook(() =>
+      useTaskOutput('session-vis', 'task-1', { enabled: true, live: true, every: 2_000 }),
+    )
+    await vi.advanceTimersByTimeAsync(6_000)
+    expect(readCount).toBe(0)
+
+    vis.setHidden(false)
+    await flushMicrotasks()
+    expect(readCount).toBe(1)
+    expect(hook.current.text).toBe('out-1')
+
+    vis.setHidden(true)
+    await vi.advanceTimersByTimeAsync(6_000)
+    expect(readCount).toBe(1)
+
+    vis.setHidden(false)
+    await flushMicrotasks()
+    expect(readCount).toBe(2)
+    expect(hook.current.text).toBe('out-2')
 
     hook.unmount()
   })

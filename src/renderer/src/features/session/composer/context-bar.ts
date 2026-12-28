@@ -138,7 +138,7 @@ export function contextSummary(
     used = Number.isFinite(usage.used) ? Math.max(0, usage.used) : 0
   }
   const share = cap > 0 ? used / cap : 0
-  const percent = Math.round(share * 100)
+  const percent = Math.min(100, Math.max(0, Math.round(share * 100)))
   const free = Math.max(0, cap - used - reserved)
   const over = Math.max(0, used - cap)
   const level = percent >= 95 ? 'full' : percent >= 80 ? 'warn' : 'ok'
@@ -191,7 +191,7 @@ export function barSegments(
 /** Formats a single breakdown row's share of the context window compactly (e.g. "37%", "<1%"). */
 export function formatPartShare(partTokens: number, cap: number): string {
   if (cap <= 0 || !Number.isFinite(partTokens) || partTokens <= 0) return '0%'
-  const pct = (partTokens / cap) * 100
+  const pct = Math.min(100, (partTokens / cap) * 100)
   if (pct < 1) return '<1%'
   return `${Math.round(pct)}%`
 }
@@ -253,7 +253,10 @@ export type BreakdownView =
   | { kind: 'betweenTurns' }
   | { kind: 'none' }
 
-/** Keeps the last successful rows visible while a newer snapshot loads or retries. */
+/**
+ * Keeps what the last read gave while a newer one runs or is awaited, so the card keeps its height:
+ * its rows, or that there were none. Only a context never read yet is loading.
+ */
 export function breakdownView(
   report: ContextReport | undefined,
   key: string,
@@ -266,7 +269,7 @@ export function breakdownView(
   if (live) {
     if (report && rows) return { kind: 'rows', rows, dimmed: false, stale: report.key !== key }
     if (report?.error) return { kind: 'error', error: report.error }
-    if (report && !report.loading) return { kind: 'none' }
+    if (report && (!report.loading || report.key !== '')) return { kind: 'none' }
     return { kind: 'loading' }
   }
   if (!idle) {
@@ -275,14 +278,12 @@ export function breakdownView(
   }
   if (report?.error) return { kind: 'error', error: report.error }
   // A newer read dims the rows it replaces until its own arrive.
-  if (report && rows && (report.loading || report.key === key)) {
-    return { kind: 'rows', rows, dimmed: report.loading, stale: false }
+  if (report && rows) {
+    const stale = !report.loading && report.key !== key
+    return { kind: 'rows', rows, dimmed: report.loading, stale }
   }
-  // 对应当前 key 的一次读取已结束且无精确构成（如 Antigravity 新会话尚无 .db）时，不再停留在加载骨架屏。
-  if (report && !report.loading && report.key === key) {
-    return { kind: 'none' }
-  }
-  return { kind: 'loading' }
+  // 读取过一次且无精确构成（如 Antigravity 新会话尚无 .db）时，不再回到加载骨架屏。
+  return { kind: report && report.key !== '' ? 'none' : 'loading' }
 }
 
 /**

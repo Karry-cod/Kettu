@@ -1,6 +1,5 @@
 import { useEffect, useEffectEvent, useId, useRef, useState, type RefObject } from 'react'
 import { onAppEvent } from '@renderer/app/events'
-import { createShellResizeDeferrer } from '@renderer/features/shell/shell-resize'
 import { usePane } from '@renderer/features/split/pane-context'
 import { prefersReducedMotion } from '@renderer/stores/settings'
 import {
@@ -10,6 +9,8 @@ import {
 } from '@renderer/stores/reply-comments'
 import type { ThreadJumps } from './thread'
 import { useJumpToMessage } from './outline/use-jump'
+import { holdWhole } from './markdown/chunk-window'
+import { followColumn, messageOf } from './follow-column'
 import { findPassage } from './passage-range'
 import { letSmoothScroll } from './scroll-steady'
 
@@ -64,12 +65,6 @@ function paint(): void {
   }
 }
 
-function messageOf(column: HTMLElement, entryId: string): HTMLElement | null {
-  return column.querySelector<HTMLElement>(
-    `[data-agent-message][data-entry-id="${CSS.escape(entryId)}"]`,
-  )
-}
-
 interface Badge {
   id: string
   number: number
@@ -109,11 +104,18 @@ export function ReplyMarks({
   if (!hasComments && badges.length > 0) setBadges([])
   const [layer, setLayer] = useState<HTMLDivElement | null>(null)
   const revealTimer = useRef<number | undefined>(undefined)
+  const shown = useRef<(() => void) | null>(null)
+  const shownTimer = useRef<number | undefined>(undefined)
+  const releaseShown = (): void => {
+    shown.current?.()
+    shown.current = null
+  }
   const { jumpTo } = useJumpToMessage(sessionId, viewport, content, jumps)
 
   useEffect(
     () => () => {
       window.clearTimeout(revealTimer.current)
+      window.clearTimeout(shownTimer.current)
       if (typeof CSS !== 'undefined' && 'highlights' in CSS) {
         CSS.highlights.delete(QUOTE_REVEAL)
       }
@@ -126,17 +128,13 @@ export function ReplyMarks({
       if (marked.delete(key)) paint()
       return
     }
-    const column = layer?.parentElement
-    if (!layer || !column) return
-    let frame = 0
-    const place = (): void => {
-      frame = 0
+    if (!layer) return
+    const stop = followColumn(layer, (find, origin) => {
       const all: Range[] = []
       const hover: Range[] = []
       const next: Badge[] = []
-      const origin = column.getBoundingClientRect()
       comments.forEach((comment, index) => {
-        const message = messageOf(column, comment.entryId)
+        const message = find(comment.entryId)
         const range = message && findPassage(message, comment)
         if (!range) return
         all.push(range)
@@ -161,27 +159,9 @@ export function ReplyMarks({
         }
       }
       setBadges((current) => (sameBadges(current, next) ? current : next))
-    }
-    const schedule = (): void => {
-      if (!frame) frame = requestAnimationFrame(place)
-    }
-    schedule()
-    // Streaming, a page rendered or a reflow moves or replaces the text the ranges are on.
-    const mutations = new MutationObserver((records) => {
-      if (records.some((r) => !layer.contains(r.target))) schedule()
     })
-    mutations.observe(column, { childList: true, subtree: true, characterData: true })
-    const resizeDefer = createShellResizeDeferrer(column, schedule)
-    const sizes = new ResizeObserver(() => {
-      if (resizeDefer.defer()) return
-      schedule()
-    })
-    sizes.observe(column)
     return () => {
-      cancelAnimationFrame(frame)
-      resizeDefer.dispose()
-      mutations.disconnect()
-      sizes.disconnect()
+      stop()
       if (marked.delete(key)) paint()
     }
   }, [comments, hovered, key, layer])
@@ -197,6 +177,11 @@ export function ReplyMarks({
       const show = (): boolean => {
         const message = messageOf(column, target.entryId)
         if (!message) return false
+        // Whole until the scroll there has ended, for the text above to keep its height.
+        releaseShown()
+        shown.current = holdWhole(message)
+        window.clearTimeout(shownTimer.current)
+        shownTimer.current = window.setTimeout(releaseShown, QUOTE_REVEAL_MS)
         const range = findPassage(message, target)
         const rect =
           range?.getBoundingClientRect() ??

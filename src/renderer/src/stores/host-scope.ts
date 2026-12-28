@@ -11,6 +11,7 @@ import type { ComputerUseStatus } from '@shared/computer-use'
 import type { GitTools } from '@shared/git'
 import type { AppInfo, KettuApi } from '@shared/ipc'
 import type { Platform } from '@shared/platform'
+import { toPortRequestError } from '@shared/port-rpc'
 import { normalizeDeviceName } from '@shared/remote/device'
 import {
   hostSettingsPart,
@@ -64,6 +65,7 @@ import {
   createMarketplaceStore,
   marketConnectionChanged,
   marketKeysChanged,
+  pluginProgressed,
   skillProgressed,
   marketPluginsChanged,
   useMarketplaceStore,
@@ -99,6 +101,7 @@ export interface ScopeApi {
     | 'chooseAgentFolder'
     | 'chooseMcpbFile'
     | 'chooseExtensionFile'
+    | 'droppedPath'
     | 'choosePublishZip'
     | 'choosePath'
     | 'chooseAgentBinary'
@@ -106,6 +109,8 @@ export interface ScopeApi {
     | 'chooseShell'
     | 'openProject'
     | 'chooseScratchRoot'
+    | 'chooseMigrationFolder'
+    | 'chooseMigrationPackage'
   >
   /** Shows a file of the host in this computer's file manager, or copies a path it cannot show. */
   showItem(path: string): Promise<void>
@@ -134,6 +139,8 @@ export type ReadStore<S> = (<T>(selector: (state: S) => T) => T) & { getState():
 export interface HostScope {
   /** Another host the sections show, or null for this computer's own. */
   hostId: string | null
+  /** The Bot whose settings the Marketplace's installs run in: they are for it alone. */
+  forBot?: { id: string; name: string }
   request: HostRequest
   api: ScopeApi
   useSettingsStore: UseBoundStore<StoreApi<SettingsStore>>
@@ -519,6 +526,7 @@ export function cachedHostSettingsStateOf(hostId: string | null): {
 /** Reactive read of the agent a target host's settings start new sessions with, and whether it is off. */
 export function useHostDefaultAgent(hostId: string | null): {
   defaultAgent: AgentId | null
+  chosen: boolean
   loaded: boolean
   disabled: boolean
 } {
@@ -528,6 +536,7 @@ export function useHostDefaultAgent(hostId: string | null): {
       const defaultAgent = startingAgent(s.settings.general)
       return {
         defaultAgent,
+        chosen: s.settings.general.defaultAgent !== null,
         loaded: s.loaded,
         disabled: defaultAgent !== null && s.settings.disabledAgents.includes(defaultAgent),
       }
@@ -576,6 +585,9 @@ export function hostScopeEvent(hostId: string, event: HostEvent | HostAdminEvent
       break
     case 'market.skillProgress':
       skillProgressed(event, other.scope.useMarketplaceStore)
+      break
+    case 'market.pluginProgress':
+      pluginProgressed(event, other.scope.useMarketplaceStore)
       break
     case 'market.skillTerminalChanged':
       if (other.scope.useMarketplaceStore.getState().skillTerminal)
@@ -706,7 +718,9 @@ type AdminCall = <M extends HostAdminMethod>(
 
 function adminCall(hostId: string): AdminCall {
   return (method, ...params) =>
-    window.kettu.hosts.request(hostId, method, params[0]) as Promise<HostAdminResult<typeof method>>
+    window.kettu.hosts.request(hostId, method, params[0]).catch((error: unknown) => {
+      throw toPortRequestError(error)
+    }) as Promise<HostAdminResult<typeof method>>
 }
 
 async function done(call: Promise<unknown>): Promise<void> {
@@ -745,6 +759,14 @@ function overlay(value: unknown, patch: unknown, key = ''): unknown {
       value as unknown as SettingsFile['marketplace'],
       patch as NonNullable<SettingsPatch['marketplace']>,
     )
+  }
+  if (key === 'atLimit' && isRecord(value) && isRecord(patch)) {
+    const next: Record<string, unknown> = { ...value }
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === null) delete next[k]
+      else if (v !== undefined) next[k] = structuredClone(v)
+    }
+    return next
   }
   if (key === 'proxy' || !isRecord(value) || !isRecord(patch)) return structuredClone(patch)
   const next: Record<string, unknown> = { ...value }
@@ -865,8 +887,15 @@ function createScope(hostId: string): OtherScope {
     status: () => admin('remote.status'),
     pair: () => admin('remote.pair'),
     closePairing: (codeId) => done(admin('remote.closePairing', { codeId })),
-    answerPairing: (codeId, add, name) =>
-      done(admin('remote.answerPairing', { codeId, add, name })),
+    answerPairing: (codeId, add, name, attempt) =>
+      done(
+        admin('remote.answerPairing', {
+          codeId,
+          add,
+          name,
+          ...(attempt !== undefined ? { attempt } : {}),
+        }),
+      ),
     createShortCode: (link, expiresAt) => window.kettu.remote.createShortCode(link, expiresAt),
     redeemShortCode: (code) => window.kettu.remote.redeemShortCode(code),
     revokeShortCode: (code) => window.kettu.remote.revokeShortCode(code),
@@ -1041,10 +1070,13 @@ function createScope(hostId: string): OtherScope {
         chooseAgentFolder: () => askPath('agentFolder', null),
         chooseMcpbFile: () => Promise.resolve(null),
         chooseExtensionFile: () => Promise.resolve(null),
+        droppedPath: () => null,
         choosePublishZip: () => Promise.resolve(null),
         choosePath: (kind, current = null) => askPath(kind, current),
         openProject: () => askPath('project', null),
         chooseScratchRoot: (defaultPath = null) => askPath('scratchRoot', defaultPath ?? null),
+        chooseMigrationFolder: (defaultPath = null) => askPath('folder', defaultPath ?? null),
+        chooseMigrationPackage: (mode) => askPath(mode === 'file' ? 'file' : 'folder', null),
         chooseAgentBinary: (harnessId: HarnessId) =>
           askPath(
             'agentProgram',

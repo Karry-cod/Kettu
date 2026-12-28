@@ -12,6 +12,7 @@ import {
 import type { BotView } from '@shared/bots'
 import type { SyncedRemoteBotBackup } from '@shared/config-sync'
 import type { HostConnection } from '@shared/remote/hosts'
+import { filterVisibleBots, type PausedBotVisibilityContext } from '@shared/sidebar-bots'
 
 // Sentinel combobox item values that no project path or Bot ID can take.
 export const NO_PROJECT = '\0no-project'
@@ -149,12 +150,29 @@ export function collectNewSessionBotTargets(
 }
 
 /**
+ * Applies the sidebar's "Hide paused Bots" choice to New session Bot targets while browsing,
+ * keeping paused Bots that are waiting on the user or finishing work and always letting search
+ * match every paused Bot.
+ */
+export function filterNewSessionBotTargets(
+  targets: readonly NewSessionBotTarget[],
+  options: {
+    hidePaused: boolean
+    searching: boolean
+    contextOf?: (entry: NewSessionBotTarget) => PausedBotVisibilityContext | undefined
+  },
+): NewSessionBotTarget[] {
+  if (!options.hidePaused || options.searching) return [...targets]
+  return filterVisibleBots(targets, { hidePaused: true, contextOf: options.contextOf }).visible
+}
+
+/**
  * Sorts pinned projects in the sidebar's pinned order:
  * 1. Entries listed in `pinnedOrder` (first occurrence wins) come first in that order.
  * 2. Remaining pinned projects follow by `pinnedAt` ascending (earliest pin first).
  * 3. Deterministic tie-breaker by project path (`localeCompare`), matching `pinnedFolders`.
  */
-export function sortPinnedProjects<T extends Pick<Project, 'path' | 'pinnedAt'>>(
+export function sortPinnedProjects<T extends Pick<Project, 'path' | 'pinnedAt' | 'pinScope'>>(
   projects: readonly T[],
   pinnedOrder?: readonly string[] | null,
 ): T[] {
@@ -170,6 +188,9 @@ export function sortPinnedProjects<T extends Pick<Project, 'path' | 'pinnedAt'>>
       const rankB = rank.get(b.path) ?? Number.POSITIVE_INFINITY
       if (rankA !== rankB) return rankA - rankB
     }
+    const scopeA = a.pinScope === 'sidebar' ? 0 : 1
+    const scopeB = b.pinScope === 'sidebar' ? 0 : 1
+    if (scopeA !== scopeB) return scopeA - scopeB
     const pinnedA = a.pinnedAt ?? Number.POSITIVE_INFINITY
     const pinnedB = b.pinnedAt ?? Number.POSITIVE_INFINITY
     return pinnedA - pinnedB || a.path.localeCompare(b.path)

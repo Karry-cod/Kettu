@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { errorMessage, host } from '@renderer/lib/host'
+import { isPageHidden, subscribePageVisibility } from '@renderer/lib/page-visibility'
 import type { TaskLogResult } from '@shared/agent-host'
 import {
   EMPTY_REMOTE_LOG,
   LOG_PAGE_BYTES,
   MAX_GAP_BACKFILL_ATTEMPTS,
   joinLogChunks,
+  lastLogPages,
   mergeEarlierSlice,
   mergeTailSlice,
   planEarlierMerge,
@@ -21,6 +23,8 @@ const POLL_MS = 2_000
 export interface CommandLogViewState {
   /** Contiguous displayed log text, including any loaded earlier history pages. */
   text: string
+  /** What Copy and Download take: all of a finished command's output, or the loaded log text. */
+  copyText: string
   /** Changes when the log was cleared or replaced, so earlier byte offsets no longer apply. */
   generation: number
   /** Starting byte offset of the displayed contiguous range (> 0 when earlier bytes exist). */
@@ -52,7 +56,8 @@ export interface CommandLogViewState {
  * - For background tasks with readable output: streams via `sessions.taskLog` (falling back to
  *   `sessions.taskOutput` on older hosts), preserves loaded history across live tail polls, and
  *   bridges byte gaps when tail refreshes race with earlier-page loads.
- * - For inline session shell commands: returns `run.entryOutput` directly with no host requests.
+ * - For inline session shell commands: returns the end of `run.entryOutput`, and one page more of
+ *   it for each `loadEarlier`, with no host requests.
  */
 export function useCommandLog(
   sessionId: string,
@@ -69,6 +74,7 @@ export function useCommandLog(
   const [remote, setRemote] = useState<RemoteLogState>(EMPTY_REMOTE_LOG)
   const stateRef = useRef<RemoteLogState>(EMPTY_REMOTE_LOG)
   const epochRef = useRef(0)
+  const [opened, setOpened] = useState({ runId: '', pages: 1 })
 
   const applyRemote = useCallback(
     (updater: (cur: RemoteLogState) => RemoteLogState): RemoteLogState => {
@@ -176,11 +182,40 @@ export function useCommandLog(
       })()
     }
 
-    pollTail()
-    const timer = live ? setInterval(pollTail, POLL_MS) : undefined
+    let timer: ReturnType<typeof setInterval> | undefined
+    const stopPolling = () => {
+      if (timer !== undefined) {
+        clearInterval(timer)
+        timer = undefined
+      }
+    }
+    const startPolling = () => {
+      if (!active || !live || timer !== undefined || isPageHidden()) return
+      timer = setInterval(pollTail, POLL_MS)
+    }
+
+    if (!isPageHidden()) {
+      pollTail()
+      startPolling()
+    }
+
+    const unsubscribeVisibility = subscribePageVisibility((hidden) => {
+      if (!active) return
+      if (hidden) {
+        stopPolling()
+        return
+      }
+      // Catch up immediately once the window returns to view before resuming the live interval.
+      const needsCatchUp =
+        live || stateRef.current.key !== activeKey || stateRef.current.error !== null
+      if (needsCatchUp) pollTail()
+      startPolling()
+    })
+
     return () => {
       active = false
-      if (timer !== undefined) clearInterval(timer)
+      stopPolling()
+      unsubscribeVisibility()
     }
   }, [activeKey, sessionId, taskId, live, fetchSlice, applyRemote])
 
@@ -285,6 +320,7 @@ export function useCommandLog(
   if (!run) {
     return {
       text: '',
+      copyText: '',
       generation: 0,
       startOffset: 0,
       endOffset: 0,
@@ -300,18 +336,22 @@ export function useCommandLog(
     }
   }
 
+  // A digest leaves the output out, so what is left of it is not the output.
+  const entryText = run.digestedEntry ? '' : (run.entryOutput ?? '')
+
   if (activeKey) {
     const matched = remote.key === activeKey
     const current = matched ? remote : EMPTY_REMOTE_LOG
     const mergedRemote = joinLogChunks(current.chunks)
     // Fall back to static transcript output when remote log is not yet flushed or empty.
-    const text = mergedRemote !== '' ? mergedRemote : (run.entryOutput ?? '')
+    const text = mergedRemote !== '' ? mergedRemote : entryText
     const fallbackBytes =
       text !== '' && current.totalBytes === 0 ? utf8ByteLength(text) : current.totalBytes
     const shownBytes =
       mergedRemote !== '' ? shownLogBytes(current) : text !== '' ? utf8ByteLength(text) : 0
     return {
       text,
+      copyText: text,
       generation: current.generation,
       startOffset: current.startOffset,
       endOffset: mergedRemote !== '' ? current.endOffset : shownBytes,
@@ -327,21 +367,24 @@ export function useCommandLog(
     }
   }
 
-  const staticText = run.entryOutput ?? ''
-  const staticBytes = staticText ? utf8ByteLength(staticText) : 0
+  const pages = opened.runId === run.id ? opened.pages : 1
+  const staticText = lastLogPages(entryText, pages)
+  const shownBytes = staticText ? utf8ByteLength(staticText) : 0
+  const totalBytes = staticText === entryText ? shownBytes : utf8ByteLength(entryText)
   return {
     text: staticText,
+    copyText: entryText,
     generation: 0,
-    startOffset: 0,
-    endOffset: staticBytes,
-    shownBytes: staticBytes,
-    totalBytes: staticBytes,
-    hasEarlier: false,
+    startOffset: totalBytes - shownBytes,
+    endOffset: totalBytes,
+    shownBytes,
+    totalBytes,
+    hasEarlier: shownBytes < totalBytes,
     logPath: null,
     loading: false,
     loadingEarlier: false,
     error: null,
     earlierError: null,
-    loadEarlier,
+    loadEarlier: () => setOpened({ runId: run.id, pages: pages + 1 }),
   }
 }

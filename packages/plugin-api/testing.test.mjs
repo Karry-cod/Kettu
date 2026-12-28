@@ -453,6 +453,28 @@ test('files, programs and Git work on a computer the test makes up', async () =>
   await assert.rejects(reader.call('process.run', { command: 'ls' }), /"process.run"/)
 })
 
+test('a part of a file too short for its next character is refused', async () => {
+  const permissions = ['files.read']
+  const plugin = loadPluginFromSource(
+    { manifest: { name: 'parts', extensions: { 'sh.kettu': { permissions } } }, source: '' },
+    { files: { projects: { app: { 'smile.txt': '\u{1f642}abc' } } } },
+  )
+  /** @param {number} offset @param {number} length @returns {Promise<any>} */
+  const read = async (offset, length) => {
+    const options = { project: 'app', path: 'smile.txt', offset, length }
+    const part = /** @type {any} */ (await plugin.call('files.read', options))
+    return [part.text, part.nextOffset]
+  }
+  for (const length of [1, 2, 3]) {
+    await assert.rejects(read(0, length), /length is too short.*4 or more/)
+  }
+  await assert.rejects(read(1, 1), /middle of a character/)
+  assert.deepEqual(await read(0, 4), ['\u{1f642}', 4])
+  assert.deepEqual(await read(4, 1), ['a', 5])
+  assert.deepEqual(await read(6, 1), ['c', null])
+  assert.deepEqual(await read(7, 1), ['', null])
+})
+
 test('options Kettu refuses are refused with its words', async () => {
   const { calls } = JSON.parse(
     readFileSync(path.join(import.meta.dirname, 'capabilities.json'), 'utf8'),
@@ -481,7 +503,7 @@ test('options Kettu refuses are refused with its words', async () => {
   const text = 'must be non-blank text of at most'
   /** @type {[string, unknown, string][]} */
   const refused = [
-    ['files.list', { ...app, cursor: null }, `cursor ${text} 8192 characters`],
+    ['files.list', { ...app, cursor: '' }, `cursor ${text} 8192 characters`],
     ['files.list', { ...app, limit: null }, 'limit must be a whole number from 1 to 5000'],
     ['files.list', { ...app, recursive: 'yes' }, 'recursive must be true or false'],
     [
@@ -491,7 +513,8 @@ test('options Kettu refuses are refused with its words', async () => {
     ],
     ['files.write', { ...app, path: 'a', base64: '?' }, 'base64 is not valid base64'],
     ['process.run', { command: 'ls', env: { A: 1 } }, 'env.A must be text'],
-    ['git.log', { ...app, cursor: null }, `cursor ${text} 20 characters`],
+    ['git.log', { ...app, cursor: ' ' }, `cursor ${text} 20 characters`],
+    ['git.changes', { ...app, commit: null }, `commit ${text} 64 characters`],
     [
       'git.commit',
       { ...app, message: 'x', paths: ['../a'] },
@@ -512,7 +535,7 @@ test('options Kettu refuses are refused with its words', async () => {
       'toolOutput cuts the output of tool calls; ask for them with tools: true',
     ],
     ['sessions.stop', {}, `id ${text} 200 characters`],
-    ['workspace.tasks', { cursor: null }, `cursor ${text} 200 characters`],
+    ['workspace.tasks', { cursor: 1 }, `cursor ${text} 200 characters`],
     ['workspace.agents', { limit: 1 }, 'The options has no option limit'],
     ['usage.buckets.list', { from: 0 }, 'to is missing: give a time in milliseconds'],
   ]
@@ -536,6 +559,53 @@ test('options Kettu refuses are refused with its words', async () => {
     await plugin.call('files.list', { ...app, limit: 1, cursor: first.nextCursor })
   )
   assert.equal(entries[0].path, 'b.txt')
+})
+
+test('a loop that starts with a null cursor reads every page', async () => {
+  const plugin = loadPluginFromSource(
+    {
+      manifest: {
+        name: 'pages',
+        extensions: {
+          'sh.kettu': { permissions: ['files.read', 'git.read', 'workspace.read', 'usage.read'] },
+        },
+      },
+      source: '',
+    },
+    {
+      files: { projects: { app: { 'a.txt': 'hit', 'b.txt': 'hit', 'c.txt': 'hit' } } },
+      usageBuckets: [{ quarterMs: 900_000 }, { quarterMs: 1_800_000 }, { quarterMs: 2_700_000 }],
+      workspace: {
+        tasks: /** @type {any} */ ([{ id: 'a' }, { id: 'b' }, { id: 'c' }]),
+        artifacts: /** @type {any} */ ([{ id: 'a' }, { id: 'b' }, { id: 'c' }]),
+      },
+    },
+  )
+  const app = { project: 'app' }
+  /** @type {[string, Record<string, unknown>, string, number][]} */
+  const paged = [
+    ['files.list', app, 'entries', 3],
+    ['files.search', { ...app, query: 'txt', in: 'names' }, 'matches', 3],
+    ['files.search', { ...app, query: 'hit' }, 'matches', 3],
+    // The harness holds no repository, so these two have one empty page.
+    ['git.changes', app, 'files', 0],
+    ['git.log', app, 'commits', 0],
+    ['workspace.tasks', {}, 'tasks', 3],
+    ['workspace.artifacts', {}, 'artifacts', 3],
+    ['usage.buckets.list', { from: 0, to: 10_000_000 }, 'buckets', 3],
+  ]
+  for (const [call, options, key, count] of paged) {
+    const seen = []
+    let pages = 0
+    let cursor = null
+    do {
+      const page = /** @type {any} */ (await plugin.call(call, { ...options, limit: 1, cursor }))
+      seen.push(...page[key])
+      pages += 1
+      cursor = page.nextCursor
+    } while (cursor && pages < 10)
+    assert.deepEqual([seen.length, pages], [count, count || 1], call)
+  }
 })
 
 test('every call of the plugin API has a stand-in', async () => {
@@ -665,6 +735,163 @@ test('slots run on a click, which alone lets the script take the user somewhere'
   assert.deepEqual(jumper.toasts, [{ text: 'Went there', tone: 'success' }])
   assert.deepEqual([...jumper.badges], [['board', 2]])
   await assert.rejects(jumper.call('ui.setBadge', 'go', 1), /shows a badge/)
+})
+
+test('opens New session with ui.compose on a click and validates project and workflow', async () => {
+  const composer = loadPluginFromSource(
+    {
+      manifest: {
+        extensions: {
+          'sh.kettu': {
+            format: 1,
+            script: './sh.kettu/main.js',
+            api: 1,
+            slots: [{ slot: 'topbar.action', id: 'start', title: 'Start' }],
+          },
+        },
+      },
+      source: `kettu.on('slot.run', async () => {
+        await kettu.call('ui.compose', {
+          project: 'repo:app',
+          workflowId: 'bugfix',
+          text: 'Fix #10552',
+        })
+      })`,
+    },
+    {
+      workspace: {
+        projects: [
+          {
+            projectKey: 'repo:app',
+            projectName: 'App',
+            projectPath: '/work/app',
+            missing: false,
+            pinned: false,
+            archived: false,
+            lastActivityAt: null,
+          },
+          {
+            projectKey: 'repo:gone',
+            projectName: 'Gone',
+            missing: true,
+            pinned: false,
+            archived: false,
+            lastActivityAt: null,
+          },
+        ],
+        workflows: [
+          {
+            id: 'bugfix',
+            name: 'Bugfix',
+            source: 'user',
+            enabled: true,
+            approval: 'approved',
+            usable: true,
+          },
+          {
+            id: 'draft-wf',
+            name: 'Draft',
+            source: 'user',
+            enabled: true,
+            approval: 'pending',
+            usable: true,
+          },
+        ],
+      },
+    },
+  )
+  await assert.rejects(
+    composer.call('ui.compose', { project: 'repo:app', text: 'Hi' }),
+    /answer to a user's click/,
+  )
+  await composer.emit('slot.run', { slot: 'topbar.action', id: 'start' })
+  assert.deepEqual(composer.opened, [
+    {
+      kind: 'compose',
+      project: 'repo:app',
+      workflowId: 'bugfix',
+      text: 'Fix #10552',
+      focus: true,
+    },
+  ])
+  await assert.rejects(
+    composer.call('ui.compose', { project: null, workflowId: 'bugfix' }),
+    /cannot be used with project: null/,
+  )
+  await assert.rejects(composer.call('ui.compose', { text: '   ' }), /non-blank/)
+  await assert.rejects(composer.call('ui.compose', { focus: 'yes' }), /true or false/)
+
+  const validator = loadPluginFromSource(
+    {
+      manifest: {
+        extensions: {
+          'sh.kettu': {
+            format: 1,
+            script: './sh.kettu/main.js',
+            api: 1,
+            slots: [{ slot: 'topbar.action', id: 'check', title: 'Check' }],
+          },
+        },
+      },
+      source: `exports.errors = []
+      kettu.on('slot.run', async () => {
+        for (const args of [
+          { project: '/work/app' },
+          { project: 'repo:missing' },
+          { project: 'repo:gone' },
+          { workflowId: 'draft-wf' },
+        ]) {
+          try {
+            await kettu.call('ui.compose', args)
+          } catch (e) {
+            exports.errors.push(e.message)
+          }
+        }
+        await kettu.call('ui.compose', { project: 'repo:app', focus: false })
+      })`,
+    },
+    {
+      workspace: {
+        projects: [
+          {
+            projectKey: 'repo:app',
+            projectName: 'App',
+            projectPath: '/work/app',
+            missing: false,
+            pinned: false,
+            archived: false,
+            lastActivityAt: null,
+          },
+          {
+            projectKey: 'repo:gone',
+            projectName: 'Gone',
+            missing: true,
+            pinned: false,
+            archived: false,
+            lastActivityAt: null,
+          },
+        ],
+        workflows: [
+          {
+            id: 'draft-wf',
+            name: 'Draft',
+            source: 'user',
+            enabled: true,
+            approval: 'pending',
+            usable: true,
+          },
+        ],
+      },
+    },
+  )
+  await validator.emit('slot.run', { slot: 'topbar.action', id: 'check' })
+  const errors = /** @type {string[]} */ (validator.exports.errors)
+  assert.equal(errors.length, 4)
+  assert.match(errors[0], /projects\.paths/)
+  assert.match(errors[1], /No project here has the key/)
+  assert.match(errors[2], /not available/)
+  assert.match(errors[3], /not approved/)
+  assert.deepEqual(validator.opened, [{ kind: 'compose', project: 'repo:app', focus: false }])
 })
 
 test('talks to the pages of a plugin and takes their message as a click', async () => {
@@ -1157,4 +1384,30 @@ test("a plugin's own program is what the test says", async () => {
   const { outcomes } = /** @type {any} */ (plugin.exports)
   assert.deepEqual([...outcomes], ['restarting', 'stopped'])
   await assert.rejects(plugin.call('native.start', 'Pulse.app'), /no arguments/)
+})
+
+test('a file preview reads its file where the subject says it is', async () => {
+  const plugin = loadPluginFromSource(
+    {
+      manifest: {
+        name: 'preview',
+        extensions: { 'sh.kettu': { permissions: ['files.read'] } },
+      },
+      source: `kettu.on('view.data', async ({ subject }) => {
+        const { text } = await kettu.call('files.read', subject.file.at)
+        return { markdown: text }
+      })`,
+    },
+    { files: { projects: { app: { 'a.csv': 'one' } }, sessions: { s1: { 'a.csv': 'two' } } } },
+  )
+  for (const [at, text] of [
+    [{ project: 'app', path: 'a.csv' }, 'one'],
+    [{ session: 's1', path: 'a.csv' }, 'two'],
+  ]) {
+    const file = { name: 'a.csv', path: 'a.csv', at, size: 3 }
+    const subject = { slot: 'file.preview', id: 'csv', file }
+    assert.deepEqual(await plugin.hook('view.data', { view: 'v', params: {}, subject }), {
+      markdown: text,
+    })
+  }
 })

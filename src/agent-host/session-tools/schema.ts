@@ -202,7 +202,7 @@ const DETACH: Schema = {
 const NOW: Schema = {
   type: 'boolean',
   default: false,
-  description: 'Steer/interrupt running turn; false queues.',
+  description: 'Steer/interrupt running turn; false interrupts nothing.',
 }
 
 const CASCADE: Schema = {
@@ -297,6 +297,18 @@ function output(
   return { type: 'object', anyOf: [object(properties, required), ERROR] }
 }
 
+const MODEL_WAIT_INFO = object(
+  {
+    since: TIME,
+    idle_ms: { type: 'integer', minimum: 0 },
+    attempt: { type: 'integer', minimum: 0 },
+    max_attempts: { type: 'integer', minimum: 0 },
+    error: { type: 'string' },
+    next_retry_at: TIME,
+  },
+  ['since', 'idle_ms'],
+)
+
 const INFO: Record<string, Schema> = {
   id: ID,
   title: { type: 'string' },
@@ -312,6 +324,7 @@ const INFO: Record<string, Schema> = {
     items: { type: 'string' },
     description: 'Active background work or pending user requests keeping this session busy.',
   },
+  model_wait: MODEL_WAIT_INFO,
   error: { type: 'string' },
   worktree_gone: { type: 'boolean' },
   worktree_path: { type: 'string' },
@@ -376,6 +389,16 @@ export const SESSION_TOOLS: Tool[] = [
             name: { type: 'string' },
             platform: { type: 'string' },
             online: { type: 'boolean' },
+            stale: {
+              type: 'boolean',
+              description:
+                'True when the computer cannot be asked right now: online and the rest are as last seen.',
+            },
+            paused: {
+              type: 'boolean',
+              description:
+                'True when it cannot be asked because macOS paused Kettu on this computer for lack of memory.',
+            },
             self: { type: 'boolean' },
             working_sessions: { type: ['integer', 'null'] },
             projects: {
@@ -461,7 +484,22 @@ export const SESSION_TOOLS: Tool[] = [
               models: {
                 type: ['array', 'null'],
                 items: object(
-                  { id: { type: 'string' }, name: { type: 'string' }, efforts: EFFORTS },
+                  {
+                    id: { type: 'string' },
+                    name: { type: 'string' },
+                    efforts: EFFORTS,
+                    service_tiers: {
+                      type: 'array',
+                      items: object(
+                        {
+                          id: { type: 'string' },
+                          name: { type: 'string' },
+                          description: { type: 'string' },
+                        },
+                        ['id', 'name'],
+                      ),
+                    },
+                  },
                   ['id', 'name', 'efforts'],
                 ),
               },

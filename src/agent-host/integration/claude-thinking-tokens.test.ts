@@ -6,6 +6,7 @@ import path from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { SessionView } from '@shared/thread'
 import { turnPhase } from '@shared/turn-phase'
+import { TEMPORARY_NAME } from '../../main/atomic-write'
 import { ClaudeConnection } from '../claude/connection'
 import type { SdkMessage } from '../claude/sdk'
 import type { HostedDriver } from '../driver'
@@ -125,6 +126,8 @@ const turnOf = (host: TestHost, id: string) =>
 
 it('shows the estimate in every window and keeps it out of lists, usage and stored files', async () => {
   const { host, window, id, query } = await startThinking()
+  // The prompt's agentRef arrives via a separate entry.update patch after the turn enters running.
+  await window.untilEntry(id, (entry) => entry.kind === 'user' && Boolean(entry.agentRef))
   const entries = window.entries(id)
   estimate(query, 120)
   await window.until(() => view(window, id).thinkingTokens === 120)
@@ -167,8 +170,8 @@ it('shows the estimate in every window and keeps it out of lists, usage and stor
   const files = await readdir(host.dir, { recursive: true, withFileTypes: true })
   for (const file of files.filter((item) => item.isFile())) {
     const stored = path.join(file.parentPath, file.name)
-    // The host may finish an atomic write meanwhile, which moves its `.tmp` file into place.
-    const bytes = await readFile(stored).catch(() => readFile(stored.replace(/\.tmp$/, '')))
+    // The host may finish an atomic write meanwhile, which moves its temporary file into place.
+    const bytes = await readFile(stored).catch(() => readFile(stored.replace(TEMPORARY_NAME, '')))
     expect(bytes.includes('thinkingTokens'), file.name).toBe(false)
   }
 })

@@ -78,6 +78,15 @@ export class WorktreeManager {
     return this.deps.settings(projectPath)
   }
 
+  /** Whether `projectPath` currently contains a Git repository that can produce a worktree. */
+  async hasRepository(projectPath: string): Promise<boolean> {
+    if (this.deps.projectRepositories) {
+      const discovered = await this.deps.projectRepositories(projectPath)
+      if (discovered && discovered.repositories.length > 0) return true
+    }
+    return (await this.deps.git.defaultBase(projectPath).catch(() => null)) !== null
+  }
+
   /** Creates the branch and the worktree; rejects as the git side does, before any session. */
   async create(
     projectPath: string,
@@ -359,7 +368,8 @@ export class WorktreeManager {
 
   /**
    * Makes the worktree again from its branch, with the project's local files copied in as at its
-   * first start; the setup command is the user's to run again, since it may take long.
+   * first start; the setup command is the user's to run again, since it may take long. Notes in the
+   * record what it copied.
    */
   async recreate(projectPath: string, record: WorktreeRecord): Promise<void> {
     if (record.externalWorktree === true) {
@@ -375,7 +385,12 @@ export class WorktreeManager {
         }
       }
     }
-    await this.deps.git.recreate(projectPath, record, options)
+    const copies = await this.deps.git.recreate(projectPath, record, options)
+    if (copies.length > 0) {
+      const again = new Set(copies.map((copy) => copy.path))
+      const kept = (record.agentCopies ?? []).filter((copy) => !again.has(copy.path))
+      record.agentCopies = [...kept, ...copies]
+    }
     await this.copyLocalFiles(projectPath, record)
   }
 

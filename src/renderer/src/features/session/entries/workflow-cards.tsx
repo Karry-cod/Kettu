@@ -10,6 +10,8 @@ import {
 } from '@shared/workflow'
 import type { AgentId, ToolEntry } from '@shared/thread'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
+import { namedModelLine, namedModelText } from '@renderer/features/agents/model-origins'
+import { useModelLine } from '@renderer/features/agents/model-line'
 import { Button } from '@renderer/components/ui/button'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { Glyph } from '@renderer/features/shell/glyph'
@@ -19,10 +21,11 @@ import { errorMessage, sessionHost } from '@renderer/lib/host'
 import { cn } from '@renderer/lib/utils'
 import { useFindRevealNonce } from '@renderer/stores/find'
 import { optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
+import { useHostModelProviders } from '@renderer/stores/agent-providers'
 import { agentName } from '@renderer/stores/agents'
 import { hostOfSession, useSessionsStore } from '@renderer/stores/sessions'
 import { loadFullEntry } from '@renderer/stores/threads'
-import { useHostWorkflows } from '@renderer/stores/workflows'
+import { useHostWorkflows, useWorkflowsStore } from '@renderer/stores/workflows'
 import { useTasksStore } from '@renderer/stores/tasks'
 import { useLevelName } from '@renderer/features/session/composer/level-name'
 import { openWorkflowMarketplace } from '../new-session/open-task'
@@ -33,6 +36,7 @@ import {
   workflowName,
   stepChain,
 } from '../new-session/workflow-picks'
+import { Markdown } from '../markdown'
 import { SuggestionCard } from './suggestion-card'
 import {
   cardIdOf,
@@ -156,9 +160,10 @@ function SavedCard({
   entry: ToolEntry
   agent: string
 }) {
-  const { t } = useTranslation('session')
+  const { t } = useTranslation(['session', 'common'])
   const { hostId } = useCaller(sessionId)
-  const { entries, loaded } = useHostWorkflows(hostId)
+  const { entries, loaded, error } = useHostWorkflows(hostId)
+  const [retrying, setRetrying] = useState(false)
   const saved = savedOf(entry)
   if (!saved) return null
   if (!saved.saved) {
@@ -180,15 +185,25 @@ function SavedCard({
   }
   const library = entries.find((e) => e.id === saved.workflowId)
   const name = library ? workflowName(library) : saved.name
+  // Only a library that was read can lack the workflow: after a failed read nothing is known.
   const state = !loaded
     ? 'pending'
     : !library
-      ? 'removed'
+      ? error
+        ? 'unknown'
+        : 'removed'
       : library.approval === 'approved' || library.approval === LEGACY_OFFICIAL
         ? 'approved'
         : library.approval === 'changed'
           ? 'changed'
           : 'pending'
+  const retry = () => {
+    setRetrying(true)
+    void useWorkflowsStore
+      .getState()
+      .load(hostId)
+      .finally(() => setRetrying(false))
+  }
   return (
     <CardShell tone={state === 'approved' ? 'good' : 'quiet'}>
       <CardHead
@@ -197,13 +212,25 @@ function SavedCard({
         badge={null}
         aside={
           state !== 'removed' && (
-            <button
-              type="button"
-              className="shrink-0 text-meta text-link hover:underline"
-              onClick={() => openWorkflowMarketplace(saved.workflowId)}
-            >
-              {t('workflow.saved.open')}
-            </button>
+            <span className="flex items-center gap-2.5">
+              {state === 'unknown' && (
+                <button
+                  type="button"
+                  disabled={retrying}
+                  className="shrink-0 text-meta text-link hover:underline disabled:opacity-50"
+                  onClick={retry}
+                >
+                  {t('common:actions.retry')}
+                </button>
+              )}
+              <button
+                type="button"
+                className="shrink-0 text-meta text-link hover:underline"
+                onClick={() => openWorkflowMarketplace(saved.workflowId)}
+              >
+                {t('workflow.saved.open')}
+              </button>
+            </span>
           )
         }
       />
@@ -265,9 +292,20 @@ function ReportCard({
     <CardShell tone={call.accepted ? 'good' : 'bad'}>
       <CardHead
         icon={WORKFLOW_ICON}
-        title={outcome ? t('workflow.check.report', { outcome }) : t('workflow.check.reportPlain')}
-        badge={call.accepted}
+        title={
+          call.question
+            ? t('workflow.check.asks')
+            : outcome
+              ? t('workflow.check.report', { outcome })
+              : t('workflow.check.reportPlain')
+        }
+        badge={call.question && call.accepted ? null : call.accepted}
       />
+      {call.question && (
+        <div className="min-w-0 text-small" data-selectable="">
+          <Markdown markdown={call.question} className="markdown-compact" />
+        </div>
+      )}
       <CheckList
         lines={call.checks
           ?.filter((line) => !(line.ok && line.check === 'step_open'))
@@ -312,10 +350,12 @@ function PickCard({
   forceOpenNonce?: number
 }) {
   const levelName = useLevelName()
+  const line = useModelLine()
   const { t } = useTranslation('session')
   const { hostId, task } = useCaller(sessionId)
   const { nameOf } = useStepText(task)
   const options = useAgentOptionsStore((s) => optionsOn(s, hostId))
+  const { providers } = useHostModelProviders(hostId)
   const steps = [...new Set(call.picks.map((p) => p.step))]
   return (
     <CardShell tone={call.accepted ? 'good' : 'bad'}>
@@ -326,11 +366,11 @@ function PickCard({
       />
       {call.picks.map((pick, i) => {
         const agentId = pick.agent as AgentId
-        const names = pickNames(options[agentId], {
-          agentId,
-          model: pick.model,
-          effort: pick.effort,
-        })
+        const names = pickNames(
+          options[agentId],
+          { agentId, model: pick.model, effort: pick.effort },
+          providers,
+        )
         const effort = pick.effort ? levelName(pick.effort, names.effort) : null
         const who = agentName(agentId, hostId)
         const lines = call.checks?.find((c) => c.step === pick.step)?.lines
@@ -344,7 +384,10 @@ function PickCard({
               return t(`workflow.check.lines.pick.${line.check}`, { agent: who })
             case 'model':
               return names.model
-                ? t('workflow.check.lines.pick.model', { agent: who, model: names.model })
+                ? t('workflow.check.lines.pick.model', {
+                    agent: who,
+                    model: namedModelText({ origin: names.origin, name: names.model }),
+                  })
                 : t('workflow.check.lines.pick.modelPlain', { agent: who })
             case 'effort':
               return effort
@@ -365,7 +408,9 @@ function PickCard({
               <span className="font-medium text-primary">{who}</span>
               {(names.model || effort) && (
                 <span className="text-secondary">
-                  {[names.model, effort].filter(Boolean).join(' · ')}
+                  {names.model
+                    ? namedModelLine(line, { origin: names.origin, name: names.model }, effort)
+                    : effort}
                 </span>
               )}
               {steps.length > 1 && <span className="text-tertiary">· {nameOf(pick.step)}</span>}
@@ -563,6 +608,9 @@ function NextLine({
         break
       case 'retry':
         text = t(`workflow.check.next.${retry}`, { agent })
+        break
+      case 'user':
+        text = t('workflow.check.next.user')
         break
       case 'stop':
         text = t('workflow.check.next.stop')

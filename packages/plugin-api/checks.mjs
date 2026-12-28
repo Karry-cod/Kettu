@@ -163,8 +163,17 @@ export function texts(o, key, most, max) {
   return value
 }
 
+/**
+ * The `cursor` of a call that pages. Null, the `nextCursor` of a last page, means left out, so a
+ * loop can start with it.
+ * @param {Readonly<Args>} o
+ * @param {number} max
+ * @returns {string | undefined}
+ */
+const cursorText = (o, max) => (o.cursor === null ? undefined : optionalText(o, 'cursor', max))
+
 /** @param {Readonly<Args>} o */
-const cursorIn = (o) => optionalText(o, 'cursor', CURSOR_CHARS) ?? null
+const cursorIn = (o) => cursorText(o, CURSOR_CHARS) ?? null
 
 /**
  * The cursor of a list whose cursors count its items.
@@ -520,7 +529,7 @@ function commitOf(o) {
 }
 
 /** @param {Readonly<Args>} o */
-const countIn = (o) => countedCursor(optionalText(o, 'cursor', 20))
+const countIn = (o) => countedCursor(cursorText(o, 20))
 
 /**
  * What each call takes beside the repository, as it reads it.
@@ -754,7 +763,7 @@ export const workspace = {
   /** @param {Readonly<Args>} o */
   page: (o) => ({
     limit: whole(o, 'limit', 1, 1_000, 200),
-    cursor: optionalText(o, 'cursor', 200),
+    cursor: cursorText(o, 200),
   }),
 }
 
@@ -771,7 +780,7 @@ export function usageBuckets(value) {
   if (agentId !== undefined && (typeof agentId !== 'string' || agentId === '')) {
     throw new Error('agentId must be a valid agent id')
   }
-  const cursor = optionalText(o, 'cursor', 20)
+  const cursor = cursorText(o, 20)
   if (cursor !== undefined && !/^[0-9]{1,12}$/.test(cursor)) {
     throw new Error('cursor must be the nextCursor of the page before')
   }
@@ -784,4 +793,22 @@ export function usageBuckets(value) {
     limit: whole(o, 'limit', 1, 2_000, 500),
     projectKey: optionalText(o, 'projectKey', KEY_CHARS),
   }
+}
+
+// ---- The interface -------------------------------------------------------------------------------
+
+/** Of `ui.compose`. @param {unknown} value */
+export function uiCompose(value) {
+  const o = options(value, ['text', 'project', 'workflowId', 'focus'])
+  const draft = optionalText(o, 'text', MESSAGE_CHARS)
+  const project = o.project === null ? null : optionalText(o, 'project', PATH_CHARS)
+  const workflowId = optionalText(o, 'workflowId', ID_CHARS)
+  if (o.focus !== undefined && typeof o.focus !== 'boolean') {
+    throw new Error('focus must be true or false')
+  }
+  const focus = o.focus !== false
+  if (project === null && workflowId !== undefined) {
+    throw new Error('workflowId needs a project and cannot be used with project: null')
+  }
+  return { text: draft, project, workflowId, focus }
 }

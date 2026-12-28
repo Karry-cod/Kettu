@@ -34,7 +34,6 @@ import type { ExitInfo } from '../agent-process'
 import type { AgentLauncher, AgentTimings } from '../agent-manager/deps'
 import { detectAgent, fakeAgent } from '../catalog'
 import type { Env } from '../find-command'
-import type { GitServiceApi } from '../git/api'
 import { electronNodeRuntime } from '@shared/node-runtime'
 import { AgentHost } from '../host'
 import type { HostOptions } from '../host/options'
@@ -287,7 +286,7 @@ export interface TestHostOptions {
   userDataPath?: string
   agentEnv?: Env
   settings?: HostSettings
-  git?: GitServiceApi | null
+  git?: HostOptions['git']
   agentTimings?: Partial<AgentTimings>
   sessionTimings?: Partial<SessionTimings>
   routineTimings?: Partial<RoutineTimings>
@@ -330,7 +329,7 @@ export interface TestHostOptions {
   /** Optional mock fetch, release URL & pinned helper for external migration integration tests. */
   migratorFetch?: HostOptions['migratorFetch']
   migratorReleaseBaseUrl?: HostOptions['migratorReleaseBaseUrl']
-  migratorPinned?: HostOptions['migratorPinned']
+  migratorKeys?: HostOptions['migratorKeys']
   /** Whether the test host models a desktop app with its own local main browser. */
   hasMainBrowser?: boolean
   /** The limits on the sessions agents start, the defaults unless given. */
@@ -446,7 +445,7 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
     ...(options.hasMainBrowser !== undefined ? { hasMainBrowser: options.hasMainBrowser } : {}),
     ...(options.resolveSystemProxy ? { resolveSystemProxy: options.resolveSystemProxy } : {}),
     ...(options.migratorFetch ? { migratorFetch: options.migratorFetch } : {}),
-    ...(options.migratorPinned ? { migratorPinned: options.migratorPinned } : {}),
+    ...(options.migratorKeys ? { migratorKeys: options.migratorKeys } : {}),
     ...(options.migratorReleaseBaseUrl
       ? { migratorReleaseBaseUrl: options.migratorReleaseBaseUrl }
       : {}),
@@ -541,7 +540,10 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
           }
           answer()
         })
-      } else if (message.type === 'host:bot-remote-call' && message.call.kind === 'list_targets') {
+      } else if (
+        message.type === 'host:bot-remote-call' &&
+        (message.call.kind === 'list_targets' || message.call.kind === 'list_remote_bots')
+      ) {
         const { callId } = message
         queueMicrotask(() => started?.botRemoteResult(callId, { ok: true, data: [] }))
       }

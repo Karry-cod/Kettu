@@ -40,6 +40,7 @@ import {
 } from '@shared/workflow'
 import type { AgentId } from '@shared/thread'
 import { hostFetch } from '../network'
+import { downloadFailure, downloadHostError } from '../download-failure'
 import { HostError, invalidParams, notFound } from '../errors'
 import { t } from '../i18n'
 import {
@@ -681,40 +682,44 @@ export class WorkflowLibrary {
     this.deps.changed?.()
   }
 
-  async setPin(workflowId: string, stepId: string, pick: StepPick | null): Promise<WorkflowEntry> {
-    const { entry } = await this.read(workflowId)
-    if (!entry.workflow?.steps.some((step) => step.id === stepId && step.by === 'agent')) {
-      throw invalidParams(t('workflow.noSuchStep'))
-    }
-    const pins = { ...(this.data.pins[workflowId] ?? {}) }
-    if (pick === null) delete pins[stepId]
-    else pins[stepId] = { ...pick }
-    if (Object.keys(pins).length === 0) delete this.data.pins[workflowId]
-    else this.data.pins[workflowId] = pins
-    this.save()
-    this.deps.changed?.()
-    return { ...entry, pins }
+  setPin(workflowId: string, stepId: string, pick: StepPick | null): Promise<WorkflowEntry> {
+    return this.queued(async () => {
+      const { entry } = await this.read(workflowId)
+      if (!entry.workflow?.steps.some((step) => step.id === stepId && step.by === 'agent')) {
+        throw invalidParams(t('workflow.noSuchStep'))
+      }
+      const pins = { ...(this.data.pins[workflowId] ?? {}) }
+      if (pick === null) delete pins[stepId]
+      else pins[stepId] = { ...pick }
+      if (Object.keys(pins).length === 0) delete this.data.pins[workflowId]
+      else this.data.pins[workflowId] = pins
+      this.save()
+      this.deps.changed?.()
+      return { ...entry, pins }
+    })
   }
 
   /** 切换单条工作流的启用/隐藏状态（#2853）；停用后新建会话与 Agent 建议自动过滤。 */
-  async setEnabled(workflowId: string, enabled: boolean): Promise<WorkflowEntry> {
-    const read = await this.readOne(workflowId)
-    if (read.text === null && !this.data.entries[workflowId]) {
-      throw notFound(t('workflow.notFound'))
-    }
-    const now = this.now()
-    const record: LibraryRecord = this.data.entries[workflowId] ?? {
-      source: 'user',
-      origin: null,
-      addedAt: now,
-      approved: null,
-    }
-    if (enabled) delete record.disabled
-    else record.disabled = true
-    this.data.entries[workflowId] = record
-    this.save()
-    this.deps.changed?.()
-    return this.entryOf(read, record.source)
+  setEnabled(workflowId: string, enabled: boolean): Promise<WorkflowEntry> {
+    return this.queued(async () => {
+      const read = await this.readOne(workflowId)
+      if (read.text === null && !this.data.entries[workflowId]) {
+        throw notFound(t('workflow.notFound'))
+      }
+      const now = this.now()
+      const record: LibraryRecord = this.data.entries[workflowId] ?? {
+        source: 'user',
+        origin: null,
+        addedAt: now,
+        approved: null,
+      }
+      if (enabled) delete record.disabled
+      else record.disabled = true
+      this.data.entries[workflowId] = record
+      this.save()
+      this.deps.changed?.()
+      return this.entryOf(read, record.source)
+    })
   }
 
   /** Adds a file from GitHub or the user's computer, unapproved. */
@@ -730,7 +735,8 @@ export class WorkflowLibrary {
 
   /**
    * Creates or overwrites a user-authored workflow YAML from the editor and optionally approves
-   * the saved revision when it parses cleanly. Plugin-owned workflows remain read-only.
+   * the saved revision. Invalid YAML is refused before modifying or creating any file on disk.
+   * Plugin-owned workflows remain read-only.
    */
   saveUserWorkflow(params: WorkflowSaveParams): Promise<WorkflowSaveResult> {
     return this.queued(() => this.saveUserFile(params))
@@ -740,6 +746,15 @@ export class WorkflowLibrary {
     const { text, approve } = params
     if (Buffer.byteLength(text, 'utf8') > WORKFLOW_FILE_BYTES) {
       throw invalidParams(t('workflow.tooLarge'))
+    }
+    const parsed = parseWorkflow(text, this.deps.log)
+    if (!parsed.workflow) {
+      const problem = parsed.problems[0]
+      throw invalidParams(
+        problem
+          ? `${problem.at ? `${problem.at}: ` : ''}${problemText(problem)}`
+          : t('workflow.invalid'),
+      )
     }
     let id = params.workflowId
     const now = this.now()
@@ -762,7 +777,7 @@ export class WorkflowLibrary {
       this.markReplaced(nextRecord, text)
       this.data.entries[id] = nextRecord
     } else {
-      id = await this.publishNew(parseWorkflow(text).workflow?.name ?? 'workflow', text)
+      id = await this.publishNew(parsed.workflow.name, text)
       this.data.entries[id] = { source: 'user', origin: null, addedAt: now, approved: null }
     }
 
@@ -801,7 +816,7 @@ export class WorkflowLibrary {
   ): Promise<{ entry: WorkflowEntry; updated: boolean }> {
     if (Buffer.byteLength(text, 'utf8') > WORKFLOW_FILE_BYTES)
       throw invalidParams(t('workflow.tooLarge'))
-    const read = parseWorkflow(text)
+    const read = parseWorkflow(text, this.deps.log)
     if (!read.workflow) {
       const problem = read.problems[0]
       throw invalidParams(
@@ -887,28 +902,31 @@ export class WorkflowLibrary {
    * Refreshes the library after cloud sync writes or removes user workflow files on disk,
    * cleaning up stale metadata/approved snapshots for deleted non-plugin workflows and notifying UI.
    */
-  async syncRefresh(deletedIds: readonly string[] = []): Promise<void> {
-    let dirty = false
-    for (const rawId of deletedIds) {
-      const id = rawId.toLowerCase()
-      if (!ID.test(id)) continue
-      const record = this.data.entries[id]
-      if (record?.origin?.kind === 'plugin' || record?.source === 'plugin') continue
-      await rm(this.approvedFileOf(id), { force: true }).catch(() => {})
-      await rm(this.pendingFileOf(id), { force: true }).catch(() => {})
-      await this.replaced.dropAll(id).catch(() => {})
-      this.approvedSynced.delete(id)
-      if (id in this.data.entries) {
-        delete this.data.entries[id]
-        dirty = true
+  syncRefresh(deletedIds: readonly string[] = []): Promise<void> {
+    const ids = [...deletedIds]
+    return this.queued(async () => {
+      let dirty = false
+      for (const rawId of ids) {
+        const id = rawId.toLowerCase()
+        if (!ID.test(id)) continue
+        const record = this.data.entries[id]
+        if (record?.origin?.kind === 'plugin' || record?.source === 'plugin') continue
+        await rm(this.approvedFileOf(id), { force: true }).catch(() => {})
+        await rm(this.pendingFileOf(id), { force: true }).catch(() => {})
+        await this.replaced.dropAll(id).catch(() => {})
+        this.approvedSynced.delete(id)
+        if (id in this.data.entries) {
+          delete this.data.entries[id]
+          dirty = true
+        }
+        if (id in this.data.pins) {
+          delete this.data.pins[id]
+          dirty = true
+        }
       }
-      if (id in this.data.pins) {
-        delete this.data.pins[id]
-        dirty = true
-      }
-    }
-    if (dirty) this.save()
-    this.deps.changed?.()
+      if (dirty) this.save()
+      this.deps.changed?.()
+    })
   }
 
   /**
@@ -962,7 +980,7 @@ export class WorkflowLibrary {
     text: string,
     by: { sessionId: string; agentId: AgentId },
   ): Promise<WorkflowEntry | { problems: WorkflowProblem[] }> {
-    const read = parseWorkflow(text)
+    const read = parseWorkflow(text, this.deps.log)
     if (!read.workflow) return { problems: read.problems }
     const tools = toolProblems(read.workflow, this.deps.knownTools())
     if (tools.length > 0) return { problems: tools }
@@ -1013,7 +1031,7 @@ export class WorkflowLibrary {
   ): Promise<WorkflowEntry> {
     if (Buffer.byteLength(text, 'utf8') > WORKFLOW_FILE_BYTES)
       throw invalidParams(t('workflow.tooLarge'))
-    const read = parseWorkflow(text)
+    const read = parseWorkflow(text, this.deps.log)
     const id = await this.publishNew(
       read.workflow?.name ?? path.parse(origin.kind === 'file' ? origin.name : '').name,
       text,
@@ -1032,21 +1050,24 @@ export class WorkflowLibrary {
 
   private async download(url: string): Promise<string> {
     const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS)
+    const failed = (error: unknown, answer?: Response): HostError => {
+      const failure = downloadFailure(error, url, answer)
+      return downloadHostError(t('workflow.downloadFailed', { error: failure.message }), failure)
+    }
     let response: Response
     try {
       response = await this.fetch(url, { signal, headers: { accept: 'text/plain' } })
     } catch (error) {
-      throw new HostError(
-        'unavailable',
-        t('workflow.downloadFailed', { error: (error as Error).message }),
-      )
+      throw failed(error)
     }
     if (!response.ok) {
       throw new HostError('not_found', t('workflow.downloadStatus', { status: response.status }))
     }
     const length = Number(response.headers.get('content-length') ?? 0)
     if (length > WORKFLOW_FILE_BYTES) throw invalidParams(t('workflow.tooLarge'))
-    const text = await response.text()
+    const text = await response.text().catch((error: unknown) => {
+      throw failed(error, response)
+    })
     if (Buffer.byteLength(text, 'utf8') > WORKFLOW_FILE_BYTES)
       throw invalidParams(t('workflow.tooLarge'))
     return text
@@ -1147,7 +1168,7 @@ export class WorkflowLibrary {
   private checkPending(text: string): Pick<PendingWorkflowRead, 'workflow'> & {
     problems: WorkflowProblem[]
   } {
-    const { workflow, problems } = parseWorkflow(text)
+    const { workflow, problems } = parseWorkflow(text, this.deps.log)
     return {
       workflow,
       problems: workflow ? toolProblems(workflow, this.deps.knownTools()) : problems,
@@ -1303,7 +1324,7 @@ export class WorkflowLibrary {
   ): Promise<ApprovedWorkflow> {
     const hash = record.approved!
     const text = await this.readApprovedText(id, hash)
-    const workflow = text === null ? null : parseWorkflow(text).workflow
+    const workflow = text === null ? null : parseWorkflow(text, this.deps.log).workflow
     return {
       hash,
       text,
@@ -1467,7 +1488,7 @@ export class WorkflowLibrary {
           ],
         }
       }
-      const read = parseWorkflow(text)
+      const read = parseWorkflow(text, this.deps.log)
       return {
         id,
         file,
@@ -1495,7 +1516,9 @@ export class WorkflowLibrary {
     if (read.text === null && problems.length === 0) {
       problems.push(fileProblem('', 'workflowFile.fileGone'))
     }
-    if (read.workflow) problems.push(...toolProblems(read.workflow, this.deps.knownTools()))
+    if (read.workflow) {
+      problems.push(...toolProblems(read.workflow, this.deps.knownTools(), this.pins(read.id)))
+    }
     const from = record?.origin
     if (from?.kind === 'plugin' && this.pluginOff(read.id)) {
       problems.push(fileProblem('', 'workflowFile.pluginOff', { plugin: from.plugin }))

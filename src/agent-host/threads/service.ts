@@ -17,7 +17,16 @@ import { prepareTransferable } from './transfer'
  * answers each request in the order it arrives.
  */
 export function startThreadService(
-  { file, contentDir, reader, deferSearchIndex, excludedSearchSessions }: ThreadWorkerData,
+  {
+    file,
+    contentDir,
+    reader,
+    storage,
+    deferSearchIndex,
+    excludedSearchSessions,
+    coordinateSearchReader,
+    suspendSearchReader,
+  }: ThreadWorkerData,
   reply: (message: ThreadReply, transfer?: readonly ArrayBuffer[]) => void,
   now?: () => number,
   indexing?: IndexerOptions,
@@ -28,7 +37,9 @@ export function startThreadService(
     reply({ type: 'log', level, message })
   let db: ThreadDb | null = null
   try {
-    db = reader ? ThreadDb.openReader(file, log) : ThreadDb.open(file, log, now, contentDir)
+    db = reader
+      ? ThreadDb.openReader(file, log, storage)
+      : ThreadDb.open(file, log, now, contentDir, storage)
     reply({ type: 'ready', status: db.status })
   } catch (error) {
     log('error', `Could not open the thread database: ${(error as Error).message}`)
@@ -41,19 +52,41 @@ export function startThreadService(
   let reads: IndexReads | null = null
   let diffCompactor: DiffCompactor | null = null
   let stopWalFolding: (() => void) | null = null
+  let closed = false
+  let nextReaderToken = 1
+  const readerAcks = new Map<number, () => void>()
+  const controlSearchReader = (action: 'suspend' | 'resume'): Promise<void> => {
+    if (!coordinateSearchReader || closed) return Promise.resolve()
+    const token = nextReaderToken++
+    return new Promise<void>((resolve) => {
+      readerAcks.set(token, resolve)
+      reply({ type: 'searchReader', action, token })
+    })
+  }
   if (db) {
     try {
       if (!reader) {
         const index = SearchIndex.open(indexFile, log)
         SearchIndex.removeObsolete(path.dirname(file))
-        const indexerOptions: IndexerOptions =
-          excludedSearchSessions !== undefined
-            ? { ...indexing, excludedSessionIds: excludedSearchSessions }
-            : (indexing ?? {})
+        const indexerOptions: IndexerOptions = {
+          ...indexing,
+          ...(excludedSearchSessions !== undefined
+            ? { excludedSessionIds: excludedSearchSessions }
+            : {}),
+          beforeRebuild: async () => {
+            await indexing?.beforeRebuild?.()
+            await controlSearchReader('suspend')
+          },
+          afterRebuild: async () => {
+            await controlSearchReader('resume')
+            await indexing?.afterRebuild?.()
+          },
+        }
         indexer = new Indexer(db, index, indexFile, log, indexerOptions)
         if (!deferSearchIndex) indexer.start()
       }
       reads = new IndexReads(indexFile, db, log, indexer)
+      if (reader && suspendSearchReader) reads.suspend()
     } catch (error) {
       log('error', `Search is unavailable, its index did not open: ${(error as Error).message}`)
     }
@@ -64,7 +97,7 @@ export function startThreadService(
       stopWalFolding = startWalFolding(
         {
           'thread database': (minBytes) => writer.foldWal(minBytes),
-          'search index': (minBytes) => indexer?.current().foldWal(minBytes),
+          'search index': (minBytes) => indexer?.current()?.foldWal(minBytes),
         },
         log,
         walFolding,
@@ -74,6 +107,22 @@ export function startThreadService(
   let recoveries = db?.recoveries ?? 0
   const bots = reader ? null : new BotRecordsService(path.dirname(file), log)
   return (request) => {
+    if (request.op === 'searchReaderAck') {
+      const resolve = readerAcks.get(request.token)
+      readerAcks.delete(request.token)
+      resolve?.()
+      return
+    }
+    if (request.op === 'shrinkMemory') {
+      if (!closed) {
+        db?.shrinkMemory()
+        if (reads) reads.shrinkMemory()
+        else indexer?.current()?.shrinkMemory()
+        bots?.shrinkMemory()
+      }
+      reply({ type: 'result', id: request.id, value: null })
+      return
+    }
     if (request.op === 'bots') {
       reply(
         bots?.answer(request.id, request.call) ?? {
@@ -126,6 +175,9 @@ export function startThreadService(
       return
     }
     if (request.op === 'close') {
+      closed = true
+      for (const resolve of readerAcks.values()) resolve()
+      readerAcks.clear()
       stopWalFolding?.()
     }
     try {
@@ -167,7 +219,13 @@ interface RunResult {
 
 function run(
   db: ThreadDb,
-  request: Exclude<ThreadRequest, { op: 'rebuildSearchIndex' } | { op: 'bots' }>,
+  request: Exclude<
+    ThreadRequest,
+    | { op: 'rebuildSearchIndex' }
+    | { op: 'bots' }
+    | { op: 'searchReaderAck' }
+    | { op: 'shrinkMemory' }
+  >,
   indexer: Indexer | null,
   reads: IndexReads | null,
   diffCompactor: DiffCompactor | null,
@@ -222,6 +280,8 @@ function runPlain(
     | { op: 'blob' }
     | { op: 'rebuildSearchIndex' }
     | { op: 'bots' }
+    | { op: 'searchReaderAck' }
+    | { op: 'shrinkMemory' }
   >,
   indexer: Indexer | null,
   reads: IndexReads | null,
@@ -292,7 +352,7 @@ function runPlain(
         throw new ThreadDbError('The search index is not open', 'unavailable', undefined, {
           key: 'threadDb.searchNotOpen',
         })
-      return reads.findIn(request.sessionId, request.words, request.limit)
+      return reads.findIn(request.sessionId, request.words, request.limit, request.messagesOnly)
     case 'snippets':
       if (!reads)
         throw new ThreadDbError('The search index is not open', 'unavailable', undefined, {
@@ -319,7 +379,11 @@ function runPlain(
     case 'runtime':
       return db.runtime(request.call)
     case 'closeSearchReader':
-      reads?.close()
+      if (request.suspend) reads?.suspend()
+      else reads?.close()
+      return null
+    case 'resumeSearchReader':
+      reads?.resume()
       return null
     case 'setSearchExcluded':
       indexer?.setExcluded(request.sessionIds, true)
@@ -378,6 +442,15 @@ function artifact(db: ThreadDb, call: ArtifactCall): unknown {
       return db.deleteThread(call.params)
     case 'deleteComment':
       return db.deleteComment(call.params)
+    case 'editComment':
+    case 'markThreadChanged':
+    case 'commentBatches':
+    case 'activeCommentBatches':
+    case 'startCommentBatch':
+    case 'settleCommentBatch':
+    case 'promoteCommentBatch':
+    case 'dismissCommentBatch':
+      return db.commentBatchCall(call)
     case 'see':
       return db.seeArtifact(call.params)
     case 'markSent':

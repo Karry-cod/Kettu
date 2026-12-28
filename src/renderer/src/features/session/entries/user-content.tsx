@@ -13,6 +13,13 @@ import {
 } from '@shared/bot-session-mentions'
 import { githubReferenceFromLink, type GitHubRepository, type GitStatus } from '@shared/git'
 import {
+  formatHostMentionInlineMarker,
+  splitHostMentionsPrompt,
+  type HostMentionRef,
+} from '@shared/host-mentions'
+import { platformName } from '@shared/platform'
+import { sessionKey } from '@shared/session-keys'
+import {
   formatModelMentionInlineMarker,
   splitModelMentionsPrompt,
   type ModelMentionRef,
@@ -135,7 +142,9 @@ const COLLAPSED_HEIGHT = 300
 const IMAGE = 'max-h-40 max-w-60 rounded-lg object-cover shadow-card'
 // Inline-flex removes the button's inner line-box strut so wrapped chips share the exact
 // height and `align-middle` + `mb-0.5` optical lift of unwrapped `ChipView` pills.
-const SENT_CHIP_BOX = 'mx-0.5 mb-0.5 inline-flex max-w-full items-center align-middle select-none'
+// Subtract the `mx-0.5` margins from `100%` so long chips never clip inside narrow bubbles.
+const SENT_CHIP_BOX =
+  'mx-0.5 mb-0.5 inline-flex max-w-[calc(100%-0.25rem)] items-center align-middle select-none'
 const SENT_CHIP_BUTTON = `${SENT_CHIP_BOX} rounded-[7px] outline-none focus-visible:focus-ring`
 
 /**
@@ -170,18 +179,22 @@ export function UserContentView({
   const afterArtifacts = parsedArtifacts ? parsedArtifacts.text : rawText
   const parsedBrowser = splitBrowserAnnotationsPrompt(afterArtifacts)
   const afterBrowser = parsedBrowser ? parsedBrowser.text : afterArtifacts
+  const perspective = { composerHostId, selfHostId }
   const parsedSessions = splitSessionMentionsPrompt(afterBrowser)
   const afterSessions = parsedSessions ? parsedSessions.text : afterBrowser
-  const parsedModels = splitModelMentionsPrompt(afterSessions)
-  const rawBody = parsedModels ? parsedModels.text : afterSessions
+  const parsedHosts = splitHostMentionsPrompt(afterSessions, 'h', perspective)
+  const afterHosts = parsedHosts ? parsedHosts.text : afterSessions
+  const parsedModels = splitModelMentionsPrompt(afterHosts, 'm', perspective)
+  const rawBody = parsedModels ? parsedModels.text : afterHosts
   const restoredSessions = parsedSessions
-    ? restoreSessionMentionTokens(rawBody, parsedSessions.sessions, { composerHostId, selfHostId })
+    ? restoreSessionMentionTokens(rawBody, parsedSessions.sessions, perspective)
     : null
   const text = restoredSessions ? restoredSessions.text : rawBody
   const attachedArtifacts = parsedArtifacts?.artifacts ?? []
   const browserAnnotations = parsedBrowser?.annotations ?? []
   const inlineSessionRefs: SessionMentionRef[] = restoredSessions?.refs ?? []
   const unplacedSessions: SessionMentionRef[] = restoredSessions?.unplaced ?? []
+  const mentionedHosts: HostMentionRef[] = parsedHosts?.hosts ?? []
   const mentionedModels: ModelMentionRef[] = parsedModels?.models ?? []
   const hasAttachedArtifacts = attachedArtifacts.length > 0
   const hiddenArtifacts = useArtifactsStore((s) => (hasAttachedArtifacts ? s.hidden : undefined))
@@ -215,6 +228,7 @@ export function UserContentView({
               entryId={entryId}
               markdown={markdown}
               models={mentionedModels}
+              hosts={mentionedHosts}
               sessions={inlineSessionRefs}
             />
           </Clamp>
@@ -257,10 +271,11 @@ export function UserContentView({
               role="listitem"
               title={`${item.title}${item.projectPath ? `\n${item.projectPath}` : ''}${item.hostName ? ` · ${item.hostName}` : ''}`}
               onClick={() => {
-                const summary = useSessionsStore.getState().byId[item.sessionId]
+                const targetId = sessionKey(item.clientHostId ?? null, item.sessionId)
+                const summary = useSessionsStore.getState().byId[targetId]
                 const targetPath =
                   summary?.projectPath ?? onHost(item.clientHostId ?? null, item.projectPath)
-                openSession(item.sessionId, targetPath)
+                openSession(targetId, targetPath)
               }}
               className="inline-flex h-6 max-w-72 cursor-pointer items-center gap-1.5 overflow-hidden rounded-md bg-background/60 px-2 text-xs text-secondary shadow-card outline-none transition-colors duration-(--duration-fast) hover:text-primary focus-ring"
             >
@@ -514,6 +529,7 @@ function ChipText({
   entryId,
   markdown,
   models,
+  hosts = [],
   sessions,
 }: {
   text: string
@@ -523,6 +539,7 @@ function ChipText({
   entryId?: string
   markdown: boolean
   models: readonly ModelMentionRef[]
+  hosts?: readonly HostMentionRef[]
   sessions: readonly SessionMentionRef[]
 }) {
   const levelName = useLevelName()
@@ -640,6 +657,11 @@ function ChipText({
       models.length > 0 ? (id: string) => models.find((item) => item.id === id) ?? null : undefined,
     [models],
   )
+  const resolveHost = useMemo(
+    () =>
+      hosts.length > 0 ? (id: string) => hosts.find((item) => item.id === id) ?? null : undefined,
+    [hosts],
+  )
   const resolveSession = useMemo(
     () =>
       sessions.length > 0
@@ -657,22 +679,40 @@ function ChipText({
       skills: commands?.filter(isSkillCommand).map((c) => c.name) ?? [],
       resolve,
       ...(resolveModel ? { resolveModel } : {}),
+      ...(resolveHost ? { resolveHost } : {}),
       ...(resolveSession ? { resolveSession } : {}),
       githubRepo,
       githubRepos,
     }),
-    [commands, command, resolve, resolveModel, resolveSession, githubRepo, githubRepos],
+    [
+      commands,
+      command,
+      resolve,
+      resolveModel,
+      resolveHost,
+      resolveSession,
+      githubRepo,
+      githubRepos,
+    ],
   )
   const links = useLinkOpener(sessionId)
   const opener = (chip: Chip): ((from: HTMLElement) => void) | null => {
-    if (chip.kind === 'command' || chip.kind === 'quote' || chip.kind === 'model') return null
+    if (
+      chip.kind === 'command' ||
+      chip.kind === 'quote' ||
+      chip.kind === 'model' ||
+      chip.kind === 'host'
+    ) {
+      return null
+    }
     if (chip.kind === 'session') {
       return () => {
-        const summary = useSessionsStore.getState().byId[chip.session.sessionId]
+        const targetId = sessionKey(chip.session.clientHostId ?? null, chip.session.sessionId)
+        const summary = useSessionsStore.getState().byId[targetId]
         const targetPath =
           summary?.projectPath ??
           onHost(chip.session.clientHostId ?? null, chip.session.projectPath)
-        openSession(chip.session.sessionId, targetPath)
+        openSession(targetId, targetPath)
       }
     }
     if (chip.kind === 'skill') {
@@ -790,9 +830,8 @@ function ChipText({
     if (chip.kind === 'model') {
       const m = chip.model
       const tooltipLines = [
-        `${m.agentName} · ${m.modelName}`,
+        [m.hostName, m.agentName, m.modelName, m.providerName].filter(Boolean).join(' · '),
         `${m.agentId} / ${m.modelId}`,
-        m.providerName ? `${m.providerName}` : null,
         m.effortLabel || m.effort
           ? levelName(m.effort ?? m.effortLabel ?? '', m.effortLabel)
           : null,
@@ -800,10 +839,26 @@ function ChipText({
       ].filter(Boolean)
       return (
         <>
-          <span title={tooltipLines.join('\n')} className="select-none">
-            <ChipView chip={chip} surface />
+          <span title={tooltipLines.join('\n')} className={SENT_CHIP_BOX}>
+            <ChipView chip={chip} surface className="mx-0 mb-0 min-w-0" />
           </span>
           <span className="sr-only">{formatModelMentionInlineMarker(m)}</span>
+        </>
+      )
+    }
+    if (chip.kind === 'host') {
+      const h = chip.host
+      const tooltipLines = [
+        h.name,
+        h.hostName && h.hostName !== h.name ? h.hostName : null,
+        platformName(h.platform),
+      ].filter(Boolean)
+      return (
+        <>
+          <span title={tooltipLines.join('\n')} className={SENT_CHIP_BOX}>
+            <ChipView chip={chip} surface className="mx-0 mb-0 min-w-0" />
+          </span>
+          <span className="sr-only">{formatHostMentionInlineMarker(h)}</span>
         </>
       )
     }
@@ -843,8 +898,8 @@ function ChipText({
             <ChipView chip={chip} surface className="mx-0 mb-0 min-w-0" />
           </button>
         ) : (
-          <span aria-hidden className="select-none">
-            <ChipView chip={chip} surface />
+          <span aria-hidden className={SENT_CHIP_BOX}>
+            <ChipView chip={chip} surface className="mx-0 mb-0 min-w-0" />
           </span>
         )}
         <span aria-hidden={open ? true : undefined} className="sr-only">
@@ -857,7 +912,9 @@ function ChipText({
     <div className="min-w-0" data-selectable="">
       <SessionIdContext value={sessionId ?? null}>
         {markdown ? (
-          <PartBoundary fallback={<div className="whitespace-pre-wrap">{text}</div>}>
+          <PartBoundary
+            fallback={<div className="min-w-0 whitespace-pre-wrap wrap-anywhere">{text}</div>}
+          >
             <SentMarkdown text={text} context={context} renderChip={renderChip} />
           </PartBoundary>
         ) : (
@@ -871,7 +928,7 @@ function ChipText({
 
 type SentMentionChip = Exclude<
   Chip,
-  { kind: 'command' | 'skill' | 'link' | 'quote' | 'session' | 'model' }
+  { kind: 'command' | 'skill' | 'link' | 'quote' | 'session' | 'model' | 'host' }
 >
 
 /**

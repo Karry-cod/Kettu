@@ -23,6 +23,7 @@ import {
   type BotGrantLevel,
   type BotHostTarget,
 } from '@shared/bots'
+import { hostReachable, type HostReach } from '@shared/host-reach'
 import type { Platform } from '@shared/platform'
 import type { ManagedSshServer } from '@shared/ssh-vault'
 import { Dropdown, Icon, Popover } from '@renderer/components/affect/app-shell'
@@ -61,7 +62,7 @@ import {
 } from '@renderer/stores/hosts'
 import { isProjectRepository } from '@renderer/stores/project-repos'
 import { useProjectsStore } from '@renderer/stores/projects'
-import { platformName } from './bot-page-model'
+import { platformName, type BotTargetsQuery } from './bot-page-model'
 import '@renderer/features/settings/ssh-servers/ssh-servers.css'
 
 function hostOf(targets: readonly BotHostTarget[], hostId: string | null) {
@@ -74,6 +75,12 @@ function hostNameOf(
   fallback: string | undefined,
 ): string {
   return hostOf(targets, hostId)?.name ?? fallback ?? ''
+}
+
+/** Why a computer that cannot be reached is not. */
+function awayKey(host: HostReach): 'grants.paused' | 'grants.unanswered' | 'grants.offline' {
+  if (!host.stale) return 'grants.offline'
+  return host.paused ? 'grants.paused' : 'grants.unanswered'
 }
 
 /** Whether `grant` names the same resource as `other`. */
@@ -284,6 +291,7 @@ export function AddGrantRow({
   home,
   grants,
   targets,
+  targetsQuery,
   servers,
   kind = 'projects',
   level = 'read',
@@ -293,12 +301,16 @@ export function AddGrantRow({
   home: string | null
   grants: readonly BotGrant[]
   targets: readonly BotHostTarget[]
+  targetsQuery?: BotTargetsQuery
   servers: readonly ManagedSshServer[]
   kind?: 'projects' | 'ssh'
   level?: BotGrantLevel
   label: string
   onAdd: (grants: BotGrant[]) => void
 }) {
+  const targetsLoading = targetsQuery?.loading
+  const targetsError = targetsQuery?.error ?? null
+  const onRetryTargets = targetsQuery?.retry
   const { t } = useTranslation('bots')
   const checkFolder = useBotsStore((s) => s.checkFolder)
   const [open, setOpen] = useState(false)
@@ -526,11 +538,11 @@ export function AddGrantRow({
                     hostName: host.name,
                   }
                   const status =
-                    host.self && home === null
+                    host.self && home === null && !isWeb
                       ? t('grants.thisComputer')
-                      : host.online
+                      : hostReachable(host)
                         ? platformName(host.platform)
-                        : t('grants.offline')
+                        : t(awayKey(host))
                   return (
                     <ComboboxGroup key={host.hostId ?? ''} className="flex flex-col">
                       {index > 0 && <ComboboxSeparator />}
@@ -549,7 +561,7 @@ export function AddGrantRow({
                             { kind: 'computer', hostId: host.hostId, level: 'read' },
                             host.platform,
                           )}
-                          disabled={!host.online}
+                          disabled={!hostReachable(host)}
                         />
                       )}
                       {projects.map((project) => {
@@ -589,9 +601,43 @@ export function AddGrantRow({
                     </ComboboxGroup>
                   )
                 })}
-                {targets.length === 0 && (
+                {targets.length === 0 && targetsError ? (
+                  <div className="kbg-pop__none" role="alert">
+                    <span className="text-destructive">{t('grants.loadFailed')}</span>
+                    {onRetryTargets && (
+                      <button
+                        type="button"
+                        className="kbg-pop__link"
+                        onClick={(event) => {
+                          event.preventDefault()
+                          event.stopPropagation()
+                          onRetryTargets()
+                        }}
+                      >
+                        {t('unavailable.retry')}
+                      </button>
+                    )}
+                  </div>
+                ) : targets.length === 0 && targetsLoading !== false ? (
                   <p className="px-2 py-1.5 text-ui text-muted-foreground">{t('grants.loading')}</p>
-                )}
+                ) : targets.length === 0 ? (
+                  <div className="kbg-pop__none">
+                    <span>{t('grants.noComputers')}</span>
+                    {onRetryTargets && (
+                      <button
+                        type="button"
+                        className="kbg-pop__link"
+                        onClick={(event) => {
+                          event.preventDefault()
+                          event.stopPropagation()
+                          onRetryTargets()
+                        }}
+                      >
+                        {t('unavailable.retry')}
+                      </button>
+                    )}
+                  </div>
+                ) : null}
                 <ComboboxSeparator />
                 <ComboboxItem value={FOLDER_ITEM} className="pr-2">
                   <Glyph icon={FolderAddIcon} className="kettu-menu-mark" />
@@ -804,6 +850,7 @@ function FolderPicker({
     hosts.find((h) => h.hostId === selectedHostId) ??
     hosts.find((h) => h.hostId === null) ??
     hosts[0]
+  const away = selectedHost !== undefined && !hostReachable(selectedHost)
   const targetHostId = selectedHost?.hostId ?? null
   const targetName = selectedHost?.name ?? ''
   const platform = selectedHost?.platform ?? 'linux'
@@ -812,7 +859,8 @@ function FolderPicker({
   const canRemoteBrowse =
     home === null &&
     targetHostId !== null &&
-    Boolean(selectedHost?.online) &&
+    selectedHost !== undefined &&
+    hostReachable(selectedHost) &&
     pairedPeers.some((peer) => peer.id === targetHostId && peer.connection.state === 'online')
   const canBrowse = canNativeBrowse || canRemoteBrowse
 
@@ -885,13 +933,13 @@ function FolderPicker({
                 items={hosts.map((host) => ({
                   label: host.name,
                   logo: <HostIcon platform={host.platform} className="size-4" />,
-                  description: host.online
-                    ? host.self && home === null
+                  description: hostReachable(host)
+                    ? host.self && home === null && !isWeb
                       ? t('grants.thisComputer')
                       : platformName(host.platform)
-                    : t('grants.offline'),
+                    : t(awayKey(host)),
                   checked: host.hostId === targetHostId,
-                  disabled: !host.online,
+                  disabled: !hostReachable(host),
                   onSelect: () => {
                     setSelectedHostId(host.hostId)
                     setError(null)
@@ -935,7 +983,7 @@ function FolderPicker({
               autoFocus
               value={path}
               spellCheck={false}
-              disabled={selectedHost?.online === false}
+              disabled={away}
               placeholder={t('grants.folderPath', { host: targetName })}
               aria-label={t('grants.folderPath', { host: targetName })}
               onChange={(e) => setPath(e.target.value)}
@@ -945,7 +993,7 @@ function FolderPicker({
               variant="secondary"
               type="submit"
               loading={busy}
-              disabled={!path.trim() || selectedHost?.online === false}
+              disabled={!path.trim() || away}
             >
               {t('grants.folderAdd')}
             </SetButton>

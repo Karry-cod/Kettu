@@ -11,6 +11,7 @@ import type {
 } from './agent-host'
 import { supportsModelProviders } from './agent-providers'
 import { harnessOf, type AgentId, type HarnessId } from './agents'
+import type { BotToolSet } from './bot-tools'
 import type { BotGrantLevel, BotWorkVisibility } from './bots'
 import type { PermissionScope } from './routines'
 import type {
@@ -22,6 +23,7 @@ import type {
 import { WORKTREE_DEFAULT_REPO_LIMIT, type ProjectWorktreeSettings } from './git'
 import type { Platform } from './platform'
 import type { PortErrorCode } from './port-rpc'
+import type { HostReach } from './host-reach'
 import type { ModeRank, WorkflowPermissionMode } from './permission-modes'
 import type { FromSession, SessionStatus, UserContent } from './thread'
 import { MAX_OUTSIDE_LISTED } from './workflow'
@@ -31,6 +33,8 @@ export interface RemoteStarterRef {
   hostId: string
   hostName?: string
   sessionId: string
+  /** The skills and servers of the Bot whose session it is; older computers ignore them. */
+  tools?: BotToolSet
 }
 
 /**
@@ -58,9 +62,10 @@ export interface HostTargetProject {
 }
 
 function stripWinExtendedPrefix(value: string): string {
-  if (value.startsWith('\\\\?\\UNC\\')) return `\\\\${value.slice(8)}`
-  if (value.startsWith('\\\\?\\')) return value.slice(4)
-  return value
+  const slashed = value.replace(/\//g, '\\')
+  if (/^\\\\\?\\UNC\\/i.test(slashed)) return `\\\\${slashed.slice(8)}`
+  if (slashed.startsWith('\\\\?\\')) return slashed.slice(4)
+  return slashed
 }
 
 function normalizePathSegments(
@@ -223,12 +228,13 @@ export function toHostTargetProject(
   >,
   platform: Platform,
   worktreeRepositoriesOverride?: 'all' | readonly string[],
+  botsOnCurrentBranchOverride?: boolean,
 ): HostTargetProject {
   const gitRepos = uniqueGitRepositories(project, platform)
-  // Without a repository there is no worktree to go without, so the setting says nothing.
+  // Always propagate an explicit project-level setting regardless of shallow repo-scan state;
+  // session launch decides whether a worktree applies to the folder.
   const currentBranch =
-    project.botsOnCurrentBranch === true &&
-    (project.repositories === undefined || gitRepos.length > 0)
+    (botsOnCurrentBranchOverride ?? project.botsOnCurrentBranch) === true
       ? { botsOnCurrentBranch: true as const }
       : {}
   if (gitRepos.length <= 1) {
@@ -308,6 +314,7 @@ export async function resolveRemoteHostTargetProjects(params: {
   }
 
   const overrides = new Map<string, 'all' | readonly string[]>()
+  const currentBranchOverrides = new Map<string, boolean>()
   await new Promise<void>((resolve) => {
     let remaining = probeTargets.length
     let done = false
@@ -333,9 +340,13 @@ export async function resolveRemoteHostTargetProjects(params: {
       req.then(
         (value) => {
           if (!done && value && typeof value === 'object') {
-            const repos = (value as Partial<ProjectWorktreeSettings>).repositories
+            const parsed = value as Partial<ProjectWorktreeSettings>
+            const repos = parsed.repositories
             if (repos === 'all' || Array.isArray(repos)) {
               overrides.set(key, repos)
+            }
+            if (typeof parsed.botsOnCurrentBranch === 'boolean') {
+              currentBranchOverrides.set(key, parsed.botsOnCurrentBranch)
             }
           }
           remaining -= 1
@@ -349,9 +360,15 @@ export async function resolveRemoteHostTargetProjects(params: {
     }
   })
 
-  return projects.map((project) =>
-    toHostTargetProject(project, platform, overrides.get(targetPathKey(project.path, platform))),
-  )
+  return projects.map((project) => {
+    const key = targetPathKey(project.path, platform)
+    return toHostTargetProject(
+      project,
+      platform,
+      overrides.get(key),
+      currentBranchOverrides.get(key),
+    )
+  })
 }
 
 /** Optional Model API provider state overriding `AgentStatus` flags when resolving readiness. */
@@ -420,12 +437,11 @@ export interface HostTargetAgent {
 }
 
 /** The local host or a paired host as a dispatch target; paired hosts are open to each other. */
-export interface HostBridgeTarget {
+export interface HostBridgeTarget extends HostReach {
   /** Null for the local host. */
   hostId: string | null
   name: string
   platform: Platform
-  online: boolean
   self: boolean
   projects: HostTargetProject[]
   agents: HostTargetAgent[]
@@ -439,7 +455,7 @@ export interface HostBridgeTarget {
 /** Which computer a call goes to, without what runs there, so none has to be asked to name one. */
 export type HostBridgeRef = Pick<
   HostBridgeTarget,
-  'hostId' | 'name' | 'platform' | 'online' | 'self'
+  'hostId' | 'name' | 'platform' | 'online' | 'stale' | 'paused' | 'self'
 >
 
 /** A remote host's agent with its cached options, for cross-host list_agents and start_session. */
@@ -456,7 +472,14 @@ export interface RemoteAgentCatalogEntry {
   defaultMode?: string | null
   /** Optional native mode choices for unranked harnesses that expose a select mode option. */
   modes?: { id: string; name: string; description: string }[]
-  models: { id: string; name: string; efforts: string[] | null }[] | null
+  models:
+    | {
+        id: string
+        name: string
+        efforts: string[] | null
+        serviceTiers?: { id: string; name: string; description?: string }[]
+      }[]
+    | null
   efforts: string[] | null
   /** Underlying config option id for `thought_level` (e.g. `effort` or `reasoning_effort`). */
   effortOptionId?: string
@@ -529,6 +552,8 @@ export interface RemoteSessionInspect {
   held: boolean
   /** Whether someone else's text set off the session's last turn; absent before 0.1.97. */
   outside?: boolean
+  /** Remote coordinator that created this session, when present; absent on older hosts. */
+  remoteStartedBy?: RemoteStarterRef | null
   /** Live pending user requests and active background work for this session and its descendants. */
   runningWork?: RunningWork[]
 }
@@ -799,6 +824,8 @@ export interface HostBridgeCreateSessionParams {
 export type HostBridgeCall =
   /** `hostsOnly` names the paired hosts at once, without asking each for what runs there. */
   | { kind: 'list_targets'; hostsOnly?: true }
+  /** Wakes an on-demand standby host and returns its refreshed target snapshot. */
+  | { kind: 'wake_host'; hostId: string }
   | { kind: 'list_agents'; hostId: string; agentId?: AgentId; limits?: true }
   /** Answers with its `KettuRole[]`, or null from a host too old to list them. */
   | { kind: 'list_roles'; hostId: string }
@@ -887,6 +914,8 @@ export type HostBridgeAnswer =
       ok: false
       code: 'offline' | 'not_found' | 'conflict' | 'invalid' | 'failed'
       message: string
+      /** No answer came because macOS paused the app that holds the connections. */
+      paused?: true
       /** Original remote RPC / PortError code when the failure came from a peer host. */
       remoteCode?: PortErrorCode
       /** Optional structured error metadata forwarded from the remote RPC error. */

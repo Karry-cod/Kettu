@@ -23,7 +23,6 @@ import {
   normalizeSshForwardRemoteHost,
   normalizeSshText,
   resolveSshTargets,
-  serverSignInMode,
   sshServerDisplayName,
   validateSshCommand,
   validateSshForwardLocalPort,
@@ -105,7 +104,7 @@ export const SSH_TOOLS: Tool[] = [
       'Lists remote SSH servers managed by Kettu on this host (display names, aliases, groups, ' +
       'environment tier, purpose notes, fingerprint verification status, and active session ' +
       'leases). Other SSH tools take a server by its name, alias or address (user@host:port). ' +
-      'Never exposes credentials or private keys.',
+      'Never exposes credentials or private keys. Call this first whenever a server is mentioned: the askpass or SSH setup of this computer does not tell whether Kettu can reach it.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -129,7 +128,7 @@ export const SSH_TOOLS: Tool[] = [
     name: SSH_REQUEST_ACCESS,
     title: 'Request managed SSH access lease',
     description:
-      'Requests a time-limited session access lease for one or more managed SSH servers (by name, ' +
+      'Call ssh_list_servers first. Requests a time-limited session access lease for one or more managed SSH servers (by name, ' +
       'alias, address or "group:<name>"). Grants immediately in Full access and Auto; otherwise displays an approval ' +
       'card to the user. If the user has not ' +
       'answered within ~20s, returns status "pending" (not yet approved or denied); call again ' +
@@ -173,7 +172,7 @@ export const SSH_TOOLS: Tool[] = [
     name: SSH_READ_FILE,
     title: 'Read a file over managed SSH (SFTP)',
     description:
-      'Reads a remote text file or log tail over SFTP from a managed SSH server. Requires an ' +
+      'Call ssh_list_servers first. Reads a remote text file or log tail over SFTP from a managed SSH server. Requires an ' +
       'active session access lease ("read" or "exec") and a verified host fingerprint. Enforces ' +
       'hard caps of 2000 lines and 100 KB and refuses binary files.',
     inputSchema: {
@@ -213,7 +212,7 @@ export const SSH_TOOLS: Tool[] = [
     name: SSH_EXEC,
     title: 'Run a non-interactive command over managed SSH',
     description:
-      'Executes a non-interactive shell command on one or more managed SSH servers (by name, ' +
+      'Call ssh_list_servers first, and do not judge from the askpass or SSH setup of this computer whether a server can be reached. Executes a non-interactive shell command on one or more managed SSH servers (by name, ' +
       'alias, address or "group:<name>"). In Full access mode, runs directly without approval cards. In Auto, runs ' +
       'ordinary commands on non-production servers directly (any number at once), and asks for ' +
       'explicit confirmation before high-risk commands and anything on production servers. In ' +
@@ -1046,16 +1045,15 @@ export class SshTools {
     }
   }
 
-  private handleList(
+  private async handleList(
     args: Record<string, unknown>,
     caller: Caller,
     snap: SessionVault,
     bot: BotSshContext,
-  ): CallToolResult {
+  ): Promise<CallToolResult> {
     const groupFilter = typeof args.group === 'string' ? args.group.trim().toLowerCase() : ''
     const tierFilter = args.tier === 'standard' || args.tier === 'production' ? args.tier : null
     const query = typeof args.query === 'string' ? normalizeSshText(args.query).toLowerCase() : ''
-
     const filtered = snap.servers.filter((s) => {
       if (tierFilter && s.tier !== tierFilter) return false
       if (groupFilter && !s.groups.some((g) => g.toLowerCase() === groupFilter)) return false
@@ -1065,29 +1063,29 @@ export class SshTools {
       }
       return true
     })
-
-    const items = filtered.map((s) => {
-      const granted = bot?.servers.find((g) => g.serverId === s.id)
-      const lease = granted
-        ? { id: 'bot-grant', level: granted.level, expiresAt: null }
-        : this.leases.leaseFor(caller.sessionId, s.id)
-      return {
-        alias: s.alias,
-        name: sshServerDisplayName(s),
-        groups: s.groups,
-        tier: s.tier,
-        note: s.note,
-        username: s.username,
-        port: s.port,
-        fingerprintVerified:
-          Boolean(s.hostKey) ||
-          (serverSignInMode(s) === 'ssh_config' && s.lastCheck?.status === 'ready'),
-        activeLease: lease
-          ? { leaseId: lease.id, level: lease.level, expiresAt: lease.expiresAt }
-          : null,
-      }
-    })
-
+    const generation = this.disconnects
+    const items = await Promise.all(
+      filtered.map(async (s) => {
+        const granted = bot?.servers.find((g) => g.serverId === s.id)
+        const lease = granted
+          ? { id: 'bot-grant', level: granted.level, expiresAt: null }
+          : this.leases.leaseFor(caller.sessionId, s.id)
+        return {
+          alias: s.alias,
+          name: sshServerDisplayName(s),
+          groups: s.groups,
+          tier: s.tier,
+          note: s.note,
+          username: s.username,
+          port: s.port,
+          fingerprintVerified: await this.pool.isServerHostTrusted(s),
+          activeLease: lease
+            ? { leaseId: lease.id, level: lease.level, expiresAt: lease.expiresAt }
+            : null,
+        }
+      }),
+    )
+    if (generation !== this.disconnects) return turnedOff()
     const summary =
       items.length === 0
         ? 'No managed SSH servers matched.'
@@ -1590,6 +1588,7 @@ export class SshTools {
       unattended: sessionInfo.unattended,
       servers: matched,
       command,
+      cwd,
     })
     if (policy.decision === 'deny') {
       return failed(policy.reason ?? 'SSH execution is not allowed in this session mode.')

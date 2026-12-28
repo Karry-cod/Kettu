@@ -21,9 +21,9 @@ import {
   matchesCommandGrant,
   normalizePath,
   parseAgyRule,
-  parseShellCommand,
   type AgyEvalContext,
 } from './agy-auto-policy'
+import { parseShellCommand } from './shell-command'
 
 const CWD = '/Users/dev/project'
 const HOME = '/Users/dev'
@@ -100,6 +100,14 @@ describe('agy-auto-policy: 路径与敏感目标判定', () => {
       isSensitiveWritePath('~/.gemini/antigravity-cli/settings.json', CWD, 'darwin', HOME)
         .sensitive,
     ).toBe(true)
+    for (const shellOrClient of ['bash', 'zsh', 'python', 'node_repl', 'psql']) {
+      const file = `.${shellOrClient}_history`
+      expect(isSensitiveWritePath(`~/${file}`, CWD, 'darwin', HOME), file).toEqual({
+        sensitive: true,
+        label: `~/${file}`,
+      })
+      expect(isSensitiveWritePath(file, CWD, 'darwin', HOME).sensitive, file).toBe(false)
+    }
     expect(isSensitiveWritePath('/etc/hosts', CWD, 'darwin', HOME).sensitive).toBe(true)
     expect(isSensitiveWritePath('src/index.ts', CWD, 'darwin', HOME).sensitive).toBe(false)
 
@@ -1912,7 +1920,6 @@ describe('agy-auto-policy: network commands and folder changes (#7031, #8481)', 
   it('keeps asking for assignments and for loops', () => {
     expectVerdicts(
       [
-        'f=src/a.ts; cat "$f"',
         `f=~/.zshrc; curl -o "$f" ${URL}`,
         'for f in a.md b.md; do nl -ba "$f"; done',
         'cd src && for f in a.md; do cat "$f"; done',

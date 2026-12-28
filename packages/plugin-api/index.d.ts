@@ -881,7 +881,10 @@ export type PluginSettingValue = keyof KettuSettings extends never
 export interface KettuCalls {
   /** The newest plugin API version this Kettu speaks. */
   'api.version': { args: []; result: number }
-  /** The interface language. */
+  /**
+   * The language set on the computer Kettu runs on. An app that is open on it may show another: what
+   * it asks for says so in the event's `locale`.
+   */
   'app.locale': { args: []; result: PluginLocale }
   /** The window's color mode; null where Kettu runs without a window. */
   'app.colorMode': { args: []; result: 'light' | 'dark' | null }
@@ -996,11 +999,12 @@ export interface KettuCalls {
   }
   /**
    * Needs `sessions.start` for a session this plugin started, or `sessions.control` for any session
-   * the user has in the sidebar. The thread shows the message under the plugin's name. A session
-   * that works gets it after its turn; with `now`, it joins the turn or, where the agent cannot
-   * take it in, stops the turn first. It never answers what a session asks the user: one that
-   * waits for an answer gets the message after it, `now` or not. `text` is at most 100,000
-   * characters.
+   * the user has in the sidebar. The thread shows the message under the plugin's name. It stops
+   * nothing: a session that works gets it between two steps or after its turn, once a call the user
+   * allowed has ended. With `now`, it joins the turn at once, which may stop what runs, or, where
+   * the agent cannot take it in, stops the turn first. It never answers what a session asks the
+   * user: one that waits for an answer gets the message after it, `now` or not. `text` is at most
+   * 100,000 characters.
    */
   'sessions.send': {
     args: [options: { id: string; text: string; now?: boolean }]
@@ -1264,7 +1268,7 @@ export interface KettuCalls {
    * the cursor names is gone, and the list is then read again from its start.
    */
   'workspace.tasks': {
-    args: [options?: { includeArchived?: boolean; limit?: number; cursor?: string }]
+    args: [options?: { includeArchived?: boolean; limit?: number; cursor?: string | null }]
     result: { tasks: WorkspaceTask[]; nextCursor: string | null }
   }
   /** Needs `workspace.read`: the workflows of the library, without their steps or instructions. */
@@ -1276,7 +1280,7 @@ export interface KettuCalls {
    * `workspace.tasks` is.
    */
   'workspace.artifacts': {
-    args: [options?: { limit?: number; cursor?: string }]
+    args: [options?: { limit?: number; cursor?: string | null }]
     result: { artifacts: WorkspaceArtifact[]; nextCursor: string | null }
   }
   /** Needs `workspace.read`: the agents a new session offers, without their accounts. */
@@ -1333,7 +1337,8 @@ export interface KettuCalls {
    * Needs `files.read`: a file, or the part of it from byte `offset` of up to `length` bytes
    * (524288 at most, 262144 when left out). `nextOffset` is where the next part starts, null at
    * the end. `as: 'text'`, which is used when left out, is UTF-8 cut only between characters, and
-   * fails for a file that is not; `'base64'` gives the bytes. Keep `version` for `files.write`.
+   * fails for a file that is not, or when `length` is too short for the next character, which 4
+   * never is; `'base64'` gives the bytes. Keep `version` for `files.write`.
    */
   'files.read': {
     args: [options: PluginFilePath & { as?: 'text' | 'base64'; offset?: number; length?: number }]
@@ -1900,9 +1905,10 @@ export interface KettuCalls {
    * Says what one of the plugin's `statusbar.item`, `board.status`, `tray.widget` or `island.item`
    * entries shows, named by its `id`: one item, a list of up to 50 for `board.status`, or null for
    * nothing. Needs no permission. With `session` it holds in that session alone, which needs
-   * `sessions.summary`; else in every session that was given none of its own. It stays, in place of
-   * asking `slot.item`, until the next call or until the script stops. Windows show of several
-   * changes within a quarter of a second only the last.
+   * `sessions.summary`; else in every session that was given none of its own by this call. It takes
+   * the place of what `slot.item` answered before, and stays, in place of asking it, until the next
+   * call or until the script stops. Windows show of several changes within a quarter of a second
+   * only the last.
    */
   'ui.setItem': {
     args: [entry: string, item: SlotItem | SlotItem[] | null, options?: SetItemOptions]
@@ -1913,12 +1919,21 @@ export interface KettuCalls {
    * from a click on one of the plugin's entries, on an action of its views or of Search, or in a page
    * of its own just before the page's message, until 5 seconds after the listener answered and never
    * longer than 30 seconds after the click. One click allows one jump, of this call,
-   * `ui.openArtifact` or `ui.openView`. At any other time it fails, so a script never moves the user
-   * on its own. Fails for a session `sessions.get` does not know.
+   * `ui.openArtifact`, `ui.compose` or `ui.openView`. At any other time it fails, so a script never
+   * moves the user on its own. Fails for a session `sessions.get` does not know.
    */
   'ui.focusSession': { args: [sessionId: string]; result: null }
   /** Opens an artifact, by the same rule as `ui.focusSession`. */
   'ui.openArtifact': { args: [artifactId: string]; result: null }
+  /**
+   * Opens New session and prefills its composer draft without sending it, by the same click rule as
+   * `ui.focusSession`. Needs no permission (passing a local project folder path instead of
+   * `projectKey` needs `projects.paths`). Fails when `project` is unknown, archived or missing, or
+   * when `workflowId` is missing, turned off, broken, unapproved, or combined with `project: null`.
+   * If the target draft already holds unsent text or attachments, Kettu leaves it untouched and lets
+   * the user choose to append, replace or dismiss.
+   */
+  'ui.compose': { args: [options?: UiComposeOptions]; result: null }
   /**
    * Says something to the open pages of this plugin's `custom` views, which hear it from
    * `kettu.onMessage`: any JSON, of at most 1 MB. All of them hear it unless `to` names a view, or one
@@ -2018,6 +2033,7 @@ export interface ViewRequest {
   view: string
   /** What the view was opened with, from an action's `open.params`; at most 8 entries of 200 characters. */
   params: Record<string, string>
+  /** The language of the app that asks, for this answer alone. */
   locale: PluginLocale
   /** With `sessions.summary`: what the view is shown beside. Left out without that permission. */
   context?: ViewContext
@@ -2030,7 +2046,11 @@ export interface ViewRequest {
   subject?: ViewSubject
 }
 
-/** What a view in a slot is shown for. A card of Overview or Usage is told its entry alone. */
+/**
+ * What a view in a slot is shown for. A card of Usage is told its entry alone.
+ * `overview.card` is kept in the type for compatibility and is no longer shown (Overview was
+ * replaced by Inbox; use `usage.card` or `sidebar.page`).
+ */
 export interface ViewSubject {
   slot: 'overview.card' | 'usage.card' | 'file.preview' | 'code.fence' | 'thread.tool-card'
   /** The entry's `id` in the manifest. */
@@ -2038,8 +2058,14 @@ export interface ViewSubject {
   /** For `file.preview`: the file as it is on disk now. */
   file?: {
     name: string
-    /** Relative to the project. */
+    /** Relative to the folder the user has open: the project, or a session's own worktree. */
     path: string
+    /**
+     * The same file as `files.*` take it: hand it to `files.read` or `files.write` as it is. Those
+     * calls need their permissions as ever. Since Kettu 0.1.103, and left out where no project or
+     * session the plugin may name holds the file, or where only `projects.paths` could name it.
+     */
+    at?: { project: string; path: string } | { session: string; path: string }
     /** In bytes. */
     size: number
     /** A text file's content. */
@@ -2094,11 +2120,34 @@ export interface UiPostMessageTo {
   frame?: string
 }
 
+/** What `ui.compose` opens and puts in the New session composer draft. */
+export interface UiComposeOptions {
+  /**
+   * Plain text to prefill into the composer draft, of at most 100,000 characters. Never sent
+   * automatically, even with line breaks or slash commands; leave out to open without changing text.
+   */
+  text?: string
+  /**
+   * Project to open New session in, by `projectKey` (as `workspace.projects` and `sessions.list`
+   * return it), or by registered folder path with `projects.paths`. Pass `null` for No project, or
+   * leave out to use the window's currently selected project.
+   */
+  project?: string | null
+  /**
+   * Approved, enabled workflow id (as `workspace.workflows` returns it) to preselect in New
+   * session. Requires a project and cannot be combined with `project: null`.
+   */
+  workflowId?: string
+  /** Whether to focus the composer after opening; `true` when left out. */
+  focus?: boolean
+}
+
 /** What a page of a `custom` view said with `kettu.postMessage`. */
 export interface UiMessage {
   /** The view the page is of, as the manifest names it. */
   view: string
   params: Record<string, string>
+  /** The language of the app that asks, for this answer alone. */
   locale: PluginLocale
   /** With `sessions.summary`: the session in front of the user and its project. */
   context?: ViewContext
@@ -2153,6 +2202,7 @@ export interface ViewActionRequest extends ViewRequest {
 export interface ActionRunRequest {
   /** The id the manifest declares the action by. */
   action: string
+  /** The language of the app that asks, for this answer alone. */
   locale: PluginLocale
   /** With `sessions.summary`: the session in front of the user and its project. */
   context?: ViewContext
@@ -2366,6 +2416,7 @@ export interface MentionSearchRequest {
   source: string
   /** What follows the `@`, at most 200 characters; empty right after the `@`. */
   query: string
+  /** The language of the app that asks, for this answer alone. */
   locale: PluginLocale
 }
 
@@ -2374,6 +2425,7 @@ export interface MentionContentRequest {
   source: string
   /** The `id` of the item. */
   item: string
+  /** The language of the app that asks, for this answer alone. */
   locale: PluginLocale
 }
 
@@ -2384,6 +2436,7 @@ export interface LinkCardRequest {
   url: string
   /** What the pattern's `{name}` parts matched, decoded, at most 200 characters each. */
   match: Record<string, string>
+  /** The language of the app that asks, for this answer alone. */
   locale: PluginLocale
 }
 
@@ -2563,6 +2616,7 @@ export interface TaskStepInfo {
  * than 100 events behind misses the next ones.
  */
 export interface KettuEvents {
+  /** The language set on the computer Kettu runs on changed. */
   'app.locale': { locale: PluginLocale }
   'app.colorMode': { colorMode: 'light' | 'dark' }
   /**
@@ -3937,7 +3991,7 @@ export interface UsageBucketsListOptions {
   source?: 'kettu' | 'log'
   /** Rows on a page, 500 by default and at most 2,000; more when one quarter hour has more. */
   limit?: number
-  cursor?: string
+  cursor?: string | null
 }
 
 /** What one agent used of one model in one project within a quarter of an hour. */
@@ -4649,7 +4703,10 @@ export interface PluginManifestPageSlot extends PluginManifestSlotCommon {
   view: string
 }
 
-/** A card of Overview or of the Usage page. */
+/**
+ * A card of the Usage page. `overview.card` is kept in the type for compatibility and is no longer
+ * shown (Overview was replaced by Inbox; use `usage.card` or `sidebar.page`).
+ */
 export interface PluginManifestCardSlot extends PluginManifestSlotMore {
   slot: 'overview.card' | 'usage.card'
   view: string
@@ -4779,6 +4836,7 @@ export interface SlotRunRequest {
   slot: SlotId
   /** The entry's `id` in the manifest. */
   id: string
+  /** The language of the app that asks, for this answer alone. */
   locale: PluginLocale
   /** For `menu.item`: the menu it was picked from. */
   in?: 'session' | 'project' | 'message' | 'composer'
@@ -4794,11 +4852,16 @@ export interface SlotRunRequest {
   artifact?: { id: string; title: string; type: ArtifactKind }
   /** For `browser.action`: always an http or https address, without a name or password in it. */
   page?: { url: string; title: string }
-  /** For a project's menu. */
+  /**
+   * For a project's menu; and from Kettu 0.1.109 for `composer.action` and the composer's menu in
+   * New session when a project is chosen and the plugin has `workspace.read` or
+   * `sessions.summary`. May be missing (when no project is chosen, in an open session, or without
+   * those permissions), so check before using it.
+   */
   project?: {
     projectKey: string
     projectName: string | null
-    /** With `projects.paths`. */
+    /** Only with `projects.paths`. */
     projectPath?: string
   }
   /** For an item or a result: the `id` the script gave it; left out for an item without one. */
@@ -4856,6 +4919,7 @@ export interface SlotItemRequest {
   slot: SlotId
   /** The entry's `id` in the manifest. */
   id: string
+  /** The language of the app that asks, for this answer alone. */
   locale: PluginLocale
   /** For `statusbar.item` and `board.status`, with `sessions.summary`: the session it shows in. */
   session?: SessionInfo
@@ -4866,6 +4930,7 @@ export interface SlotSearchRequest {
   id: string
   /** At most 500 characters. */
   query: string
+  /** The language of the app that asks, for this answer alone. */
   locale: PluginLocale
 }
 
@@ -4885,6 +4950,7 @@ export interface SlotSearchRow {
 export interface SlotExportRequest {
   /** The entry's `id` in the manifest. */
   id: string
+  /** The language of the app that asks, for this answer alone. */
   locale: PluginLocale
   of: 'conversation' | 'artifact'
   title: string

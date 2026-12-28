@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -32,9 +32,10 @@ async function createWorktreeAndBotRoleHarness(options?: {
   worktreeRemove?: WorktreeManager['remove']
   resolveLinkedWorktree?: WorktreeManager['resolveLinkedWorktree']
   botWorkContext?: (botId: string, sessionId: string) => Promise<string | null>
+  botWorkRulesContext?: (botId: string, sessionId: string) => Promise<string | null>
   roles?: Record<string, { ref: string; title: string; instructions: string }>
 }) {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-start-worktree-'))
+  const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kettu-start-worktree-')))
   tempDirs.push(dir)
   const repoDir = path.join(dir, 'repo')
   const scratchDir = path.join(dir, 'scratch-1')
@@ -171,6 +172,7 @@ async function createWorktreeAndBotRoleHarness(options?: {
     git: () => null,
     events: new Proxy({}, { get: () => () => {} }) as SessionEvents,
     ...(options?.botWorkContext ? { botWorkContext: options.botWorkContext } : {}),
+    ...(options?.botWorkRulesContext ? { botWorkRulesContext: options.botWorkRulesContext } : {}),
     settings: () => ({ startModes: {} }) as never,
   })
   managers.push(sessions)
@@ -494,6 +496,91 @@ describe('Non-Git Bot work sessions suppress worktree delivery context (#6622)',
     expect(h.sessions.worktreeState(remote.id)).toBe('active')
     expect(h.newSessionCalls[1]?.options?.systemPromptAppend).toContain(remoteContext)
   })
+
+  it('propagates explicit <kettu-bot-work-rules> to local and remote non-worktree Bot work sessions without leaking report_delivery (#11661)', async () => {
+    const explicitRules = [
+      '<kettu-bot-work-rules>',
+      'You are an execution work session running a task dispatched by Kettu Bot "Dev" (@dev).',
+      '',
+      '## Work rules (from ROLE.md)',
+      '## Coding Rules',
+      '- Keep files under 500 lines.',
+      '</kettu-bot-work-rules>',
+    ].join('\n')
+    const remoteWorktreeWithExplicitRules = [
+      '<kettu-bot-work>',
+      'You are an execution work session running a task dispatched by Kettu Bot "Dev" (@dev) in an isolated git worktree.',
+      'Once the checks pass for a code change, call report_delivery once.',
+      '',
+      '## Work rules (from ROLE.md)',
+      '## Coding Rules',
+      '- Keep files under 500 lines.',
+      '',
+      '## Delivery & check rules (apply only when changing code)',
+      '- Open a PR into dev.',
+      '</kettu-bot-work>',
+    ].join('\n')
+    const botWorkContext = vi.fn(async () => remoteWorktreeWithExplicitRules)
+    const botWorkRulesContext = vi.fn(async () => explicitRules)
+    const h = await createWorktreeAndBotRoleHarness({
+      worktreeCreateDefault: async () => null,
+      botWorkContext,
+      botWorkRulesContext,
+    })
+
+    const local = await h.sessions.createBotWorkSession({
+      projectPath: h.repoDir,
+      agentId: 'codex',
+      model: null,
+      prompt: 'Audit file lengths',
+      title: 'Local non-git audit',
+      level: 'read',
+      worktree: false,
+      bot: {
+        botId: 'bot-1',
+        role: 'work',
+        requestId: 'req-ro-rules',
+        sourceKind: 'main',
+      },
+    })
+    await vi.waitFor(() => expect(h.newSessionCalls).toHaveLength(1))
+    expect(local.worktree).toBe(false)
+    expect(botWorkContext).not.toHaveBeenCalled()
+    expect(botWorkRulesContext).toHaveBeenCalledWith('bot-1', local.sessionId)
+    const localAppend = h.newSessionCalls[0]?.options?.systemPromptAppend ?? ''
+    expect(localAppend).toContain('<kettu-bot-work-rules>')
+    expect(localAppend).toContain('Keep files under 500 lines.')
+    expect(localAppend).not.toContain('report_delivery')
+    expect(localAppend).not.toContain('<kettu-bot-work>')
+
+    const remote = await h.sessions.create(
+      {
+        agentId: 'codex',
+        projectPath: h.repoDir,
+        prompt: [{ type: 'text', text: 'Update plain script' }],
+        title: 'Remote non-git fallback',
+        scope: { level: 'commands', web: true },
+        permissionMode: 'full-access',
+        worktree: { base: 'HEAD' },
+        bot: {
+          botId: 'bot-1',
+          role: 'work',
+          requestId: 'req-remote-non-git-rules',
+          homeHostId: 'host-home',
+          sourceKind: 'main',
+        },
+        botContext: remoteWorktreeWithExplicitRules,
+      },
+      'remote-port',
+    )
+    await vi.waitFor(() => expect(h.newSessionCalls).toHaveLength(2))
+    expect(remote.worktree).toBeUndefined()
+    const remoteAppend = h.newSessionCalls[1]?.options?.systemPromptAppend ?? ''
+    expect(remoteAppend).toContain('<kettu-bot-work-rules>')
+    expect(remoteAppend).toContain('Keep files under 500 lines.')
+    expect(remoteAppend).not.toContain('report_delivery')
+    expect(remoteAppend).not.toContain('Open a PR into dev.')
+  })
 })
 
 describe('Worktree baseBranch forwarding, base normalization, and resilient discard (#7492)', () => {
@@ -650,6 +737,10 @@ describe('Worktree baseBranch forwarding, base normalization, and resilient disc
       },
     })
 
+    // A discard is refused while the first turn still runs.
+    const ended = (id: string) =>
+      vi.waitFor(() => expect(h.sessions.summary(id).status).toBe('ready'))
+
     // 1. Already gone on disk and branch -> marks removed and returns 'gone'.
     inspectMode = 'gone'
     const goneSess = await h.sessions.createBotWorkSession({
@@ -662,6 +753,7 @@ describe('Worktree baseBranch forwarding, base normalization, and resilient disc
       worktree: true,
       bot: { botId: 'bot-1', role: 'work', requestId: 'req-d1', sourceKind: 'main' },
     })
+    await ended(goneSess.sessionId)
     expect(await h.sessions.removeBotWorktree(goneSess.sessionId, 'discarded')).toBe('gone')
     expect(h.sessions.worktreeState(goneSess.sessionId)).toBe('removed')
 
@@ -677,6 +769,7 @@ describe('Worktree baseBranch forwarding, base normalization, and resilient disc
       worktree: true,
       bot: { botId: 'bot-1', role: 'work', requestId: 'req-d2', sourceKind: 'main' },
     })
+    await ended(movedSess.sessionId)
     expect(await h.sessions.removeBotWorktree(movedSess.sessionId, 'discarded')).toBe('gone')
     expect(h.sessions.worktreeState(movedSess.sessionId)).toBe('removed')
 
@@ -694,9 +787,81 @@ describe('Worktree baseBranch forwarding, base normalization, and resilient disc
       worktree: true,
       bot: { botId: 'bot-1', role: 'work', requestId: 'req-d3', sourceKind: 'main' },
     })
+    await ended(raceSess.sessionId)
     expect(await h.sessions.removeBotWorktree(raceSess.sessionId, 'discarded')).toBe('gone')
     expect(removeCount).toBe(1)
     expect(inspectCount).toBe(2)
     expect(h.sessions.worktreeState(raceSess.sessionId)).toBe('removed')
+  })
+
+  it('attaches sessions.create({ worktree: { path } }) to verified linked worktrees of the same project and rejects others', async () => {
+    const baseOid = 'b'.repeat(40)
+    let linkedPath = ''
+    let otherProjectWt = ''
+    const h = await createWorktreeAndBotRoleHarness({
+      resolveLinkedWorktree: async (target) => {
+        if (target === linkedPath) {
+          return {
+            kind: 'linked_worktree',
+            mainRepoPath: h.repoDir,
+            worktreePath: linkedPath,
+            requestedPath: linkedPath,
+            branch: 'fix/money',
+            headOid: baseOid,
+            base: 'main',
+            baseOid,
+            bareMain: false,
+          }
+        }
+        if (target === otherProjectWt) {
+          return {
+            kind: 'linked_worktree',
+            mainRepoPath: path.join(path.dirname(h.repoDir), 'other-repo'),
+            worktreePath: otherProjectWt,
+            requestedPath: otherProjectWt,
+            branch: 'fix/other',
+            headOid: baseOid,
+            base: 'main',
+            baseOid,
+            bareMain: false,
+          }
+        }
+        return { kind: 'not_linked_worktree' }
+      },
+    })
+
+    linkedPath = path.join(h.wtRoot, 'atlas-money')
+    otherProjectWt = path.join(h.wtRoot, 'other-wt')
+    const plainDir = path.join(h.wtRoot, 'not-a-wt')
+    await mkdir(linkedPath, { recursive: true })
+    await mkdir(otherProjectWt, { recursive: true })
+    await mkdir(plainDir, { recursive: true })
+
+    // Verified linked worktree owned by the project succeeds cleanly.
+    const created = await h.sessions.create({
+      agentId: 'codex',
+      projectPath: h.repoDir,
+      worktree: { path: linkedPath },
+    })
+    expect(created.worktree?.path).toBe(linkedPath)
+    expect(created.worktree?.branch).toBe('fix/money')
+
+    // Linked worktree belonging to another repository is rejected with invalid_params.
+    await expect(
+      h.sessions.create({
+        agentId: 'codex',
+        projectPath: h.repoDir,
+        worktree: { path: otherProjectWt },
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_params' })
+
+    // Plain folder that is not a linked worktree is rejected with not_found.
+    await expect(
+      h.sessions.create({
+        agentId: 'codex',
+        projectPath: h.repoDir,
+        worktree: { path: plainDir },
+      }),
+    ).rejects.toMatchObject({ code: 'not_found' })
   })
 })

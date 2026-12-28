@@ -4,8 +4,11 @@
 
 import { defaultAgentChoice, defaultAgentPatch } from './agent-availability'
 import { isFullAccessMode, isUnrestrictedSandboxMode, takesOptionalPermissionModes } from './agents'
+import { atLimitEntries } from './settings-catalog-at-limit'
+import { compactEntries } from './settings-catalog-compact'
+import { guardrailEntries } from './settings-catalog-guardrail'
+import { IN_APP_TOAST_DURATIONS } from './attention-toast'
 import { AUTOFIX_FAILURES_MAX, AUTOFIX_FAILURES_MIN } from './autofix'
-import { takesAutoCompact } from './auto-compact'
 import {
   CLOSE_BEHAVIORS,
   chooseCloseBehavior,
@@ -24,8 +27,10 @@ import {
 } from './notification-sounds'
 import type { Platform } from './platform'
 import type { PluginSetting } from './plugin-settings'
+import { modelLineEntries } from './settings-catalog-model-line'
 import { pluginSettingEntries } from './settings-catalog-plugins'
 import { remoteDesktopEntries } from './settings-catalog-remote-desktop'
+import { replyCardEntries } from './settings-catalog-reply-cards'
 import {
   hasCredentials,
   normalizeBrowserProxyCatalogValue,
@@ -47,6 +52,7 @@ import {
   isTrayIconColor,
   MAX_FONT_FAMILY_CHARS,
   MAX_SESSION_TITLE_CONSTRAINTS_CHARS,
+  normalizeCustomProxyUrl,
   normalizeTrayIconColor,
   type UserFontRole,
   NEW_SESSION_LISTS,
@@ -65,6 +71,7 @@ import {
   THOUGHT_EXPAND_MODES,
   TOKEN_UNITS,
   TRAY_ICON_STYLES,
+  TURN_USAGE_DISPLAYS,
   ZOOM_PERCENT_MAX,
   ZOOM_PERCENT_MIN,
   type AgentProxySettings,
@@ -74,9 +81,12 @@ import {
   type SettingsPatch,
   type DefaultAgentUnset,
 } from './settings'
+import type { SettingsPart } from './settings-places'
+import { onSystem, type SettingSystem } from './settings-systems'
 import { NO_WIDER_THAN_AUTO, type PluginAccess } from './settings-plugins'
 import {
   CUSTOMIZABLE_SHORTCUT_MAP,
+  DEFAULT_STOP_SESSION_SHORTCUT,
   resolveShortcut,
   type CustomizableShortcutId,
 } from './shortcuts'
@@ -84,97 +94,7 @@ import { STARTED_LIMIT_MAX, STARTED_LIMIT_MIN, type StartedLimitKey } from './st
 import type { AgentId, HarnessId } from './thread'
 import { WORKING_STEP_LIMITS, type WorkingStepLimit } from './workflow'
 
-/** The sections Settings lists, in its order: this client's, then a host's, then Updates & About. */
-export const SETTINGS_SECTIONS = [
-  'general',
-  'appearance',
-  'layout',
-  'conversation',
-  'notifications',
-  'shortcuts',
-  'browser',
-  'account',
-  'hosts',
-  'agents',
-  'roles',
-  'harnesses',
-  'providers',
-  'memory',
-  'workflows',
-  'devtools',
-  'artifacts',
-  'remote',
-  'ssh-servers',
-  'permissions',
-  'storage',
-  'advanced',
-  'updates',
-  'about',
-] as const
-export type SettingsSection = (typeof SETTINGS_SECTIONS)[number]
-
-/**
- * Sections Settings had before they were gathered into others, and the section each is part of
- * now. Links, catalog rows and saved places still name them, so they open that part of it.
- */
-export const SETTINGS_PARTS = {
-  bots: 'workflows',
-  usage: 'storage',
-  migration: 'storage',
-  devices: 'permissions',
-  sync: 'account',
-  sharing: 'artifacts',
-  archived: 'storage',
-  git: 'devtools',
-  terminal: 'devtools',
-  'computer-use': 'permissions',
-  'system-permissions': 'permissions',
-  'project-config': 'permissions',
-} as const satisfies Record<string, SettingsSection>
-
-export type SettingsPart = SettingsSection | keyof typeof SETTINGS_PARTS
-
-/** Parts that are a page of their own inside their section, opened from a row there. */
-const PART_PAGES: ReadonlySet<SettingsPart> = new Set(['sync', 'archived'])
-
-/** First row to focus when opening a former top-level section by its legacy alias. */
-const PART_DEFAULT_ROWS: Partial<Record<SettingsPart, string>> = {
-  bots: 'bots-manage',
-  usage: 'from-computer',
-  migration: 'migration-orca',
-}
-
-/** The default row to scroll to and flash when opening a folded section alias directly. */
-export function defaultRowOfPart(part: SettingsPart): string | null {
-  return PART_DEFAULT_ROWS[part] ?? null
-}
-
-export function isSettingsPart(value: string): value is SettingsPart {
-  return (
-    (SETTINGS_SECTIONS as readonly string[]).includes(value) || Object.hasOwn(SETTINGS_PARTS, value)
-  )
-}
-
-/** The section a part is in. */
-export function sectionOfPart(part: SettingsPart): SettingsSection {
-  return Object.hasOwn(SETTINGS_PARTS, part)
-    ? SETTINGS_PARTS[part as keyof typeof SETTINGS_PARTS]
-    : (part as SettingsSection)
-}
-
-/**
- * Where a part's page, or one of its items, is now: its section, and the item that section
- * knows it by, `part:item` for a part gathered into it, or the part for one that is a page there.
- */
-export function settingsPlace(
-  part: SettingsPart,
-  item: string | null,
-): { section: SettingsSection; item: string | null } {
-  const section = sectionOfPart(part)
-  if (section === part) return { section, item }
-  if (PART_PAGES.has(part)) return { section, item: part }
-  return { section, item: item === null ? null : `${part}:${item}` }
-}
+export * from './settings-places'
 
 /**
  * Where a row is: a section of Settings, or `marketplace` for a plugin's settings, which are on the
@@ -293,6 +213,8 @@ export interface CatalogEntry {
   target?(item: string | null): { item: string | null; row: string }
   /** The value lives in a plugin's own record or in MemoryService's settings, not in the settings file. */
   store?: 'plugin' | 'memory'
+  /** The only systems that have the row; `on` never asks for the system itself. */
+  systems?: readonly SettingSystem[]
   /** Whether the host has the row; always when absent. */
   on?(ctx: CatalogContext, item: string | null): boolean
   options?:
@@ -451,7 +373,6 @@ function toolbarButton(item: KettuToolbarItem | 'history'): CatalogEntry {
     access: 'change',
     kind: 'switch',
     options: ON_OFF,
-    ...(item === 'pin' ? { on: (ctx) => ctx.desktop && ctx.platform === 'darwin' } : {}),
     get: (file) => !file.appearance.toolbarHidden.includes(item),
     patch: (value, file) => {
       const others = file.appearance.toolbarHidden.filter((hidden) => hidden !== item)
@@ -669,17 +590,6 @@ const ENTRIES = {
     access: 'change',
     ...flag('general', 'sessionTitles', (file) => file.general.sessionTitles),
   },
-  'general.continue-after-limit': {
-    section: 'agents',
-    row: 'continue-after-limit',
-    group: 'agents.groups.limits',
-    name: 'general.continueAfterLimit.name',
-    description: 'general.continueAfterLimit.description',
-    keywords: 'general.continueAfterLimit.keywords',
-    part: 'host',
-    access: 'change',
-    ...flag('general', 'continueAfterLimit', (file) => file.general.continueAfterLimit),
-  },
   'general.prompt-suggestions': {
     section: 'conversation',
     row: 'prompt-suggestions',
@@ -726,6 +636,7 @@ const ENTRIES = {
     part: 'host',
     kind: 'info',
   },
+  ...guardrailEntries,
   'general.localize-upstream-titles': {
     section: 'conversation',
     row: 'localize-upstream-titles',
@@ -786,7 +697,7 @@ const ENTRIES = {
     keywords: 'general.background.keywords',
     part: 'desktop',
     access: 'change',
-    on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
+    systems: ['darwin'],
     ...flag('general', 'background', (file) => file.general.background),
   },
   'general.close-window': {
@@ -798,7 +709,7 @@ const ENTRIES = {
     keywords: 'general.closeWindow.keywords',
     part: 'desktop',
     access: 'change',
-    on: (ctx) => ctx.desktop && ctx.platform !== 'darwin',
+    systems: ['win32', 'linux'],
     kind: 'choice',
     options: (ctx) =>
       choices(CLOSE_BEHAVIORS, (value) =>
@@ -901,6 +812,8 @@ const ENTRIES = {
     access: 'change',
     ...flag('thread', 'webLinkPreviews', (file) => file.thread.webLinkPreviews),
   },
+  ...replyCardEntries,
+  ...modelLineEntries,
   'general.open-at-login': {
     section: 'general',
     row: 'open-at-login',
@@ -1052,21 +965,10 @@ const ENTRIES = {
     access: 'change',
     ...flag('thread', 'promptCacheExpiryNotice', (file) => file.thread.promptCacheExpiryNotice),
   },
-  'conversation.auto-switch-account-on-limit': {
-    section: 'agents',
-    row: 'auto-switch-account-on-limit',
-    group: 'agents.groups.limits',
-    name: 'conversation.autoSwitchAccountOnLimit.name',
-    description: 'conversation.autoSwitchAccountOnLimit.description',
-    keywords: 'conversation.autoSwitchAccountOnLimit.keywords',
-    part: 'host',
-    access: 'change',
-    ...flag('general', 'autoSwitchAccountOnLimit', (file) => file.general.autoSwitchAccountOnLimit),
-  },
   'conversation.auto-archive-finished-bot-work': {
-    section: 'workflows',
+    section: 'bots',
     row: 'auto-archive-finished-bot-work',
-    group: 'agents.bots.group',
+    group: 'bots.groups.work',
     name: 'conversation.autoArchiveFinishedBotWork.name',
     description: 'conversation.autoArchiveFinishedBotWork.description',
     keywords: 'conversation.autoArchiveFinishedBotWork.keywords',
@@ -1170,7 +1072,7 @@ const ENTRIES = {
     keywords: 'appearance.appIcon.syncBundleKeywords',
     part: 'desktop',
     access: 'change',
-    on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
+    systems: ['darwin'],
     ...flag('appearance', 'macSyncAppBundleIcon', (file) => file.appearance.macSyncAppBundleIcon),
   },
   'appearance.tray-icon-style': {
@@ -1519,10 +1421,21 @@ const ENTRIES = {
     part: 'desktop',
     kind: 'list',
   },
+  'appearance.power-saving': {
+    section: 'appearance',
+    row: 'power-saving',
+    group: 'appearance.groups.motion',
+    name: 'appearance.powerSaving.name',
+    description: 'appearance.powerSaving.description',
+    keywords: 'appearance.powerSaving.keywords',
+    part: 'desktop',
+    access: 'change',
+    ...flag('appearance', 'powerSaving', (file) => file.appearance.powerSaving),
+  },
   'appearance.reduce-motion': {
     section: 'appearance',
     row: 'reduce-motion',
-    group: 'appearance.groups.theme',
+    group: 'appearance.groups.motion',
     name: 'appearance.reduceMotion.name',
     description: {
       mac: 'appearance.reduceMotion.description',
@@ -1541,13 +1454,24 @@ const ENTRIES = {
   'appearance.background-motion': {
     section: 'appearance',
     row: 'background-motion',
-    group: 'appearance.groups.theme',
+    group: 'appearance.groups.motion',
     name: 'appearance.backgroundMotion.name',
     description: 'appearance.backgroundMotion.description',
     keywords: 'appearance.backgroundMotion.keywords',
     part: 'desktop',
     access: 'change',
     ...flag('appearance', 'backgroundMotion', (file) => file.appearance.backgroundMotion),
+  },
+  'appearance.new-session-glow': {
+    section: 'appearance',
+    row: 'new-session-glow',
+    group: 'appearance.groups.motion',
+    name: 'appearance.newSessionGlow.name',
+    description: 'appearance.newSessionGlow.description',
+    keywords: 'appearance.newSessionGlow.keywords',
+    part: 'desktop',
+    access: 'change',
+    ...flag('appearance', 'newSessionGlow', (file) => file.appearance.newSessionGlow),
   },
   'appearance.trust-in-kettu-look': {
     section: 'appearance',
@@ -1579,7 +1503,7 @@ const ENTRIES = {
     keywords: 'notifications.island.keywords',
     part: 'desktop',
     access: 'change',
-    on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
+    systems: ['darwin'],
     ...flag('notifications', 'island', (file) => file.notifications.island),
   },
   'notifications.permission': {
@@ -1623,6 +1547,17 @@ const ENTRIES = {
     part: 'desktop',
     access: 'change',
     ...flag('notifications', 'error', (file) => file.notifications.error),
+  },
+  'notifications.sub-sessions': {
+    section: 'notifications',
+    row: 'sub-sessions',
+    group: 'notifications.groups.when',
+    name: 'notifications.subSessions.name',
+    description: 'notifications.subSessions.description',
+    keywords: 'notifications.subSessions.keywords',
+    part: 'host',
+    access: 'change',
+    ...flag('notifications', 'subSessions', (file) => file.notifications.subSessions),
   },
   'notifications.bot-work': {
     section: 'notifications',
@@ -1671,6 +1606,25 @@ const ENTRIES = {
     on: (ctx) => ctx.desktop,
     ...flag('notifications', 'plugins', (file) => file.notifications.plugins),
   },
+  'notifications.toast-duration': {
+    section: 'notifications',
+    row: 'toast-duration',
+    group: 'notifications.groups.how',
+    name: 'notifications.toastDuration.name',
+    description: 'notifications.toastDuration.description',
+    keywords: 'notifications.toastDuration.keywords',
+    part: 'desktop',
+    access: 'change',
+    ...pick(
+      'notifications',
+      'toastDuration',
+      (file) => file.notifications.toastDuration,
+      IN_APP_TOAST_DURATIONS.map((value) => ({
+        value,
+        label: { key: `notifications.toastDuration.${value}` },
+      })),
+    ),
+  },
   'notifications.sound': {
     section: 'notifications',
     row: 'sound',
@@ -1715,7 +1669,7 @@ const ENTRIES = {
     keywords: 'notifications.badge.keywords',
     part: 'desktop',
     access: 'change',
-    on: (ctx) => ctx.desktop && ctx.platform !== 'linux',
+    systems: ['darwin', 'win32'], // Linux desktops differ in how they show a count.
     ...flag('notifications', 'badge', (file) => file.notifications.badge),
   },
   'notifications.plugin-kinds': {
@@ -1749,16 +1703,6 @@ const ENTRIES = {
     name: 'account.name',
     description: 'account.description',
     keywords: 'account.keywords',
-    part: 'desktop',
-    kind: 'info',
-    on: (ctx) => ctx.desktop && ctx.cloud,
-  },
-  'account.plan': {
-    section: 'account',
-    row: 'plan',
-    name: 'account.plan.name',
-    description: 'account.plan.description',
-    keywords: 'account.plan.keywords',
     part: 'desktop',
     kind: 'info',
     on: (ctx) => ctx.desktop && ctx.cloud,
@@ -2302,6 +2246,17 @@ const ENTRIES = {
     warning: 'browser.externalSafety.isolateTabs.warning',
     ...flag('browser', 'isolateTabs', (file) => file.browser.isolateTabs),
   },
+  'browser.auto-close-tabs': {
+    section: 'browser',
+    row: 'auto-close-tabs',
+    group: 'browser.groups.externalSafety',
+    name: 'browser.externalSafety.autoCloseTabs.name',
+    description: 'browser.externalSafety.autoCloseTabs.description',
+    keywords: 'browser.externalSafety.autoCloseTabs.keywords',
+    part: 'desktop',
+    access: 'change',
+    ...flag('browser', 'autoCloseTabs', (file) => file.browser.autoCloseTabs),
+  },
   'browser.idle-detach': {
     section: 'browser',
     row: 'idle-detach',
@@ -2357,7 +2312,7 @@ const ENTRIES = {
         browser: {
           proxy: {
             mode: 'custom',
-            url: normalized,
+            url: normalizeCustomProxyUrl(normalized),
             noProxy,
           },
         },
@@ -2522,7 +2477,7 @@ const ENTRIES = {
     keywords: 'computer.enabled.keywords',
     part: 'desktop',
     kind: 'action',
-    on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
+    systems: ['darwin'],
   },
   'computer-use.screen-recording': {
     section: 'computer-use',
@@ -2533,7 +2488,7 @@ const ENTRIES = {
     keywords: 'computer.enabled.keywords',
     part: 'desktop',
     kind: 'action',
-    on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
+    systems: ['darwin'],
   },
   'computer-use.windows': {
     section: 'computer-use',
@@ -2543,7 +2498,7 @@ const ENTRIES = {
     description: 'computer.windows.description',
     part: 'desktop',
     kind: 'info',
-    on: (ctx) => ctx.desktop && ctx.platform === 'win32',
+    systems: ['win32'],
   },
   'computer-use.desktop': {
     section: 'computer-use',
@@ -2552,7 +2507,7 @@ const ENTRIES = {
     name: 'computer.desktop.name',
     part: 'desktop',
     kind: 'info',
-    on: (ctx) => ctx.desktop && ctx.platform === 'linux',
+    systems: ['linux'],
   },
   'system-permissions.full-disk-access': {
     section: 'system-permissions',
@@ -2563,7 +2518,7 @@ const ENTRIES = {
     keywords: 'systemPermissions.fullDiskAccess.keywords',
     part: 'desktop',
     kind: 'action',
-    on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
+    systems: ['darwin'],
   },
   'system-permissions.accessibility': {
     section: 'system-permissions',
@@ -2574,7 +2529,7 @@ const ENTRIES = {
     keywords: 'computer.enabled.keywords',
     part: 'desktop',
     kind: 'action',
-    on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
+    systems: ['darwin'],
   },
   'system-permissions.screen-recording': {
     section: 'system-permissions',
@@ -2585,7 +2540,7 @@ const ENTRIES = {
     keywords: 'computer.enabled.keywords',
     part: 'desktop',
     kind: 'action',
-    on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
+    systems: ['darwin'],
   },
   'computer-use.allowed-apps': {
     section: 'permissions',
@@ -2597,6 +2552,17 @@ const ENTRIES = {
     part: 'desktop',
     kind: 'list',
     get: (file) => file.computerUse.allowedApps.length,
+  },
+  'computer-use.blocked-apps': {
+    section: 'permissions',
+    row: 'blocked-apps',
+    group: 'computer.groups.blockedApps',
+    name: 'computer.groups.blockedApps',
+    description: 'computer.blockedApps.description',
+    keywords: 'computer.blockedApps.keywords',
+    part: 'desktop',
+    kind: 'list',
+    get: (file) => file.computerUse.blockedApps.length,
   },
 
   // ---- Project config
@@ -2738,6 +2704,7 @@ const ENTRIES = {
     get: (file, item) => file.startModes[item as AgentId] ?? null,
     patch: (value, _, item) => ({ startModes: { [item as AgentId]: value as string | null } }),
   },
+  ...atLimitEntries,
   'agents.proxy': {
     section: 'agents',
     row: 'proxy',
@@ -2783,7 +2750,7 @@ const ENTRIES = {
       const noProxy = existing?.mode === 'custom' ? existing.noProxy : ''
       const next: AgentProxySettings = {
         mode: 'custom',
-        url: normalized,
+        url: normalizeCustomProxyUrl(normalized),
         noProxy,
       }
       return { agentProxies: { [agentId]: next } }
@@ -2826,16 +2793,7 @@ const ENTRIES = {
     item: 'agent',
     on: isAgent,
   },
-  'agents.auto-compact': {
-    section: 'agents',
-    row: 'auto-compact',
-    name: 'agents.autoCompact.name',
-    description: 'agents.autoCompact.catalog',
-    part: 'host',
-    kind: 'info',
-    item: 'agent',
-    on: (ctx, item) => ctx.agents.some((a) => a.id === item && takesAutoCompact(a.id)),
-  },
+  ...compactEntries,
   'agents.prompt-cache': {
     section: 'agents',
     row: 'prompt-cache',
@@ -2884,22 +2842,6 @@ const ENTRIES = {
       (file) => file.idleSessions.release,
       choices(IDLE_RELEASE_MODES, (mode) => `agents.idle.release.${mode}`),
     ),
-  },
-  'agents.idle-compact': {
-    section: 'agents',
-    row: 'idle-compact',
-    group: 'agents.idle.group',
-    name: 'agents.idle.compact.name',
-    description: 'agents.idle.compact.description',
-    keywords: 'agents.idle.compact.keywords',
-    part: 'host',
-    access: 'ask',
-    plugins: 'open',
-    warning: 'agentSettings.warning.idleCompact',
-    kind: 'switch',
-    options: ON_OFF,
-    get: (file) => file.idleSessions.compact === true,
-    patch: (value) => ({ idleSessions: { compact: value === true } }),
   },
   'agents.idle-fallback': {
     section: 'agents',
@@ -3010,9 +2952,8 @@ const ENTRIES = {
     on: isAgent,
   },
   'agents.bots-manage': {
-    section: 'workflows',
+    section: 'bots',
     row: 'bots-manage',
-    group: 'agents.bots.group',
     name: 'agents.bots.manage.name',
     description: 'agents.bots.manage.description',
     keywords: 'agents.bots.keywords',
@@ -3020,9 +2961,9 @@ const ENTRIES = {
     kind: 'list',
   },
   'agents.bots-max-concurrent': {
-    section: 'workflows',
+    section: 'bots',
     row: 'bots-max-concurrent',
-    group: 'agents.bots.group',
+    group: 'bots.groups.work',
     name: 'agents.bots.maxConcurrent.name',
     description: 'agents.bots.maxConcurrent.description',
     keywords: 'agents.bots.keywords',
@@ -3036,9 +2977,9 @@ const ENTRIES = {
     patch: (value) => ({ bots: { maxConcurrent: value === null ? null : Number(value) } }),
   },
   'agents.bots-allow-handoff': {
-    section: 'workflows',
+    section: 'bots',
     row: 'bots-allow-handoff',
-    group: 'agents.bots.group',
+    group: 'bots.groups.work',
     name: 'agents.bots.allowHandoff.name',
     description: 'agents.bots.allowHandoff.description',
     keywords: 'agents.bots.keywords',
@@ -3299,6 +3240,22 @@ const ENTRIES = {
       choices(TOKEN_UNITS, (unit) => `usage:settings.tokenUnit.${unit}`),
     ),
   },
+  'usage.turn-display': {
+    section: 'storage',
+    row: 'turn-display',
+    group: 'storage.groups.usage',
+    name: 'usage:settings.turnDisplay.name',
+    description: 'usage:settings.turnDisplay.description',
+    keywords: 'usage:settings.turnDisplay.keywords',
+    part: 'desktop',
+    access: 'change',
+    ...pick(
+      'usage',
+      'turnDisplay',
+      (file) => file.usage.turnDisplay,
+      choices(TURN_USAGE_DISPLAYS, (mode) => `usage:settings.turnDisplay.${mode}`),
+    ),
+  },
   'usage.clear-record': {
     section: 'storage',
     row: 'clear-record',
@@ -3365,6 +3322,16 @@ const ENTRIES = {
     part: 'host',
     kind: 'path',
     get: (file) => file.git.worktreeRoot,
+  },
+  'git.bots-on-current-branch': {
+    section: 'git',
+    row: 'bots-on-current-branch',
+    group: 'git.groups.worktrees',
+    name: 'git.botsOnCurrentBranch.name',
+    description: 'git.botsOnCurrentBranch.description',
+    keywords: 'git.botsOnCurrentBranch.keywords',
+    part: 'host',
+    kind: 'info',
   },
   'git.autofix-max-failures': {
     section: 'git',
@@ -3606,7 +3573,7 @@ const ENTRIES = {
     keywords: 'terminal.ctrlCopyPaste.keywords',
     part: 'desktop',
     access: 'change',
-    on: (ctx) => ctx.desktop && ctx.platform !== 'darwin',
+    systems: ['win32', 'linux'],
     ...flag('terminal', 'ctrlCopyPaste', (file) => file.terminal.ctrlCopyPaste),
   },
 
@@ -3926,7 +3893,8 @@ const ENTRIES = {
     kind: 'text',
     chars: 2048,
     // A proxy with a password is set on the page, so none goes through an agent or its thread.
-    check: (value) => value === '' || !hasCredentials(value),
+    check: (value) =>
+      value === '' || (!hasCredentials(value) && checkCustomProxyUrl(value) === null),
     get: (file) => (file.proxy.mode === 'custom' ? redactProxyCredentials(file.proxy.url) : ''),
     patch: (value, file) => {
       const url = typeof value === 'string' ? value.trim() : ''
@@ -3936,7 +3904,7 @@ const ENTRIES = {
       return {
         proxy: {
           mode: 'custom',
-          url,
+          url: normalizeCustomProxyUrl(url),
           noProxy,
           ...(applyToBrowser ? { applyToBrowser: true } : {}),
         },
@@ -4001,6 +3969,16 @@ const ENTRIES = {
     name: 'advanced.debugMode.name',
     description: 'advanced.debugMode.description',
     keywords: 'advanced.debugMode.keywords',
+    part: 'desktop',
+    kind: 'action',
+  },
+  'advanced.restart': {
+    section: 'advanced',
+    row: 'restart',
+    group: 'advanced.groups.data',
+    name: 'advanced.restart.name',
+    description: 'advanced.restart.description',
+    keywords: 'advanced.restart.keywords',
     part: 'desktop',
     kind: 'action',
   },
@@ -4261,7 +4239,7 @@ const ENTRIES = {
     keywords: 'shortcuts.items.captureArea.keywords',
     part: 'desktop',
     kind: 'info',
-    on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
+    systems: ['darwin'],
     get: (file) => file.shortcuts?.captureArea || null,
   },
   'shortcuts.captureAreaGlobal': {
@@ -4274,8 +4252,19 @@ const ENTRIES = {
     part: 'desktop',
     kind: 'switch',
     access: 'read',
-    on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
+    systems: ['darwin'],
     get: (file) => file.shortcuts?.captureAreaGlobal ?? false,
+  },
+  'shortcuts.stopSession': {
+    section: 'shortcuts',
+    row: 'shortcut-stopSession',
+    group: 'shortcuts.groups.sessions',
+    name: 'shortcuts.items.stopSession.name',
+    description: 'shortcuts.items.stopSession.description',
+    keywords: 'shortcuts.items.stopSession.keywords',
+    part: 'desktop',
+    kind: 'info',
+    get: (file) => file.shortcuts?.stopSession ?? DEFAULT_STOP_SESSION_SHORTCUT,
   },
   'shortcuts.newSession': customShortcut('newSession'),
   'shortcuts.newSessionNoProject': customShortcut('newSessionNoProject'),
@@ -4293,6 +4282,10 @@ const ENTRIES = {
   'shortcuts.focusComposer': customShortcut('focusComposer'),
   'shortcuts.sideChat': customShortcut('sideChat'),
   'shortcuts.toggleTerminal': customShortcut('toggleTerminal'),
+  'shortcuts.gitCommit': customShortcut('gitCommit'),
+  'shortcuts.gitCommitAndPush': customShortcut('gitCommitAndPush'),
+  'shortcuts.gitNextChange': customShortcut('gitNextChange'),
+  'shortcuts.gitPreviousChange': customShortcut('gitPreviousChange'),
 } as const satisfies Record<string, CatalogEntry>
 
 export type SettingId = keyof typeof ENTRIES
@@ -4401,6 +4394,7 @@ export function parseToolId(value: string): { id: SettingId; item: string | null
 /** Whether the host has the row: its part applies there, and it is on for its system and item. */
 export function present(entry: CatalogEntry, ctx: CatalogContext, item: string | null): boolean {
   if (entry.part === 'desktop' && !ctx.desktop) return false
+  if (!onSystem(entry, ctx.platform)) return false
   return entry.on?.(ctx, item) ?? true
 }
 

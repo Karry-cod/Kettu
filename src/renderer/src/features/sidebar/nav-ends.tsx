@@ -1,11 +1,12 @@
-import { useEffect } from 'react'
+import { useEffect, type ReactNode } from 'react'
 import { Alert02Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { SidebarMarketplaceSignal } from '@shared/marketplace-updates'
 import type { PluginBadge } from '@shared/plugin-slots'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
+import { useHasSessionDraft } from '@renderer/features/session/composer/drafts'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
-import { formatBadgeCount } from '@renderer/features/overview/inbox-model'
+import { formatHomeBadgeCount } from '@shared/home-inbox'
 import { strongestSignal } from '@renderer/features/routines/model'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { Glyph } from '@renderer/features/shell/glyph'
@@ -25,22 +26,43 @@ import { costText } from './usage-row'
 
 // What the sidebar menu's rows end with: New session's shortcut, and the Routines and Usage marks.
 
+/** Draws what depends on a draft, so the draft's first character renders that and not the shell. */
+export function DraftHeld({
+  draftKey,
+  children,
+}: {
+  draftKey: string
+  children: (drafted: boolean) => ReactNode
+}): ReactNode {
+  return children(useHasSessionDraft(draftKey))
+}
+
 /**
- * Home nav row end: solid attention pill counting ONLY blocking requests (`Needs you`) across
- * all connected hosts; the collapsed rail swaps the pill for an orange dot.
+ * Inbox nav row end: orange count pill for unfinished hand-offs, else quiet 7px blue dot when
+ * unread messages exist; nothing when all caught up.
  */
-export function OverviewBadge({ waiting }: { waiting: number }) {
+export function OverviewBadge({ waiting, unread = 0 }: { waiting: number; unread?: number }) {
   const { t } = useTranslation('overview')
-  if (waiting <= 0) return null
-  const label = t('badge.waiting', { count: waiting })
-  return (
-    <>
-      <span className="kettu-overview-badge__pill" title={label}>
-        {formatBadgeCount(waiting)}
+  if (waiting > 0) {
+    const label = t('badge.waiting', { count: waiting })
+    return (
+      <>
+        <span className="kettu-overview-badge__pill" title={label}>
+          {formatHomeBadgeCount(waiting)}
+        </span>
+        <span aria-hidden className="kettu-overview-badge__dot" />
+      </>
+    )
+  }
+  if (unread > 0) {
+    const label = t('badge.unread', { count: unread })
+    return (
+      <span className="kettu-market-signal__slot" title={label} aria-label={label}>
+        <span aria-hidden className="kettu-market-signal__dot" />
       </span>
-      <span aria-hidden className="kettu-overview-badge__dot" />
-    </>
-  )
+    )
+  }
+  return null
 }
 
 /** What a plugin's script put on its page: a number, or a dot for something new without one. */
@@ -74,7 +96,7 @@ export function MarketplaceSignalMark({ signal }: { signal: SidebarMarketplaceSi
     return (
       <>
         <span className="kettu-overview-badge__pill" title={label} aria-label={label}>
-          {formatBadgeCount(signal.count)}
+          {formatHomeBadgeCount(signal.count)}
         </span>
         <span aria-hidden className="kettu-overview-badge__dot" />
       </>
@@ -113,7 +135,7 @@ export function SidebarRunningPill({
         data-running-count={count}
       >
         <span aria-hidden className="kettu-nav-running__dot" />
-        <span className="kettu-nav-running__count">{formatBadgeCount(count)}</span>
+        <span className="kettu-nav-running__count">{formatHomeBadgeCount(count)}</span>
       </span>
       {railDot && <span aria-hidden className="kettu-nav-running__rail-dot" />}
     </>
@@ -140,7 +162,7 @@ export function RoutineSignalMark({
           aria-hidden
           className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-attention px-1 text-[calc(11px*var(--ui-scale))] leading-none font-semibold text-attention-foreground tabular"
         >
-          {formatBadgeCount(signal.count)}
+          {formatHomeBadgeCount(signal.count)}
         </span>
       </span>
     )
@@ -170,6 +192,9 @@ export function RoutineSignalMark({
   )
 }
 
+const RD_NAV_SIGNAL =
+  'k-rd-nav-signal ml-auto inline-flex shrink-0 items-center gap-1.5 text-[calc(12px*var(--ui-scale))] font-normal text-tertiary tabular-nums'
+
 /** Remote Desktop nav row end: agent nine-dot matrix > live green dot > paused hollow ring. */
 export function RemoteDesktopSignalMark({
   liveCount,
@@ -185,7 +210,7 @@ export function RemoteDesktopSignalMark({
   if (agentCount > 0) {
     const label = t('hub.nav.agentActive', { count: agentCount })
     return (
-      <span className="k-rd-nav-signal" title={label} aria-label={label}>
+      <span className={RD_NAV_SIGNAL} title={label} aria-label={label}>
         <TurnDots phase="working" />
         <span>{Math.max(total, agentCount)}</span>
       </span>
@@ -194,7 +219,7 @@ export function RemoteDesktopSignalMark({
   if (liveCount > 0) {
     const label = t('hub.nav.liveCount', { count: liveCount })
     return (
-      <span className="k-rd-nav-signal" title={label} aria-label={label}>
+      <span className={RD_NAV_SIGNAL} title={label} aria-label={label}>
         <span aria-hidden className="size-1.5 rounded-full bg-success" />
         <span>{total}</span>
       </span>
@@ -203,7 +228,7 @@ export function RemoteDesktopSignalMark({
   if (pausedCount > 0) {
     const label = t('hub.nav.pausedCount', { count: pausedCount })
     return (
-      <span className="k-rd-nav-signal" title={label} aria-label={label}>
+      <span className={RD_NAV_SIGNAL} title={label} aria-label={label}>
         <span aria-hidden className="size-1.5 rounded-full ring-[1.5px] ring-success" />
         <span>{pausedCount}</span>
       </span>
@@ -216,10 +241,12 @@ const ROW_END =
   'ml-auto shrink-0 text-[calc(12px*var(--ui-scale))] font-normal text-(--faint) tabular-nums'
 
 /** A row's shortcut, a hint for the eye; the shortcut sheet lists it for everyone. */
-export function NavShortcut({ keys }: { keys: string }) {
+export function NavShortcut({ keys, formatted }: { keys?: string; formatted?: string }) {
+  const text = formatted ?? (keys ? formatShortcut(keys) : '')
+  if (!text) return null
   return (
     <kbd aria-hidden className={cn('kettu-nav-shortcut font-sans phone:hidden', ROW_END)}>
-      {formatShortcut(keys)}
+      {text}
     </kbd>
   )
 }

@@ -1,6 +1,5 @@
-import { useRef, useState, type ReactNode } from 'react'
-import { Menu as MenuPrimitive } from '@base-ui/react/menu'
-import { ArrowDown01Icon, SlidersHorizontalIcon, Tick02Icon } from '@hugeicons/core-free-icons'
+import { Fragment, useRef, useState, type ReactNode } from 'react'
+import { ArrowDown01Icon, SlidersHorizontalIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import {
   DropdownMenu,
@@ -9,6 +8,7 @@ import {
   DropdownMenuLabel,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
+  DropdownMenuSeparator,
   DropdownMenuSub,
   DropdownMenuSubContent,
   DropdownMenuSubTrigger,
@@ -17,7 +17,7 @@ import {
 import { cn } from '@renderer/lib/utils'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { splitName, type SelectOption } from './levels'
-import { CheckColumn, DESCRIBED_ROW, ItemText } from './menu-parts'
+import { DESCRIBED_ROW, ItemText } from './menu-parts'
 import { shownChoice } from './model-list'
 import { MODE_GLYPH } from './modes'
 import { useOptionFold } from './option-fold'
@@ -142,7 +142,7 @@ function FoldedOption({ option, onSelect, scopeKey, alone }: OptionProps & { alo
   )
 }
 
-/** An option's name over its choices, the one in use checked. */
+/** An option's name over its choices, the one in use checked; groups choices when labeled. */
 function OptionChoices({
   option,
   value,
@@ -153,21 +153,73 @@ function OptionChoices({
   onPick: (value: string) => void
 }) {
   const names = useOptionNames()
-  return (
-    <DropdownMenuGroup>
-      <DropdownMenuLabel>{names.option(option)}</DropdownMenuLabel>
-      <DropdownMenuRadioGroup value={value} onValueChange={(v) => onPick(String(v))}>
-        {option.choices.map((choice) => (
-          <CheckRow key={choice.value} value={choice.value} described={!!choice.description}>
-            <ItemText
-              name={<ChoiceName name={names.choice(choice.name)} className="font-normal" />}
-              description={choice.description}
-            />
-          </CheckRow>
-        ))}
-      </DropdownMenuRadioGroup>
-    </DropdownMenuGroup>
+  const locked = option.locked === true
+  const groups = groupOptionChoices(option.choices)
+  const handlePick = (next: unknown): void => {
+    if (locked) return
+    onPick(String(next))
+  }
+  const renderChoice = (choice: SelectOption['choices'][number]) => (
+    <CheckRow
+      key={choice.value}
+      value={choice.value}
+      described={!!choice.description}
+      disabled={locked}
+    >
+      <ItemText
+        name={<ChoiceName name={names.choice(choice.name)} className="font-normal" />}
+        description={choice.description}
+      />
+    </CheckRow>
   )
+  return (
+    <>
+      {groups.length > 0 ? (
+        <DropdownMenuRadioGroup value={value} onValueChange={handlePick}>
+          {groups.map((section, index) => (
+            <Fragment key={section.label || `group-${index}`}>
+              {index > 0 && <DropdownMenuSeparator />}
+              <DropdownMenuGroup>
+                <DropdownMenuLabel>
+                  {groups.length === 1 && section.label
+                    ? `${names.option(option)} · ${section.label}`
+                    : section.label || names.option(option)}
+                </DropdownMenuLabel>
+                {section.choices.map(renderChoice)}
+              </DropdownMenuGroup>
+            </Fragment>
+          ))}
+        </DropdownMenuRadioGroup>
+      ) : (
+        <DropdownMenuGroup>
+          <DropdownMenuLabel>{names.option(option)}</DropdownMenuLabel>
+          <DropdownMenuRadioGroup value={value} onValueChange={handlePick}>
+            {option.choices.map(renderChoice)}
+          </DropdownMenuRadioGroup>
+        </DropdownMenuGroup>
+      )}
+      {locked && option.lockedReason && (
+        <>
+          <DropdownMenuSeparator />
+          <p className="px-2 py-1.5 text-small leading-snug text-tertiary">{option.lockedReason}</p>
+        </>
+      )}
+    </>
+  )
+}
+
+function groupOptionChoices(
+  choices: SelectOption['choices'],
+): { label: string; choices: SelectOption['choices'] }[] {
+  if (!choices.some((choice) => Boolean(choice.group?.trim()))) return []
+  const byGroup = new Map<string, SelectOption['choices']>()
+  for (const choice of choices) {
+    const label = choice.group?.trim() ?? ''
+    const list = byGroup.get(label)
+    if (list) list.push(choice)
+    else byGroup.set(label, [choice])
+  }
+  return [...byGroup.entries()].map(([label, grouped]) => ({ label, choices: grouped }))
 }
 
 /**
@@ -186,6 +238,8 @@ function OptionMenu({
   const [open, setOpen] = useState(false)
   const shown = names.choice(choiceName(option, value))
   const optionTitle = t('controls.optionValue', { name: names.option(option), value: shown })
+  const buttonTitle =
+    option.locked && option.lockedReason ? `${optionTitle} — ${option.lockedReason}` : optionTitle
   return (
     <DropdownMenu open={open} onOpenChange={setOpen}>
       <DropdownMenuTrigger
@@ -193,7 +247,7 @@ function OptionMenu({
           <button
             type="button"
             aria-label={optionTitle}
-            title={optionTitle}
+            title={buttonTitle}
             className="ui-ccc__approval kettu-option"
           />
         }
@@ -214,46 +268,32 @@ function OptionMenu({
   )
 }
 
-/** A choice with its check in a column that leads the row. */
+/** A choice with its trailing check at the row's end. */
 function CheckRow({
   value,
   described = false,
+  disabled = false,
   children,
 }: {
   value: string
   described?: boolean
+  disabled?: boolean
   children: ReactNode
 }) {
   return (
     <DropdownMenuRadioItem
       value={value}
-      closeOnClick
-      className={cn(
-        'pr-2 *:data-[slot=dropdown-menu-radio-item-indicator]:hidden',
-        described && DESCRIBED_ROW,
-      )}
+      disabled={disabled}
+      closeOnClick={!disabled}
+      className={cn(described && DESCRIBED_ROW)}
     >
-      <CheckColumn>
-        <MenuPrimitive.RadioItemIndicator className="flex">
-          <Glyph icon={Tick02Icon} size={14} />
-        </MenuPrimitive.RadioItemIndicator>
-      </CheckColumn>
       {children}
     </DropdownMenuRadioItem>
   )
 }
 
-export function ChoiceName({
-  name,
-  prefix: givenPrefix,
-  className,
-}: {
-  name: string
-  /** Optional provider prefix already split from `name` by `splitChoiceName`. */
-  prefix?: string
-  className?: string
-}) {
-  const [prefix, rest] = givenPrefix !== undefined ? [givenPrefix, name] : splitName(name)
+export function ChoiceName({ name, className }: { name: string; className?: string }) {
+  const [prefix, rest] = splitName(name)
   return (
     <span className={cn('block min-w-0 truncate font-medium', className)}>
       {prefix && <span className="text-muted-foreground">{prefix}</span>}

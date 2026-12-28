@@ -5,7 +5,6 @@ import type { AgentOptions } from '@shared/agent-host'
 import { decodeProviderModelChoice, providerEffortOptionId } from '@shared/agent-providers'
 import { harnessOf } from '@shared/agents'
 import { modelHasNoLevels } from '@shared/effort'
-import type { ModelProvider } from '@shared/providers'
 import { findSpeedOption, modelHasNoSpeeds } from '@shared/speed-option'
 import {
   canRunWorkflowSteps,
@@ -29,14 +28,9 @@ import {
   stepSpeedFromConfig,
   stepSpeedFromValues,
 } from '@shared/workflow-fast'
-import {
-  resolveProviderChoiceEffortLabel,
-  resolveProviderChoiceLabel,
-  startConfig,
-} from '@renderer/features/session/new-session/start-options'
+import { startConfig } from '@renderer/features/session/new-session/start-options'
 import { i18n } from '@renderer/lib/i18n'
 import type { OptionValues } from '@renderer/stores/agent-options'
-import { useAgentProvidersStore } from '@renderer/stores/agent-providers'
 import { matchesText } from './model'
 
 /**
@@ -222,23 +216,6 @@ export function githubPage(url: string): string {
   }
 }
 
-/**
- * Whether the host can fetch the text as a workflow file: a file in a GitHub repository, by its page
- * or its raw address, as the host reads them.
- */
-export function isWorkflowFileUrl(text: string): boolean {
-  let url: URL
-  try {
-    url = new URL(text)
-  } catch {
-    return false
-  }
-  if (url.protocol !== 'https:' || url.username || url.password || url.port) return false
-  const parts = url.pathname.split('/').filter(Boolean)
-  if (url.hostname === 'raw.githubusercontent.com') return parts.length >= 4
-  return url.hostname === 'github.com' && parts.length >= 5 && parts[2] === 'blob'
-}
-
 export const WORKFLOW_FILE_KB = WORKFLOW_FILE_BYTES / 1024
 
 // Every harness Kettu supports can run workflow steps.
@@ -342,31 +319,4 @@ export function pinOf(
     effort: typeof level === 'string' ? level : null,
     ...stepSpeedFromConfig(config),
   }
-}
-
-/** A pin's model and effort by the names the agent gives them, or their values when unknown. */
-export function pinNames(
-  entry: AgentOptions | undefined,
-  pick: StepPick,
-  providers?: readonly ModelProvider[],
-): { model: string | null; effort: string | null } {
-  const resolvedProviders =
-    providers ?? useAgentProvidersStore.getState().byHost.__local__?.providers ?? []
-  const providerModel = resolveProviderChoiceLabel(pick.model, resolvedProviders)
-  if (providerModel) {
-    return {
-      model: providerModel.modelName,
-      effort: resolveProviderChoiceEffortLabel(
-        pick.agentId,
-        pick.model,
-        pick.effort,
-        resolvedProviders,
-      ),
-    }
-  }
-  const model = entry ? modelOption(entry) : undefined
-  const level = entry ? levelOption(entry, pick.model) : undefined
-  const name = (option: ConfigOption | undefined, value: string | null) =>
-    value === null ? null : (option?.choices?.find((c) => c.value === value)?.name ?? value)
-  return { model: name(model, pick.model), effort: name(level, pick.effort) }
 }

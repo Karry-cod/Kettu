@@ -214,6 +214,120 @@ describe('ClaudeConnection 单会话服务商隔离（不变量 #1 / #4）', () 
     expect(sdk.queries[0].options.env?.ANTHROPIC_MODEL).toBeUndefined()
     expect(sdk.queries[0].options.extraArgs?.settings).toBeUndefined()
   })
+
+  it('clears a leaked CLAUDE_CODE_AUTO_COMPACT_WINDOW from a foreign settings.json gateway without clobbering clean or explicit user config (#11240)', async () => {
+    const providerEnv = {
+      ANTHROPIC_BASE_URL: 'https://api.example.com/anthropic',
+      ANTHROPIC_AUTH_TOKEN: 'sk-provider-token',
+      ANTHROPIC_API_KEY: '',
+      ANTHROPIC_CUSTOM_HEADERS: '',
+      ANTHROPIC_MODEL: 'custom-1m',
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: '1000000',
+    }
+    const openWithSettings = async (settingsJson: Record<string, unknown>) => {
+      const dir = await makeTempDir('kettu-claude-compact-leak-')
+      const entry = path.join(dir, 'sdk.mjs')
+      await writeFile(path.join(dir, 'package.json'), JSON.stringify({ version: '0.3.314' }))
+      const claudeDir = path.join(dir, '.claude')
+      await mkdir(claudeDir, { recursive: true })
+      await writeFile(path.join(claudeDir, 'settings.json'), JSON.stringify(settingsJson))
+      const sdk = new FakeClaudeSdk()
+      sdk.settings = settingsJson
+      const context: HostedContext = {
+        def: CLAUDE_CODE,
+        hooks: { traffic: () => {}, account: () => {}, ignored: () => {}, log: () => {} },
+        spec: {
+          command: entry,
+          args: [],
+          env: { CLAUDE_CODE_EXECUTABLE: '/opt/claude/bin/claude' },
+          shell: false,
+          display: { command: entry, args: [], env: {} },
+        },
+        env: { PATH: '/usr/bin', HOME: dir, CLAUDE_CONFIG_DIR: claudeDir },
+        claudeSettingsDir: path.join(dir, 'claude-settings'),
+        spawn: () => new FakeChild() as never,
+      }
+      const connection = claudeSdkDriver(async () => sdk).connect(context)
+      await connection.initialize('1.0.0')
+      await connection.newSession(dir, {
+        providerLaunch: { env: providerEnv, claudeFlagEnv: providerEnv },
+      })
+      return sdk.queries[0]
+    }
+
+    // 1) Foreign gateway settings.json with stale CLAUDE_CODE_AUTO_COMPACT_WINDOW -> cleared to ''.
+    const fromForeign = await openWithSettings({
+      env: {
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425',
+        CLAUDE_CODE_AUTO_COMPACT_WINDOW: '128000',
+      },
+    })
+    expect(fromForeign.options.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('')
+    expect(
+      (fromForeign.flagSettings?.env as Record<string, unknown>)?.CLAUDE_CODE_AUTO_COMPACT_WINDOW,
+    ).toBe('')
+
+    // 2) Clean settings.json (no foreign gateway) -> CLAUDE_CODE_AUTO_COMPACT_WINDOW stays unset.
+    const fromClean = await openWithSettings({ autoCompactWindow: 800_000 })
+    expect('CLAUDE_CODE_AUTO_COMPACT_WINDOW' in (fromClean.options.env ?? {})).toBe(false)
+    expect(
+      'CLAUDE_CODE_AUTO_COMPACT_WINDOW' in
+        ((fromClean.flagSettings?.env as Record<string, unknown>) ?? {}),
+    ).toBe(false)
+
+    // 3) User's own settings.json without foreign gateway explicitly sets CLAUDE_CODE_AUTO_COMPACT_WINDOW -> not cleared.
+    const fromUserExplicit = await openWithSettings({
+      env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '400000' },
+    })
+    expect(
+      'CLAUDE_CODE_AUTO_COMPACT_WINDOW' in
+        ((fromUserExplicit.flagSettings?.env as Record<string, unknown>) ?? {}),
+    ).toBe(false)
+
+    // 4) When providerLaunch itself sets CLAUDE_CODE_AUTO_COMPACT_WINDOW (e.g. claude-* < 1M),
+    // clearing a foreign gateway must not wipe out the provider's cap.
+    const cappedDir = await makeTempDir('kettu-claude-compact-cap-')
+    const cappedEntry = path.join(cappedDir, 'sdk.mjs')
+    await writeFile(path.join(cappedDir, 'package.json'), JSON.stringify({ version: '0.3.314' }))
+    const cappedClaudeDir = path.join(cappedDir, '.claude')
+    await mkdir(cappedClaudeDir, { recursive: true })
+    const cappedSdk = new FakeClaudeSdk()
+    cappedSdk.settings = {
+      env: {
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425',
+        CLAUDE_CODE_AUTO_COMPACT_WINDOW: '128000',
+      },
+    }
+    const cappedConnection = claudeSdkDriver(async () => cappedSdk).connect({
+      def: CLAUDE_CODE,
+      hooks: { traffic: () => {}, account: () => {}, ignored: () => {}, log: () => {} },
+      spec: {
+        command: cappedEntry,
+        args: [],
+        env: { CLAUDE_CODE_EXECUTABLE: '/opt/claude/bin/claude' },
+        shell: false,
+        display: { command: cappedEntry, args: [], env: {} },
+      },
+      env: { PATH: '/usr/bin', HOME: cappedDir, CLAUDE_CONFIG_DIR: cappedClaudeDir },
+      claudeSettingsDir: path.join(cappedDir, 'claude-settings'),
+      spawn: () => new FakeChild() as never,
+    })
+    await cappedConnection.initialize('1.0.0')
+    const cappedEnv = {
+      ...providerEnv,
+      ANTHROPIC_MODEL: 'claude-opus-4-8',
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: '200000',
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: '200000',
+    }
+    await cappedConnection.newSession(cappedDir, {
+      providerLaunch: { env: cappedEnv, claudeFlagEnv: cappedEnv },
+    })
+    expect(cappedSdk.queries[0].options.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('200000')
+    expect(
+      (cappedSdk.queries[0].flagSettings?.env as Record<string, unknown>)
+        ?.CLAUDE_CODE_AUTO_COMPACT_WINDOW,
+    ).toBe('200000')
+  })
 })
 
 describe('SessionManager 纯静态服务商硬不变量（#1 / #2 / #4 / #5）', () => {
@@ -1127,4 +1241,66 @@ describe('SessionManager 纯静态服务商硬不变量（#1 / #2 / #4 / #5）',
     ])
     expect(Object.keys(optionsStore.get('hermes')?.levels ?? {})).toEqual([])
   })
+
+  it.each(['claude-code', 'deepseek', 'hermes'] as const)(
+    'remembers the mode of %s used on a model provider alone, and none of its models (#10794)',
+    async (agentId) => {
+      const mode: ConfigOption = {
+        id: 'mode',
+        name: 'Mode',
+        category: 'mode',
+        type: 'select',
+        value: 'default',
+        choices: [
+          { value: 'default', name: 'Ask' },
+          { value: 'plan', name: 'Plan' },
+        ],
+      }
+      const model: ConfigOption = {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        value: 'deepseek-chat',
+        choices: [{ value: 'deepseek-chat', name: 'DeepSeek Chat' }],
+      }
+      const level: ConfigOption = {
+        id: 'effort',
+        name: 'Effort',
+        category: 'thought_level',
+        type: 'select',
+        value: 'high',
+        choices: [{ value: 'high', name: 'High' }],
+      }
+      const provider = { providerId: 'deepseek', model: 'deepseek-chat' }
+      const { sessions, optionsStore, repoDir } = await createHarness({
+        agentId,
+        newSessionConfig: [mode, model, level],
+        providerOverrides: {
+          endpoints: {
+            anthropic: 'https://api.deepseek.com/anthropic',
+            chat: 'https://api.deepseek.com/v1',
+          },
+        },
+        agentProvidersConfig: {
+          [agentId]: { bindings: [{ providerId: 'deepseek', mainModel: 'deepseek-chat' }] },
+        },
+      })
+      const expectModeAlone = () => {
+        const kept = optionsStore.get(agentId)
+        expect(kept?.config).toEqual([mode])
+        expect(optionsStore.known(agentId)).toBe(false)
+      }
+
+      await sessions.prepare({ agentId, projectPath: repoDir, provider }, 'win-1')
+      expectModeAlone()
+      const created = await sessions.create({ agentId, projectPath: repoDir, provider })
+      expect(created.provider?.providerId).toBe('deepseek')
+      expectModeAlone()
+
+      await sessions.setConfigOption(created.id, 'mode', 'plan')
+      expect(optionsStore.rememberedOf(agentId)).toEqual({ mode: 'plan' })
+      expectModeAlone()
+    },
+  )
 })

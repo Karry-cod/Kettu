@@ -51,20 +51,6 @@
   font-weight: 400;
   color: var(--faint);
 }
-/* Pins with no heading: a hairline parts them from the projects. */
-.kettu-pins {
-  display: flex;
-  flex-direction: column;
-}
-.kettu-pins:not(:has(li, [data-project-row])) + .kettu-pins-rule {
-  display: none;
-}
-.kettu-pins-rule {
-  flex: none;
-  height: var(--hairline);
-  margin: 6px 6px 6px 8px;
-  background: var(--border-subtle);
-}
 
 /* The tag 8 px outside the sidebar, and the card it grows into after a rest. */
 .kettu-host-tag,
@@ -165,6 +151,40 @@
   font-weight: var(--weight-semibold);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.kettu-host-card__title-line {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+}
+.kettu-host-card__title-line > b {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: var(--weight-semibold);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kettu-host-card__handle {
+  flex: 0 3 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--text-caption);
+  font-weight: var(--weight-normal);
+  color: var(--shell-faint);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kettu-host-card__role {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  margin: 0;
+  overflow: hidden;
+  font-size: var(--text-caption);
+  line-height: 1.45;
+  color: var(--shell-muted);
 }
 .kettu-host-card__title > small {
   display: flex;
@@ -369,6 +389,9 @@
   display: flex;
   align-items: center;
   gap: 9px;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
   height: calc(30px * var(--ui-scale));
   padding: 0 8px;
   border-radius: var(--radius-card);
@@ -402,6 +425,7 @@
   color: var(--text-secondary);
 }
 .kettu-host-menu__name {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -412,11 +436,19 @@
   flex: none;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   margin-left: auto;
   padding-left: 12px;
   font-size: var(--text-small);
   color: var(--text-tertiary);
   white-space: nowrap;
+}
+.kettu-host-menu__end--truncate {
+  display: block;
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: right;
 }
 .kettu-host-menu__route,
 .kettu-host-menu__acts,

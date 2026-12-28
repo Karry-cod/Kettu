@@ -3,6 +3,7 @@
 // the text is what is sent, with a ref for each terminal it mentions.
 
 import { findSessionMentionTokens, type SessionMentionRef } from '@shared/bot-session-mentions'
+import { findHostMentionTokens, type HostMentionRef } from '@shared/host-mentions'
 import { findModelMentionTokens, type ModelMentionRef } from '@shared/model-mentions'
 import type { BotAvatar } from '@shared/bots'
 import {
@@ -19,7 +20,9 @@ import {
   type GitHubRepository,
 } from '@shared/git'
 import type { PluginMentionRef } from '@shared/plugin-refs'
+import type { PluginAsker } from '@shared/plugin-views'
 import { findSkillTokens } from '@shared/slash'
+import { currentLocale } from '@renderer/lib/i18n'
 import type { DraftQuote } from './drafts'
 import { findQuoteTokens } from './draft-quotes'
 import { findSortedSkillTokens, leadingCommands } from './slash'
@@ -94,6 +97,13 @@ export type Chip =
       model: ModelMentionRef
       label: string
     }
+  | {
+      kind: 'host'
+      from: number
+      to: number
+      host: HostMentionRef
+      label: string
+    }
 
 export interface ChipContext {
   /** Exclusive leading slash command names (matched only at position 0). */
@@ -112,6 +122,8 @@ export interface ChipContext {
   resolveSession?: (id: string) => SessionMentionRef | null
   /** Resolves an inline agent & model assignment token id (`[[model:<id>]]`) in a composer draft or thread. */
   resolveModel?: (id: string) => ModelMentionRef | null
+  /** Resolves an inline computer mention token id (`[[host:<id>]]`) in a composer draft or thread. */
+  resolveHost?: (id: string) => HostMentionRef | null
   /** Current session `cwd` GitHub repository for resolving bare `#123` references; null keeps plain text. */
   githubRepo?: GitHubRepository | null
   /** All GitHub repositories in a multi-repo project so qualified `owner/repo#123` refs resolve even when `cwd` is a plain root folder. */
@@ -276,6 +288,13 @@ export function findChips(text: string, context: ChipContext): Chip[] {
       }
     }
   }
+  if (context.resolveHost) {
+    for (const host of findHostMentionTokens(text, context.resolveHost)) {
+      if (!taken(host.from, host.to)) {
+        chips.push({ kind: 'host', ...host })
+      }
+    }
+  }
   type MentionChip = {
     from: number
     to: number
@@ -437,18 +456,22 @@ export function surfaceRefs(
   return [...refs.values()]
 }
 
-/** The items of plugins the text mentions, as a prompt carries them, each once. */
+/**
+ * The items of plugins the text mentions, as a prompt carries them, each once, with the language
+ * their plugins are to answer in.
+ */
 export function pluginRefs(
   text: string,
   resolve: (token: string) => MentionTarget | null,
-): PluginMentionRef[] {
+): (PluginMentionRef & PluginAsker)[] {
   const refs = new Map<string, PluginMentionRef>()
   for (const chip of findChips(text, { commands: [], resolve })) {
     if (chip.kind !== 'plugin' || !chip.plugin) continue
     const { pluginId, source, item } = chip.plugin
     refs.set(`${pluginId}\n${source}\n${item}`, chip.plugin)
   }
-  return [...refs.values()]
+  const locale = currentLocale()
+  return [...refs.values()].map((ref) => ({ ...ref, locale }))
 }
 
 export type SurfaceRef =

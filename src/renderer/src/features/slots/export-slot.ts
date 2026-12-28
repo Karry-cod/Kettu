@@ -2,10 +2,12 @@
 // plugin's script, what it gives becomes one file, and the user says where that is saved.
 
 import type { PluginSlotExportResult } from '@shared/plugin-slot-content'
+import { MAX_SAFE_NAME_BYTES, safeName } from '@shared/file-name'
 import { savedVersion, type VersionTaken } from '@renderer/features/artifacts/saved-version'
 import { exportWith } from '@renderer/features/artifacts/menu-entries'
 import { openPluginPage } from '@renderer/features/marketplace/plugin-landing'
 import { artifactHost, hostAt } from '@renderer/lib/host'
+import { currentLocale } from '@renderer/lib/i18n'
 import { clickFailed } from './answer'
 import type { PluginEntry, SlotEntry } from './entry'
 import { usePluginEntries } from './use-entries'
@@ -16,6 +18,14 @@ export interface Exported {
   title: string
   type?: string
   text: () => Promise<string>
+}
+
+/** Leave room for `.txt` so `safeName` stays idempotent when main and web sanitize again. */
+const STEM_MAX_BYTES = MAX_SAFE_NAME_BYTES - 4
+
+/** The file's name when the plugin gives none. */
+function titleName(title: string): string {
+  return `${safeName(title, 'export', STEM_MAX_BYTES)}.txt`
 }
 
 /** The pieces of a file in one buffer. */
@@ -44,12 +54,16 @@ export function exportInFormat(entry: PluginEntry, { of, title, type, text }: Ex
       title,
       ...(type === undefined ? {} : { type }),
       text: await text(),
+      locale: currentLocale(),
     })
     if (!made.ok) {
       clickFailed({ hostId, pluginId, label: entry.label }, made.error)
       return false
     }
-    return window.kettu.dialogs.exportFile(made.name ?? `${title}.txt`, await joined(made.content))
+    return window.kettu.dialogs.exportFile(
+      made.name ?? titleName(title),
+      await joined(made.content),
+    )
   })
 }
 

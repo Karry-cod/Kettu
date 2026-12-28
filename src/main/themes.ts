@@ -8,7 +8,7 @@ import { lstat, mkdir, open, readdir, realpath, rm, writeFile } from 'node:fs/pr
 import { basename, dirname, join, posix, sep } from 'node:path'
 import type { Readable } from 'node:stream'
 import { crc32 } from 'node:zlib'
-import JSZip from 'jszip'
+import type JSZip from 'jszip'
 import {
   HANDLE,
   LISTING_ID,
@@ -110,6 +110,8 @@ import {
 } from '../agent-host/replace-folder'
 import { readJsonFile, writeFileAtomic } from './json-file'
 import { createLogger, describeError } from './log'
+import { isUnread } from './unread-files'
+import { noteUnreadThemeSources } from './theme-sources-unread'
 import { readContents, type ThemeContents } from './theme-contents'
 
 const log = createLogger('themes')
@@ -215,6 +217,7 @@ export type ThemeTweaksFolder = Map<string, LoadedThemeTweak>
 
 /** Bundles validated theme package files into a portable `.zip` archive buffer. */
 export async function zipThemePackageFiles(files: readonly ThemePackageFile[]): Promise<Buffer> {
+  const { default: JSZip } = await import('jszip')
   const zip = new JSZip()
   for (const file of files) {
     zip.file(file.path, file.data)
@@ -479,6 +482,7 @@ export async function checkThemeZipBytes(
   }
   let zip: JSZip
   try {
+    const { default: JSZip } = await import('jszip')
     zip = await JSZip.loadAsync(data, { checkCRC32: false })
   } catch {
     return { ok: false, error: { code: 'not-package', file: 'theme.json', line: 1 } }
@@ -1717,6 +1721,7 @@ export async function readThemeSources(path: string): Promise<ThemeSources> {
   const sources = emptyThemeSources()
   const read = await readJsonFile(path)
   if (read.kind === 'unreadable') log.warn(`theme-sources.json is unreadable: ${read.reason}`)
+  if (read.kind === 'failed') noteUnreadThemeSources(path, read.reason, sources, readThemeSources)
   if (read.kind !== 'ok') return sources
   const { value } = read
   if (!isRecord(value) || value['version'] !== 1) {
@@ -3582,11 +3587,12 @@ export class ThemeStore {
     const keptCatalog = [...this.sources.catalog].filter(([key]) => keepKey(key))
     const keptMarket = [...this.sources.marketplace].filter(([key]) => keepKey(key))
     const keptGithub = [...this.sources.github].filter(([key]) => keepKey(key))
-    this.sources = {
+    Object.assign(this.sources, {
       catalog: new Map(keptCatalog),
       marketplace: new Map(keptMarket),
       github: new Map(keptGithub),
-    }
+    })
+    if (isUnread(this.deps.sourcesFile)) return
     const data = {
       version: 1,
       catalog: Object.fromEntries(keptCatalog),

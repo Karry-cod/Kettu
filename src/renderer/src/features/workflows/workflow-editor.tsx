@@ -31,7 +31,13 @@ import {
 import { flushSync } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { useDefaultLayout } from 'react-resizable-panels'
-import { DEFAULT_SEND_BACK_LIMIT, type StepMode, type WireWorkflowEntry } from '@shared/workflow'
+import {
+  DEFAULT_SEND_BACK_LIMIT,
+  MAX_TASK_STEPS,
+  MAX_WORKFLOW_PARALLEL,
+  type StepMode,
+  type WireWorkflowEntry,
+} from '@shared/workflow'
 import {
   addParallelSplit,
   addWorkflowStep,
@@ -47,6 +53,7 @@ import {
   type WorkflowAstStep,
   type WorkflowAstView,
 } from '@shared/workflow-ast'
+import { workflowYamlMinKettuVersion } from '@shared/workflow-parallel'
 import {
   beginWorkflowEditorSave,
   createWorkflowEditorDraftState,
@@ -55,9 +62,11 @@ import {
   hydrateWorkflowEditorDraft,
   isWorkflowEditorDraftDirty,
   isWorkflowEditorReady,
+  mergeWorkflowProblems,
   needsWorkflowEditorSave,
   resolveWorkflowAiPlanProjectPath,
   resolveWorkflowAiRewrite,
+  resolveWorkflowAiRewriteApplication,
   resolveWorkflowEditorLoadState,
   resolveWorkflowEditorRead,
   resolveWorkflowEditorReadError,
@@ -71,6 +80,16 @@ import {
 } from '@shared/workflow-editor'
 import { canShow } from '@renderer/app/history'
 import { SegmentedControl } from '@renderer/components/affect/segmented-control'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@renderer/components/ui/alert-dialog'
 import { Button } from '@renderer/components/ui/button'
 import {
   DropdownMenu,
@@ -101,10 +120,12 @@ import { useNarrowWindow } from '@renderer/features/shell/narrow'
 import { RowEndContext } from '@renderer/features/shell/corner'
 import { SHEET, SHEET_PANEL } from '@renderer/features/shell/sheet'
 import { TITLE_FIELD, TITLE_NAME } from '@renderer/features/shell/title-name'
-import { NoDrag, TopBar } from '@renderer/features/shell/top-bar'
+import { BarGroup, BarRoom, TopBar } from '@renderer/features/shell/top-bar'
+import { useProjectHostVersion } from '@renderer/features/sidebar/project-menu-model'
 import { errorMessage, hostAt } from '@renderer/lib/host'
+import { prepareWorkflowForHostSave } from '@renderer/lib/workflow-host-save'
 import { dialogOpen } from '@renderer/lib/overlay-layers'
-import { isMod } from '@renderer/lib/platform'
+import { isMod, isWeb } from '@renderer/lib/platform'
 import { placeCaret, pressPoint, type CaretPoint } from '@renderer/lib/rename-caret'
 import { isShortcutRecordingActive } from '@renderer/lib/shortcuts'
 import { layoutStorage } from '@renderer/lib/storage'
@@ -114,6 +135,7 @@ import { useBackLayer } from '@renderer/stores/back-layers'
 import { useHostDefaultAgent } from '@renderer/stores/host-scope'
 import { useLocalHostLabel, useOtherHosts } from '@renderer/stores/hosts'
 import { useProjectsStore } from '@renderer/stores/projects'
+import { newWorkflowDraftKey, readFormDraft, useFormDraft } from '@renderer/stores/form-drafts'
 import { runWithoutUnsavedGuard, useUnsavedGuard } from '@renderer/stores/unsaved-guard'
 import { goBack, openNewSession, openWorkflowEditor } from '@renderer/stores/view'
 import { useWorkflowsStore } from '@renderer/stores/workflows'
@@ -122,6 +144,11 @@ import { StepInspector, type InspectorTab, type StepInspectorHandle } from './st
 import { YamlPane, type YamlPaneFocusRequest } from './yaml-pane'
 
 const INSPECT_CACHE_MAX = 8
+
+// The desktop's bar keeps room to drag the window by, which its buttons make up for when it is short.
+const TIGHT_GROUP = isWeb ? undefined : '@max-[45rem]/top-bar:gap-0.5'
+const TIGHT_BUTTON = isWeb ? undefined : '@max-[45rem]/top-bar:px-1.5'
+const SAVE_WORD = isWeb ? '@max-[36rem]/top-bar:hidden' : '@max-[56rem]/top-bar:hidden'
 const inspectCache = new Map<string, ReturnType<typeof inspectWorkflowYaml>>()
 
 function inspectWorkflowYamlCached(text: string): ReturnType<typeof inspectWorkflowYaml> {
@@ -147,6 +174,16 @@ interface HistoryStack {
   future: string[]
 }
 
+/** What a workflow not saved yet keeps while another page shows. */
+interface NewWorkflowDraft {
+  yaml: string
+  selectedStepId: string
+  history: HistoryStack
+  /** The name in its field, null while it is not being edited. */
+  title: string | null
+  aiPrompt: string
+}
+
 export default function WorkflowEditorPage({
   workflowId,
   hostId,
@@ -160,15 +197,20 @@ export default function WorkflowEditorPage({
   const localHostLabel = useLocalHostLabel(t('pin.thisComputer'))
   const projects = useProjectsStore((s) => s.projects)
   const { defaultAgent } = useHostDefaultAgent(hostId)
+  const hostVersion = useProjectHostVersion(hostId)
+  const [shareConfirmVersion, setShareConfirmVersion] = useState<string | null>(null)
 
   const [viewMode, setViewMode] = useState<EditorViewMode>('visual')
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('step')
   // 宽屏在画布模式默认展开属性面板；切分屏/YAML 自动收起以消除 4 列挤压，用户可随时手动开关。
   const [inspectorOpen, setInspectorOpen] = useState(true)
   const [narrowInspectorOpen, setNarrowInspectorOpen] = useState(false)
-  const [draft, setDraft] = useState<WorkflowEditorDraftState>(() =>
-    createWorkflowEditorDraftState(workflowId),
-  )
+  const draftKey = workflowId === null ? newWorkflowDraftKey(hostId) : null
+  const [kept] = useState(() => readFormDraft<NewWorkflowDraft>(draftKey))
+  const [draft, setDraft] = useState<WorkflowEditorDraftState>(() => {
+    const fresh = createWorkflowEditorDraftState(workflowId)
+    return kept ? editWorkflowEditorDraft(fresh, { kind: 'ready' }, kept.yaml) : fresh
+  })
   const yamlText = draft.yaml
   const entry = draft.entry
   const serverProblems = useMemo(() => [...draft.serverProblems], [draft.serverProblems])
@@ -177,9 +219,9 @@ export default function WorkflowEditorPage({
     workflowId === null ? inspectWorkflowYamlCached(draft.yaml).view : null,
   )
   const [selectedStepId, setSelectedStepId] = useState<string>(() =>
-    workflowId === null ? 'plan' : '',
+    kept ? kept.selectedStepId : workflowId === null ? 'plan' : '',
   )
-  const [history, setHistory] = useState<HistoryStack>({ past: [], future: [] })
+  const [history, setHistory] = useState<HistoryStack>(kept?.history ?? { past: [], future: [] })
 
   const loadKey = workflowId ? `${hostId ?? ''}:${workflowId}` : null
   const [readRecord, setReadRecord] = useState<WorkflowEditorReadRecord | null>(null)
@@ -222,8 +264,8 @@ export default function WorkflowEditorPage({
   }, [history])
 
   // 顶栏点击原地编辑标题状态
-  const [editingTitle, setEditingTitle] = useState(false)
-  const [titleDraft, setTitleDraft] = useState('')
+  const [editingTitle, setEditingTitle] = useState(kept ? kept.title !== null : false)
+  const [titleDraft, setTitleDraft] = useState(kept?.title ?? '')
   const titleInputRef = useRef<HTMLInputElement>(null)
   // The title button's width and where it was pressed, for the field that takes its place.
   const [titlePress, setTitlePress] = useState<{ width: number; at: CaretPoint | null }>({
@@ -232,13 +274,20 @@ export default function WorkflowEditorPage({
   })
 
   // Bottom in-place AI planner state (updates YAML directly with full Undo/Redo support)
-  const [aiPrompt, setAiPrompt] = useState('')
+  const [aiPrompt, setAiPrompt] = useState(kept?.aiPrompt ?? '')
   const [aiPlanning, setAiPlanning] = useState(false)
   const aiPlanRef = useRef<{
     planId: string
     hostId: string | null
     loadKey: string | null
   } | null>(null)
+  const discardDraft = useFormDraft<NewWorkflowDraft>(draftKey, hostId, {
+    yaml: yamlText,
+    selectedStepId,
+    history,
+    title: editingTitle ? titleDraft : null,
+    aiPrompt,
+  })
   const [yamlFocusReq, setYamlFocusReq] = useState<YamlPaneFocusRequest | null>(null)
 
   useEffect(() => {
@@ -353,7 +402,7 @@ export default function WorkflowEditorPage({
     () =>
       inspection.syntaxError !== null
         ? [{ at: 'yaml', message: inspection.syntaxError }]
-        : [...localProblems, ...serverProblems],
+        : mergeWorkflowProblems(localProblems, serverProblems),
     [inspection.syntaxError, localProblems, serverProblems],
   )
   const totalErrors = allIssues.length
@@ -453,11 +502,15 @@ export default function WorkflowEditorPage({
   }, [activeView?.name, titleDraft, updateMeta])
 
   const editingTitleRef = useRef(editingTitle)
+  const titleDraftRef = useRef(titleDraft)
+  const activeViewNameRef = useRef(activeView?.name ?? '')
   const commitTitleEditRef = useRef(commitTitleEdit)
   useLayoutEffect(() => {
     editingTitleRef.current = editingTitle
+    titleDraftRef.current = titleDraft
+    activeViewNameRef.current = activeView?.name ?? ''
     commitTitleEditRef.current = commitTitleEdit
-  }, [editingTitle, commitTitleEdit])
+  }, [editingTitle, titleDraft, activeView?.name, commitTitleEdit])
 
   // Saving by shortcut or from a guard leaves the focus where it is, so fields that commit on
   // blur hand over their text here. Flushed, so a second call finds nothing left to commit.
@@ -500,8 +553,19 @@ export default function WorkflowEditorPage({
       }
 
       const liveInspection = inspectWorkflowYamlCached(draftRef.current.yaml)
-      if (liveInspection.syntaxError) {
-        toast(liveInspection.syntaxError, undefined, { tone: 'warning' })
+      const liveValidationError = resolveWorkflowValidationError(
+        liveInspection,
+        draftRef.current.serverProblems,
+      )
+      if (liveValidationError) {
+        toast(liveValidationError, undefined, { tone: 'warning' })
+        return null
+      }
+      const prepared = prepareWorkflowForHostSave(draftRef.current.yaml, hostId)
+      if (prepared.invalidParallel) {
+        toast(t('editor.parallelLimitRangeError', { max: MAX_WORKFLOW_PARALLEL }), undefined, {
+          tone: 'warning',
+        })
         return null
       }
 
@@ -524,9 +588,17 @@ export default function WorkflowEditorPage({
         try {
           const res = await hostAt(hostId, 'workflows.save', {
             ...(snapshot.targetId ? { workflowId: snapshot.targetId } : {}),
-            text: snapshot.yaml,
+            text: prepared.text,
             approve: true,
           })
+          // Saved also when the user has left meanwhile; what they wrote after that stays.
+          if (
+            res.problems.length === 0 &&
+            (mountedRef.current ||
+              readFormDraft<NewWorkflowDraft>(draftKey)?.yaml === snapshot.yaml)
+          ) {
+            discardDraft()
+          }
           if (!mountedRef.current) return null
           await useWorkflowsStore.getState().load(hostId)
           if (!mountedRef.current) return null
@@ -537,14 +609,21 @@ export default function WorkflowEditorPage({
             entry: res.entry,
             problems: res.problems,
             navigateOnIdChange: saveControl.navigateOnIdChange,
+            ...(prepared.strippedParallel ? { savedText: prepared.text } : {}),
           })
           commitDraft(settled.state)
+          if (prepared.strippedParallel && settled.state.yaml === prepared.text) {
+            syncParsedSelection(prepared.text)
+          }
           if (!settled.applied) return null
           if (!settled.saved) {
             toast(res.problems[0]!.message, undefined, { tone: 'warning' })
             return null
           }
-          toast(t('editor.savedToast', { name: res.entry.name }), undefined, { tone: 'success' })
+          toast(t('editor.savedToast', { name: res.entry.name }), undefined, {
+            tone: 'success',
+            ...(prepared.notice ? { description: prepared.notice } : {}),
+          })
           if (settled.shouldNavigateToEntry) {
             runWithoutUnsavedGuard(() => openWorkflowEditor(res.entry.id, hostId))
           }
@@ -570,7 +649,16 @@ export default function WorkflowEditorPage({
       }
       return promise
     },
-    [commitDraft, commitPendingEdits, hostId, t, workflowId],
+    [
+      commitDraft,
+      commitPendingEdits,
+      discardDraft,
+      draftKey,
+      hostId,
+      syncParsedSelection,
+      t,
+      workflowId,
+    ],
   )
 
   // 全局保存、撤销/重做快捷键与窄屏属性面板 Escape 关闭（不抢占输入框与 CodeMirror 原生撤销栈）。
@@ -776,6 +864,7 @@ export default function WorkflowEditorPage({
     if (!isWorkflowEditorReady(loadState) || !isWorkflowEditorReady(loadStateRef.current)) return
     const text = instruction.trim()
     if (!text || aiPlanning) return
+    commitPendingEdits()
     const projectPath = resolveWorkflowAiPlanProjectPath(projects, hostId)
     const agentsState = agentsOn(useAgentsStore.getState(), hostId)
     const available = usableAgents(agentsState.order, agentsState.byId).filter((a) => !a.disabled)
@@ -784,6 +873,10 @@ export default function WorkflowEditorPage({
     if (!pickedAgent) {
       toast(t('editor.noAgentForAi'), undefined, { tone: 'warning' })
       return
+    }
+    const snapshot = {
+      epoch: draftRef.current.epoch,
+      canonicalYaml: draftRef.current.canonicalYaml,
     }
     const planId = `wfedit-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
     const requestRef = { planId, hostId, loadKey }
@@ -806,9 +899,42 @@ export default function WorkflowEditorPage({
         })
         return
       }
-      applyYaml(outcome.yaml)
+      const hasPendingLocalEdits =
+        (editingTitleRef.current && titleDraftRef.current.trim() !== activeViewNameRef.current) ||
+        Boolean(inspectorRef.current?.hasPendingDrafts())
+      const decision = resolveWorkflowAiRewriteApplication(
+        draftRef.current,
+        loadStateRef.current,
+        snapshot,
+        outcome,
+        hasPendingLocalEdits,
+      )
+      if (decision.kind === 'stale') return
+      if (decision.kind === 'conflict') {
+        toast(
+          t('editor.aiSkippedEditedToast'),
+          {
+            label: t('editor.aiApplyAnyway'),
+            onClick: () => {
+              if (!mountedRef.current || !isWorkflowEditorReady(loadStateRef.current)) return
+              if (draftRef.current.epoch !== snapshot.epoch) return
+              commitPendingEdits()
+              applyYaml(decision.yaml)
+              setAiPrompt('')
+              toast(decision.summary || t('editor.aiUpdatedToast'), undefined, { tone: 'success' })
+            },
+          },
+          {
+            tone: 'warning',
+            duration: 8000,
+            ...(decision.summary ? { description: decision.summary } : {}),
+          },
+        )
+        return
+      }
+      applyYaml(decision.yaml)
       setAiPrompt('')
-      toast(outcome.summary || t('editor.aiUpdatedToast'), undefined, { tone: 'success' })
+      toast(decision.summary || t('editor.aiUpdatedToast'), undefined, { tone: 'success' })
     } catch (error) {
       if (aiPlanRef.current !== requestRef) return
       toast(errorMessage(error), undefined, { tone: 'warning' })
@@ -820,14 +946,24 @@ export default function WorkflowEditorPage({
     }
   }
 
-  const copyYaml = useCallback(() => {
-    if (!isWorkflowEditorReady(loadStateRef.current)) return
+  const performCopyYaml = useCallback(() => {
     void copyOrTell(draftRef.current.yaml, () => {
       toast(t('editor.copiedYaml'), undefined, { tone: 'success' })
     })
   }, [t])
 
+  const copyYaml = useCallback(() => {
+    if (!isWorkflowEditorReady(loadStateRef.current)) return
+    const minKettu = workflowYamlMinKettuVersion(draftRef.current.yaml)
+    if (minKettu !== null) {
+      setShareConfirmVersion(minKettu)
+      return
+    }
+    performCopyYaml()
+  }, [performCopyYaml])
+
   const sendBackLimit = activeView?.sendBackLimit ?? DEFAULT_SEND_BACK_LIMIT
+  const parallelLimit = activeView?.parallel ?? MAX_TASK_STEPS
   const localesCount = activeView?.localesCount ?? 0
   const hasComments = activeView?.hasComments ?? false
   const workflowTitle = editorReady
@@ -841,7 +977,8 @@ export default function WorkflowEditorPage({
   }, [isLiveDirty, saveAndApprove])
 
   useUnsavedGuard({
-    scope: 'main',
+    // A new workflow is kept while another page shows, so only closing the window loses it.
+    scope: draftKey !== null && entry === null ? 'window' : 'main',
     dirty,
     isDirty: isLiveDirty,
     name: workflowTitle,
@@ -907,7 +1044,7 @@ export default function WorkflowEditorPage({
     >
       {/* 顶栏：左区 overflow-x-clip + 点击编辑自适应标题；右区配合 @container/top-bar 渐进降级零撞车 */}
       <TopBar>
-        <NoDrag className="min-w-0 flex-1 gap-1.5 overflow-x-clip">
+        <BarGroup className="min-w-0 flex-1 gap-1.5 overflow-x-clip">
           <Button
             variant="quiet"
             size="icon-sm"
@@ -971,9 +1108,11 @@ export default function WorkflowEditorPage({
                 <span className="@max-[42rem]/top-bar:hidden">{t('editor.validShort')}</span>
               </span>
             ))}
-        </NoDrag>
+        </BarGroup>
+        {/* The bar's gaps on both sides are part of the room, which this full bar is short of. */}
+        <BarRoom fixed={isWeb || narrow} className="-mx-2.5 grow-0" />
 
-        <NoDrag className="flex shrink-0 items-center gap-1.5">
+        <BarGroup className={cn('flex shrink-0 items-center gap-1.5', TIGHT_GROUP)}>
           <SegmentedControl<EditorViewMode>
             aria-label={t('editor.modeVisual')}
             variant="tray"
@@ -991,18 +1130,21 @@ export default function WorkflowEditorPage({
           <Button
             size="sm"
             variant={needsSave ? 'default' : 'outline'}
-            disabled={saving || !editorReady || !!inspection.syntaxError}
+            className={TIGHT_BUTTON}
+            disabled={saving || !editorReady || totalErrors > 0}
             title={
               saving
                 ? t('editor.saving')
-                : needsSave
-                  ? t('editor.saveApprove')
-                  : t('editor.savedApproved')
+                : validationError
+                  ? t('editor.saveBlocked', { reason: validationError })
+                  : needsSave
+                    ? t('editor.saveApprove')
+                    : t('editor.savedApproved')
             }
             onClick={() => void saveAndApprove(false)}
           >
             <Glyph icon={Shield01Icon} size={12} />
-            <span className="@max-[36rem]/top-bar:hidden">
+            <span className={SAVE_WORD}>
               {saving
                 ? t('editor.saving')
                 : needsSave
@@ -1013,6 +1155,7 @@ export default function WorkflowEditorPage({
 
           <Button
             size="sm"
+            className={TIGHT_BUTTON}
             disabled={saving || !editorReady || totalErrors > 0}
             title={t('editor.runNow')}
             onClick={() => void runNow()}
@@ -1038,7 +1181,7 @@ export default function WorkflowEditorPage({
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
               <DropdownMenuItem
-                disabled={saving || !editorReady || !!inspection.syntaxError}
+                disabled={saving || !editorReady || totalErrors > 0}
                 onClick={() => void saveAndApprove(true)}
               >
                 <Glyph icon={Copy01Icon} size={14} />
@@ -1072,11 +1215,16 @@ export default function WorkflowEditorPage({
             title={isInspectorShown ? t('editor.closeInspector') : t('editor.openInspector')}
             aria-pressed={editorReady && isInspectorShown}
             onClick={toggleInspector}
-            className={cn('shrink-0', editorReady && isInspectorShown && 'bg-hover text-primary')}
+            className={cn(
+              'shrink-0',
+              editorReady && isInspectorShown && 'bg-hover text-primary',
+              // Beside the editor the inspector has a close button of its own.
+              !isWeb && !narrow && isInspectorShown && '@max-[36rem]/top-bar:hidden',
+            )}
           >
             <Glyph icon={SidebarRightIcon} size={15} />
           </Button>
-        </NoDrag>
+        </BarGroup>
       </TopBar>
 
       {/* 主编辑区：画布 | 分屏（DAG + 无损 YAML）| YAML */}
@@ -1203,6 +1351,8 @@ export default function WorkflowEditorPage({
       workflowDescription={activeView?.description ?? ''}
       workflowWhen={activeView?.when ?? ''}
       globalSendBackLimit={sendBackLimit}
+      parallelLimit={parallelLimit}
+      hostVersion={hostVersion}
       maxRounds={activeView?.maxRounds ?? null}
       maxDurationMinutes={activeView?.maxDurationMinutes ?? null}
       localesCount={localesCount}
@@ -1214,6 +1364,7 @@ export default function WorkflowEditorPage({
       otherHosts={otherHosts}
       localHostLabel={localHostLabel}
       disabled={!editorReady || !!inspection.syntaxError}
+      saveDisabled={totalErrors > 0}
       onPatchStep={updateSelectedStep}
       onPatchMeta={updateMeta}
       onUpgradeToV2={handleUpgradeToV2}
@@ -1226,46 +1377,90 @@ export default function WorkflowEditorPage({
     />
   )
 
+  const shareConfirmDialog = (
+    <AlertDialog
+      open={shareConfirmVersion !== null}
+      onOpenChange={(open) => {
+        if (!open) setShareConfirmVersion(null)
+      }}
+    >
+      <AlertDialogContent size="sm">
+        <AlertDialogHeader>
+          <AlertDialogTitle>
+            {t('editor.shareParallelTitle', { version: shareConfirmVersion ?? '' })}
+          </AlertDialogTitle>
+          <AlertDialogDescription>
+            {t('editor.shareParallelBody', { version: shareConfirmVersion ?? '' })}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>{t('common:actions.cancel')}</AlertDialogCancel>
+          <AlertDialogAction
+            onClick={() => {
+              setShareConfirmVersion(null)
+              performCopyYaml()
+            }}
+          >
+            {t('editor.shareParallelConfirm')}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  )
+
   if (narrow) {
     return (
-      <div data-kettu-region="workflow-editor" className="relative flex h-full min-h-0 flex-1">
-        {leftSheet}
-        {editorReady && narrowInspectorOpen && (
-          <div className="absolute inset-0 z-20 flex bg-(--bg-desk)">{rightSheet}</div>
-        )}
-      </div>
+      <>
+        <div data-kettu-region="workflow-editor" className="relative flex h-full min-h-0 flex-1">
+          {leftSheet}
+          {editorReady && narrowInspectorOpen && (
+            <div className="absolute inset-0 z-20 flex bg-(--bg-desk)">{rightSheet}</div>
+          )}
+        </div>
+        {shareConfirmDialog}
+      </>
     )
   }
 
-  if (!editorReady || !inspectorOpen) return leftSheet
+  if (!editorReady || !inspectorOpen) {
+    return (
+      <>
+        {leftSheet}
+        {shareConfirmDialog}
+      </>
+    )
+  }
 
   return (
-    <ResizablePanelGroup
-      data-kettu-region="workflow-editor"
-      orientation="horizontal"
-      defaultLayout={defaultLayout}
-      onLayoutChanged={onLayoutChanged}
-      className="h-full min-h-0 flex-1"
-    >
-      <ResizablePanel
-        id="workflow-editor-main"
-        minSize={440}
-        style={SHEET_PANEL}
-        className="flex min-w-0 flex-col"
+    <>
+      <ResizablePanelGroup
+        data-kettu-region="workflow-editor"
+        orientation="horizontal"
+        defaultLayout={defaultLayout}
+        onLayoutChanged={onLayoutChanged}
+        className="h-full min-h-0 flex-1"
       >
-        <RowEndContext value={false}>{leftSheet}</RowEndContext>
-      </ResizablePanel>
-      <ResizableHandle className="app-region-no-drag w-2 bg-transparent after:hidden" />
-      <ResizablePanel
-        id="workflow-editor-props"
-        defaultSize="372px"
-        minSize={312}
-        maxSize="46%"
-        style={SHEET_PANEL}
-        className="flex min-w-0 flex-col"
-      >
-        {rightSheet}
-      </ResizablePanel>
-    </ResizablePanelGroup>
+        <ResizablePanel
+          id="workflow-editor-main"
+          minSize={440}
+          style={SHEET_PANEL}
+          className="flex min-w-0 flex-col"
+        >
+          <RowEndContext value={false}>{leftSheet}</RowEndContext>
+        </ResizablePanel>
+        <ResizableHandle className="app-region-no-drag w-2 bg-transparent after:hidden" />
+        <ResizablePanel
+          id="workflow-editor-props"
+          defaultSize="372px"
+          minSize={312}
+          maxSize="46%"
+          style={SHEET_PANEL}
+          className="flex min-w-0 flex-col"
+        >
+          {rightSheet}
+        </ResizablePanel>
+      </ResizablePanelGroup>
+      {shareConfirmDialog}
+    </>
   )
 }

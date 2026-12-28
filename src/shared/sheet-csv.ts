@@ -13,9 +13,13 @@ import { hiddenLines } from './sheet-lines'
 export interface CsvCell {
   text: string
   formula: string | null
+  /** True when the exported text comes from a string value rather than a number, boolean or formula. */
+  isText?: boolean
 }
 
 const EMPTY: CsvCell = { text: '', formula: null }
+const PURE_NUMBER = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
+const FORMULA_PREFIX = /^[=+\-@\t\r]/
 
 /** Every row of a sheet as CSV has it, up to its last filled cell, hidden ones included. */
 export function csvCells(book: Workbook, sheet: WorkbookSheet): CsvCell[][] {
@@ -29,6 +33,7 @@ export function csvCells(book: Workbook, sheet: WorkbookSheet): CsvCell[][] {
     grid[row]![col] = {
       text: text ?? (typeof shown === 'boolean' ? String(shown).toUpperCase() : `${shown ?? ''}`),
       formula,
+      ...(typeof value === 'string' ? { isText: true } : {}),
     }
   }
   return grid
@@ -36,6 +41,14 @@ export function csvCells(book: Workbook, sheet: WorkbookSheet): CsvCell[][] {
 
 function csvField(value: string): string {
   return /[",\n\r]/.test(value) || value !== value.trim() ? `"${value.replace(/"/g, '""')}"` : value
+}
+
+/** Prefixes exported text cells that start with a formula-trigger character unless they are numbers. */
+function exportedCsvText(cell: CsvCell): string {
+  if (cell.isText && FORMULA_PREFIX.test(cell.text) && !PURE_NUMBER.test(cell.text)) {
+    return `'${cell.text}`
+  }
+  return cell.text
 }
 
 /**
@@ -48,7 +61,7 @@ export function sheetCsv(book: Workbook, sheet: WorkbookSheet): string {
   return csvCells(book, sheet)
     .filter((_, row) => !hidden.row(row))
     .map((row) => row.filter((_, col) => !hidden.column(col)))
-    .map((row) => `${row.map((cell) => csvField(cell.text)).join(',')}\r\n`)
+    .map((row) => `${row.map((cell) => csvField(exportedCsvText(cell))).join(',')}\r\n`)
     .join('')
 }
 
@@ -124,6 +137,27 @@ function filled<T>(items: readonly T[], empty: (item: T) => boolean): number {
   return n
 }
 
+/**
+ * How many of `cells` lie past the file's last filled row, which may have moved down with rows put
+ * in above it: it is the row alike, else the one that shares most fields with it, else the one in
+ * its place.
+ */
+function rowsPast(old: readonly Row[], cells: readonly CsvCell[][]): number {
+  const last = old.at(-1)
+  if (!last) return cells.length
+  let at = old.length - 1
+  let most = 0
+  for (let i = at; i < cells.length; i++) {
+    if (sameRow(last, cells[i]!)) return cells.length - 1 - i
+    const shared = last.fields.filter((f, col) => f.value !== '' && same(f, cells[i]![col])).length
+    if (shared > most) {
+      most = shared
+      at = i
+    }
+  }
+  return Math.max(0, cells.length - 1 - at)
+}
+
 /** `cells` as CSV text, written as `file`, the text it replaces, writes what is still the same. */
 export function csvOver(file: string, cells: readonly CsvCell[][]): string {
   const bom = file.startsWith('\uFEFF') ? '\uFEFF' : ''
@@ -131,13 +165,15 @@ export function csvOver(file: string, cells: readonly CsvCell[][]): string {
   const blank = (row: Row) => row.fields.every((field) => field.value === '')
   const old = rows.slice(0, filled(rows, blank))
   const after = rows.slice(old.length)
+  // Rows filled in past the last one take the file's empty rows there.
+  const kept = cells.length - rowsPast(old, cells)
   // Rows alike at the start and at the end are the same rows; between them, by their place.
   let head = 0
-  while (head < old.length && head < cells.length && sameRow(old[head]!, cells[head]!)) head++
+  while (head < old.length && head < kept && sameRow(old[head]!, cells[head]!)) head++
   let tail = 0
   while (
-    tail < Math.min(old.length, cells.length) - head &&
-    sameRow(old.at(-1 - tail)!, cells.at(-1 - tail)!)
+    tail < Math.min(old.length, kept) - head &&
+    sameRow(old.at(-1 - tail)!, cells[kept - 1 - tail]!)
   ) {
     tail++
   }
@@ -149,20 +185,23 @@ export function csvOver(file: string, cells: readonly CsvCell[][]): string {
   const wider = Math.max(0, width - fileWidth) - Math.max(0, fileFilled - width)
   const lineEnd = rows.find((row) => row.end !== '')?.end ?? '\r\n'
   const out = cells.map((line, i): Row => {
-    const inTail = i >= cells.length - tail
-    const from = inTail
-      ? old[i - cells.length + old.length]
-      : i < old.length - tail
-        ? old[i]
-        : undefined
+    const past = i >= kept
+    const from = past
+      ? after[i - kept]
+      : i >= kept - tail
+        ? old[i - kept + old.length]
+        : i < old.length - tail
+          ? old[i]
+          : undefined
     if (from && blank(from) && line.every((cell) => cell.text === '')) return from
-    const count = from
-      ? Math.max(
-          from.fields.length + wider,
-          filled(line, (cell) => cell.text === ''),
-          1,
-        )
-      : Math.max(width, fileWidth + wider)
+    const count =
+      from && !past
+        ? Math.max(
+            from.fields.length + wider,
+            filled(line, (cell) => cell.text === ''),
+            1,
+          )
+        : Math.max(width, fileWidth + wider, past && from ? from.fields.length : 0)
     const fields = Array.from({ length: count }, (_, col): Field => {
       const was = from?.fields[col]
       const cell = line[col] ?? EMPTY
@@ -173,7 +212,7 @@ export function csvOver(file: string, cells: readonly CsvCell[][]): string {
     })
     return { fields, end: from?.end ?? lineEnd }
   })
-  const all = [...out, ...after]
+  const all = [...out, ...after.slice(cells.length - kept)]
   const endless = rows.at(-1)?.end === ''
   return (
     bom +

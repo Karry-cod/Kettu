@@ -2,15 +2,18 @@
 
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import type { RunningWork, TurnWaitState } from '@shared/agent-host'
+import type { SessionGoal } from '@shared/session-goal'
 import type {
   AgentLimitWindow,
+  HostBridgeTarget,
   HostTargetProject,
   RemoteSessionSummary,
 } from '@shared/host-dispatch'
 import { WORKTREE_DEFAULT_REPO_LIMIT } from '@shared/git'
+import { hostStateText } from '@shared/host-reach'
 import { isReadOnlyModeValue } from '@shared/permission-modes'
 import type { SessionUsage } from '@shared/thread'
-import type { OfferedModel } from '../started-options'
+import type { OfferedModel, OfferedServiceTier } from '../started-options'
 import type {
   SessionContextUsage,
   IdleChildSummary,
@@ -28,7 +31,7 @@ export function contextUsageOf(usage: SessionUsage | null | undefined): SessionC
   if (!usage || usage.pending || !Number.isFinite(usage.used)) return null
   const used = Math.max(0, Math.round(usage.used))
   const size = Number.isFinite(usage.size) ? Math.max(0, Math.round(usage.size)) : 0
-  if (size > 0) return { used, size, percent: Math.round((used / size) * 100) }
+  if (size > 0) return { used, size, percent: Math.min(100, Math.round((used / size) * 100)) }
   if (used > 0) return { used, size: null, percent: null }
   return null
 }
@@ -239,9 +242,43 @@ export function formatTargetProjectText(project: HostTargetProject): string {
   return `${project.name} (${project.path}, multi-repo: ${count} repos, default worktree: ${defaultHint}${branchHint}${reposPart})`
 }
 
-export function modelsText(models: readonly OfferedModel[]): string {
+export interface ListAgentModel {
+  id: string
+  name: string
+  efforts: string[] | null
+  service_tiers?: OfferedServiceTier[]
+}
+
+export function mapListAgentModels(
+  models: readonly OfferedModel[] | null,
+): ListAgentModel[] | null {
+  if (!models) return null
+  return models.map((model) => ({
+    id: model.id,
+    name: model.name,
+    efforts: model.efforts,
+    ...(model.serviceTiers && model.serviceTiers.length > 0
+      ? { service_tiers: model.serviceTiers }
+      : {}),
+  }))
+}
+
+export function modelsText(models: readonly ListAgentModel[]): string {
+  const firstKey = models[0]?.service_tiers?.map((tier) => tier.id).join(',') ?? ''
+  const hasVaryingTiers =
+    models.some((model) => (model.service_tiers?.length ?? 0) > 0) &&
+    models.some(
+      (model) => (model.service_tiers?.map((tier) => tier.id).join(',') ?? '') !== firstKey,
+    )
   return models
-    .map((model) => (model.efforts ? `${model.id} [${model.efforts.join(', ')}]` : model.id))
+    .map((model) => {
+      const details: string[] = []
+      if (model.efforts) details.push(model.efforts.join(', '))
+      if (hasVaryingTiers && model.service_tiers && model.service_tiers.length > 0) {
+        details.push(`tiers: ${model.service_tiers.map((tier) => tier.id).join(', ')}`)
+      }
+      return details.length > 0 ? `${model.id} [${details.join('; ')}]` : model.id
+    })
     .join(', ')
 }
 
@@ -251,7 +288,7 @@ export function modelsText(models: readonly OfferedModel[]): string {
  * `'its turn'` when `session.status` already reports a working status.
  */
 export function sessionActiveWork(
-  session: Pick<ToolSession, 'id' | 'status' | 'waitingRequests' | 'stillRunning'>,
+  session: Pick<ToolSession, 'id' | 'status' | 'waitingRequests' | 'stillRunning' | 'goal'>,
   work?: readonly RunningWork[],
 ): SessionActiveWork {
   const skipOwnTurn = WORKING.has(session.status)
@@ -292,6 +329,7 @@ export function sessionActiveWork(
     }
     const waitingRequests =
       Math.max(ownWaitingFromWork, session.waitingRequests ?? 0) + descendantWaiting
+    if (session.goal?.status === 'active') runningWork.push('active goal')
     return { waitingRequests, runningWork }
   }
   const waitingRequests = Math.max(0, session.waitingRequests ?? 0)
@@ -320,7 +358,38 @@ export function sessionActiveWork(
       runningWork.push('background work')
     }
   }
+  if (session.goal?.status === 'active') runningWork.push('active goal')
   return { waitingRequests, runningWork }
+}
+
+export function goalHeaderText(goal: SessionGoal | null | undefined): string {
+  if (!goal) return ''
+  const parts: string[] = [goal.status]
+  if (goal.inherited) parts.push('inherited')
+  if (goal.actor) parts.push(`by ${goal.actor}`)
+  if (goal.terminalReason) parts.push(goal.terminalReason)
+  return `, goal: ${parts.join(', ')}`
+}
+
+function goalInfoOf(goal: SessionGoal): Record<string, unknown> {
+  return {
+    ...(goal.goalId ? { goal_id: goal.goalId } : {}),
+    objective: goal.objective,
+    ...(goal.completionCriterion ? { completion_criterion: goal.completionCriterion } : {}),
+    status: goal.status,
+    turns_used: goal.turnsUsed,
+    tokens_used: goal.tokensUsed,
+    wall_clock_ms: goal.wallClockMs,
+    budget: {
+      token_budget: goal.budget.tokenBudget,
+      turn_budget: goal.budget.turnBudget,
+      wall_clock_budget_ms: goal.budget.wallClockBudgetMs,
+      over_budget: goal.budget.overBudget,
+    },
+    ...(goal.terminalReason ? { terminal_reason: goal.terminalReason } : {}),
+    ...(goal.actor ? { actor: goal.actor } : {}),
+    ...(goal.inherited ? { inherited: true } : {}),
+  }
 }
 
 export function sessionLine(
@@ -339,6 +408,9 @@ export function sessionLine(
       ? [`waiting: ${count(activeWork.waitingRequests, 'request', 'requests')}`]
       : []),
     ...(nonWaitingWork.length > 0 ? [`running: ${listed(nonWaitingWork)}`] : []),
+    ...(session.goal
+      ? [`goal: ${session.goal.status}${session.goal.actor ? ` (${session.goal.actor})` : ''}`]
+      : []),
     ...(extra?.hostName ? [`host: ${extra.hostName}`] : []),
     ...(extra?.showProject && session.projectPath
       ? [`project: ${basenameOf(session.projectPath)}`]
@@ -409,7 +481,7 @@ export function infoOf(
       ? {
           model_wait: {
             since: iso(wait.since),
-            idle_ms: Math.max(0, now - wait.since),
+            idle_ms: Math.max(0, Math.round(now - wait.since)),
             ...(wait.attempt !== undefined ? { attempt: wait.attempt } : {}),
             ...(wait.maxAttempts !== undefined ? { max_attempts: wait.maxAttempts } : {}),
             ...(wait.error ? { error: wait.error } : {}),
@@ -418,6 +490,7 @@ export function infoOf(
         }
       : {}),
     ...(session.error ? { error: session.error } : {}),
+    ...(session.goal ? { goal: goalInfoOf(session.goal) } : {}),
     ...(session.worktreeGone ? { worktree_gone: true } : {}),
     ...(session.worktreePath ? { worktree_path: session.worktreePath } : {}),
     ...(session.worktreeBranch ? { branch: session.worktreeBranch } : {}),
@@ -466,6 +539,7 @@ export function summaryToToolSession(
     ...(summary.status === 'running' && summary.modelWait ? { modelWait: summary.modelWait } : {}),
     ...(summary.permissionCount > 0 ? { waitingRequests: summary.permissionCount } : {}),
     ...(summary.stillRunning ? { stillRunning: summary.stillRunning } : {}),
+    ...(summary.goal ? { goal: summary.goal } : {}),
     ...(error ? { error } : {}),
     ...(worktreeGone ? { worktreeGone: true } : {}),
     ...(activeWorktree ? { worktreePath: activeWorktree.cwd ?? activeWorktree.path } : {}),
@@ -483,4 +557,19 @@ export function summaryToToolSession(
     ...(summary.bot?.visibility ? { botVisibility: summary.bot.visibility } : {}),
     origin: summary.origin,
   }
+}
+
+/** A computer as `list_targets` lists it, with its projects and agents. */
+export function targetLine(target: HostBridgeTarget): string {
+  const tag = target.self ? 'this computer' : 'paired remote'
+  const load = target.load ? `, working: ${target.load.workingSessions}` : ''
+  const projects = target.projects.map(formatTargetProjectText).join(', ') || '(none)'
+  const agents =
+    target.agents.map((a) => `${a.id}${a.status === 'ready' ? '' : ` [${a.status}]`}`).join(', ') ||
+    '(none)'
+  return (
+    `- ${target.name} [host: ${target.hostId ?? 'local'}, ${tag}, ${target.platform}, ${hostStateText(target)}${load}]\n` +
+    `  projects: ${projects}\n` +
+    `  agents: ${agents}`
+  )
 }

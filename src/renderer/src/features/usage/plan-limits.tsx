@@ -156,11 +156,14 @@ function formatUnit(unit: string, t: TFunction<'usage'>): string {
 const canSpendReset = (resets: UsageCard['resets']): boolean =>
   Boolean(resets?.each?.length) && (resets!.error === null || resets!.error === 'failed')
 
+const GOOGLE_VERIFY_FALLBACK_URL = 'https://myaccount.google.com/security'
+
 interface CardFailureSummary {
   kind: QuotaReadErrorKind | null
   summary: string
   title: string | null
   verifyUrl: string | null
+  verifyFallback: boolean
   learnMoreUrl: string | null
 }
 
@@ -175,6 +178,7 @@ function formatCardFailure(card: UsageCard, t: TFunction<'usage'>): CardFailureS
       summary: t('limits.failedNote'),
       title: null,
       verifyUrl: null,
+      verifyFallback: false,
       learnMoreUrl: null,
     }
   }
@@ -197,11 +201,21 @@ function formatCardFailure(card: UsageCard, t: TFunction<'usage'>): CardFailureS
         : t('limits.failedNote')
       break
   }
+  const isAntigravity = card.harnessId === 'antigravity'
+  const verifyUrl =
+    classified.kind === 'verify-account'
+      ? (classified.verifyUrl ?? (isAntigravity ? GOOGLE_VERIFY_FALLBACK_URL : null))
+      : null
+  const verifyFallback =
+    classified.kind === 'verify-account' &&
+    isAntigravity &&
+    verifyUrl === GOOGLE_VERIFY_FALLBACK_URL
   return {
     kind: classified.kind,
     summary,
     title: classified.detail,
-    verifyUrl: classified.verifyUrl,
+    verifyUrl,
+    verifyFallback,
     learnMoreUrl: classified.learnMoreUrl,
   }
 }
@@ -1222,15 +1236,17 @@ function QuotaAccountCard({
   const hasUncoveredReached = windows.some((w) => w.analysis.reached && !w.analysis.covered)
   const hasWindowBody =
     reading || card.state === 'notYet' || windows.length > 0 || unmeasured.length > 0
-  const hasFooter = resets !== null || balances.length > 0 || failed
+  const awaitsRun = card.awaitsRun ? t('limits.awaitsRun', { name: card.awaitsRun }) : null
   // Nothing to show yet takes one line, with the reason.
   const nothingYet =
     card.state === 'notYet' &&
     windows.length === 0 &&
     unmeasured.length === 0 &&
     balances.length === 0
-      ? t(card.noPlanUsage ? 'quota.noPlanUsage' : 'quota.notYetLong')
+      ? (awaitsRun ?? t(card.noPlanUsage ? 'quota.noPlanUsage' : 'quota.notYetLong'))
       : null
+  const footNote = nothingYet === null ? awaitsRun : null
+  const hasFooter = resets !== null || balances.length > 0 || failed || footNote !== null
 
   const shortcuts = sortable ? 'Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight' : undefined
   const tags = [
@@ -1289,7 +1305,7 @@ function QuotaAccountCard({
               ? t('limits.reading')
               : card.state === 'notYet'
                 ? (nothingYet ?? t('quota.notYetLong'))
-                : null
+                : awaitsRun
         }
         error={failure?.summary}
         age={staleAge}
@@ -1451,6 +1467,7 @@ function QuotaAccountCard({
               balances={balances}
               failed={failed}
               failure={failure}
+              note={footNote}
               hasBodyAbove={hasWindowBody}
               hasUncoveredReached={hasUncoveredReached}
               now={now}
@@ -1692,9 +1709,21 @@ function failureHelp(
   if (failure.kind === 'verify-account') {
     if (failure.verifyUrl) {
       return (
-        <a href={failure.verifyUrl} target="_blank" rel="noreferrer" className="k-u-qfoot__link">
-          {t('quota.failure.verifyAction')}
-        </a>
+        <>
+          <a href={failure.verifyUrl} target="_blank" rel="noreferrer" className="k-u-qfoot__link">
+            {t('quota.failure.verifyAction')}
+          </a>
+          {failure.verifyFallback && (
+            <>
+              {' · '}
+              <Trans
+                t={t}
+                i18nKey="quota.failure.verifyFallbackHint"
+                components={{ code: <code className="k-code" /> }}
+              />
+            </>
+          )}
+        </>
       )
     }
     if (failure.learnMoreUrl) {
@@ -1736,6 +1765,7 @@ function QuotaCardFooter({
   balances,
   failed,
   failure,
+  note: footNote,
   hasBodyAbove,
   hasUncoveredReached,
   now,
@@ -1748,6 +1778,8 @@ function QuotaCardFooter({
   balances: readonly ProviderBalance[]
   failed: boolean
   failure: CardFailureSummary | null
+  /** What the readings wait for, which is no failure. */
+  note: string | null
   hasBodyAbove: boolean
   hasUncoveredReached: boolean
   now: number
@@ -1812,6 +1844,22 @@ function QuotaCardFooter({
           </div>
         )
       })}
+      {footNote && (
+        <div className="contents">
+          <div className="k-u-qfoot__err">
+            <span className="k-u-qfoot__hint">
+              <span>{footNote}</span>
+              {card.readAt !== null && (
+                <>
+                  <span aria-hidden>·</span>
+                  <span>{t('limits.lastRead', { ago: longAgo(card.readAt, now) })}</span>
+                </>
+              )}
+            </span>
+          </div>
+          <span aria-hidden />
+        </div>
+      )}
       {failed && (
         <div className="contents">
           <div className="k-u-qfoot__err">

@@ -2,8 +2,10 @@ import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
 import { TooltipProvider } from '@renderer/components/ui/tooltip'
 import { ActivityBar } from '@renderer/features/sidebar/activity-bar'
+import { useSidebarNav } from '@renderer/features/sidebar/sidebar-nav'
 import { newSession } from '@renderer/app/actions'
 import { applyLanguage } from '@renderer/lib/i18n'
+import { useAgentInboxStore } from '@renderer/stores/agent-inbox'
 import { useBotsStore } from '@renderer/stores/bots'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useSettingsStore } from '@renderer/stores/settings'
@@ -19,6 +21,7 @@ import { mountGuard, seedStores, settle } from './fixtures'
 
 afterEach(() => {
   cleanup()
+  useAgentInboxStore.setState({ byId: {}, hosts: {}, loadedHosts: {}, loaded: false })
 })
 
 function setupActivityEnv(locale: 'en' | 'zh-CN' = 'en') {
@@ -103,7 +106,36 @@ describe('ActivityBar Sessions button', () => {
       )
       expect(items[0]).toBe('newSession')
       expect(items[1]).toBe('sessions')
-      expect(items[2]).toBe('overview')
+      // Inbox is hidden while there are no messages; seeding one brings `overview` right after Sessions.
+      expect(items[2]).toBe('artifacts')
+      expect(items).not.toContain('overview')
+
+      act(() => {
+        useAgentInboxStore.setState({
+          byId: {
+            'ab-msg-1': {
+              id: 'ab-msg-1',
+              sessionId: session.id,
+              kind: 'report',
+              renderKind: 'report',
+              title: 'First message arrived',
+              taskTitle: 'Session',
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+              unread: true,
+              status: 'open',
+            },
+          },
+          hosts: { 'ab-msg-1': null },
+          loadedHosts: { local: true },
+          loaded: true,
+        })
+      })
+      await settle()
+      const itemsWithInbox = Array.from(
+        container.querySelectorAll<HTMLButtonElement>('[data-ab-item]'),
+      ).map((el) => el.dataset.abItem)
+      expect(itemsWithInbox[2]).toBe('overview')
 
       const sessionsBtn = container.querySelector<HTMLButtonElement>('[data-ab-item="sessions"]')!
       expect(sessionsBtn.hasAttribute('data-page')).toBe(false)
@@ -314,7 +346,7 @@ describe('ActivityBar Sessions button', () => {
       act(() => {
         fireEvent.keyDown(nav, { key: 'ArrowDown' })
       })
-      expect((document.activeElement as HTMLElement | null)?.dataset.abItem).toBe('overview')
+      expect((document.activeElement as HTMLElement | null)?.dataset.abItem).toBe('artifacts')
       act(() => {
         fireEvent.keyDown(nav, { key: 'ArrowUp' })
       })
@@ -346,6 +378,44 @@ describe('ActivityBar Sessions button', () => {
 
       guard.expectNoCrash('ActivityBar Sessions signals & keyboard')
     } finally {
+      guard.restore()
+    }
+  })
+
+  it('reflects rebound newSession shortcut in ActivityBar and Classic sidebar nav (#11859)', async () => {
+    setupActivityEnv('en')
+    useSettingsStore.setState((s) => ({
+      settings: {
+        ...s.settings,
+        shortcuts: { ...s.settings.shortcuts, overrides: { newSession: 'F1' } },
+      },
+    }))
+
+    function ClassicNavEndProbe() {
+      const { nav } = useSidebarNav()
+      const item = nav?.find((entry) => entry.id === 'newSession')
+      return <div data-testid="classic-new-session-end">{item?.end}</div>
+    }
+
+    const { container, guard } = renderActivityBar()
+    const classic = render(<ClassicNavEndProbe />)
+    try {
+      await settle()
+      const newBtn = container.querySelector<HTMLButtonElement>('[data-ab-item="newSession"]')!
+      expect(newBtn.getAttribute('aria-label')).toBe('New session F1')
+      expect(newBtn.getAttribute('aria-label')).not.toContain('⌘N')
+      expect(newBtn.getAttribute('aria-label')).not.toContain('Ctrl+N')
+      expect(newBtn.getAttribute('aria-keyshortcuts')).toBe('F1')
+
+      const classicEnd = classic.getByTestId('classic-new-session-end')
+      expect(classicEnd.textContent).toBe('F1')
+
+      guard.expectNoCrash('New session rebound shortcut')
+    } finally {
+      classic.unmount()
+      useSettingsStore.setState((s) => ({
+        settings: { ...s.settings, shortcuts: { ...s.settings.shortcuts, overrides: {} } },
+      }))
       guard.restore()
     }
   })

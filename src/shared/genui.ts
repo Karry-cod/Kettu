@@ -4,9 +4,11 @@
 
 import {
   findDocumentHeadTarget,
+  findForbiddenSandboxedResourceTag,
   injectSandboxedHtmlHead,
   safeInlineJson,
 } from './sandbox-html-inject'
+import { GENUI_WHEEL_BRIDGE_SCRIPT } from './genui-wheel'
 
 export const GENUI_FORMAT = 1
 
@@ -86,8 +88,11 @@ export const GENUI_SANDBOX_CSP =
   "img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; " +
   "base-uri 'none'; frame-src 'none'; object-src 'none'"
 
-/** Upper bound in UTF-8 bytes for an assembled Tier-2 GenUI HTML document registered with main. */
-export const GENUI_FRAME_MAX_HTML_BYTES = 512 * 1024
+/**
+ * Upper bound in UTF-8 bytes for the assembled document of a card registered with main: a page of
+ * an agent's own, or one from the Marketplace with its pictures and fonts in it.
+ */
+export const GENUI_FRAME_MAX_HTML_BYTES = 4 * 1024 * 1024
 
 export type GenUiScalar = string | number | boolean | null
 export type GenUiValue = GenUiScalar | string[]
@@ -1828,11 +1833,19 @@ export function validateGenUiHtml(input: unknown): GenUiValidationResult<string>
       error: `html exceeds ${GENUI_LIMITS.maxHtmlBytes} bytes (use create_artifact for larger pages).`,
     }
   }
-  if (/<script\b[^>]*\bsrc\s*=/i.test(input)) {
+  const forbidden = findForbiddenSandboxedResourceTag(input)
+  if (forbidden === 'script') {
     return {
       ok: false,
       error:
         'External <script src="..."> tags are blocked in inline GenUI sandboxes; inline your JS/SVG/Canvas or use create_artifact.',
+    }
+  }
+  if (forbidden === 'frame_or_object') {
+    return {
+      ok: false,
+      error:
+        'External frames, embeds, and objects (<iframe/frame/embed src>, <object data>) stay empty in offline sandboxes. Draw it inline with HTML/SVG/Canvas, or share the link in your reply.',
     }
   }
   return { ok: true, value: input }
@@ -1865,6 +1878,12 @@ export interface GenUiHostTheme {
   vars: Record<string, string>
 }
 
+/** Clamps a GenUI iframe height while keeping subpixel precision to avoid DPI rounding jitter. */
+export function clampGenUiHeight(height: number): number {
+  const clamped = Math.max(GENUI_LIMITS.minHeightPx, Math.min(GENUI_LIMITS.maxHeightPx, height))
+  return Math.round(clamped * 100) / 100
+}
+
 /** Builds the offline CSP `<meta>`, base styles, and `window.kettuGenUi` bridge `<script>`. */
 export function buildGenUiBridgeScript(
   token: string,
@@ -1877,7 +1896,7 @@ export function buildGenUiBridgeScript(
   const safeTheme = safeInlineJson(theme)
   return `<meta http-equiv="Content-Security-Policy" content="${GENUI_SANDBOX_CSP}" />
 <style data-kettu-genui-base>
-  :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", sans-serif; }
+  :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
   html, body { margin: 0; padding: 0; background: transparent; color: var(--text-primary, inherit); font-size: 13px; line-height: 1.5; }
   *, *::before, *::after { box-sizing: border-box; }
 </style>
@@ -1978,11 +1997,23 @@ export function buildGenUiBridgeScript(
     }
   });
 
+  var lastHeight = 0;
   function reportHeight() {
     var body = document.body;
     if (!body) return;
-    var h = Math.ceil(Math.max(body.scrollHeight, body.offsetHeight));
-    if (h > 0) post('resize', { height: h });
+    // Measure exact subpixel box height so 125%/150% DPI scaling does not oscillate between integers.
+    var root = document.documentElement;
+    var exact = Math.max(
+      root ? root.getBoundingClientRect().height : 0,
+      body.getBoundingClientRect().height
+    );
+    var scroll = body.scrollHeight;
+    var raw = scroll > exact + 1 ? scroll : exact;
+    if (!(raw > 0)) return;
+    var h = Math.round(raw * 100) / 100;
+    if (Math.abs(h - lastHeight) < 0.25) return;
+    lastHeight = h;
+    post('resize', { height: h });
   }
 
   window.addEventListener('DOMContentLoaded', function () {
@@ -1991,7 +2022,7 @@ export function buildGenUiBridgeScript(
       new ResizeObserver(reportHeight).observe(document.body);
     }
   });
-  window.addEventListener('load', reportHeight);
+  window.addEventListener('load', reportHeight);${GENUI_WHEEL_BRIDGE_SCRIPT}
 })();
 </script>`
 }
@@ -2012,7 +2043,7 @@ export function buildGenUiSandboxedSrcDoc(
 export function wrapDecisionSandboxedHtml(html: string): string {
   const csp =
     `<meta http-equiv="Content-Security-Policy" content="${GENUI_SANDBOX_CSP}">` +
-    '<style>:root{color-scheme:light}html,body{margin:0;padding:0;background:Canvas;color:CanvasText;font-family:-apple-system,BlinkMacSystemFont,"Inter","PingFang SC",sans-serif;overflow:hidden}*,*::before,*::after{box-sizing:border-box}</style>'
+    '<style>:root{color-scheme:light}html,body{margin:0;padding:0;background:Canvas;color:CanvasText;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;overflow:hidden}*,*::before,*::after{box-sizing:border-box}</style>'
   return injectSandboxedHtmlHead(html, csp, { fragmentHeadPrefix: '<meta charset="utf-8">' })
 }
 
@@ -2052,7 +2083,7 @@ export function buildGenUiStandaloneArtifactHtml(
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>${escapeHtmlText(title)}</title>
 <style>
-  :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; }
+  :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
   body { margin: 0; padding: 20px; background: #ffffff; color: #1f1f1f; }
   @media (prefers-color-scheme: dark) { body { background: #141416; color: #ececef; } }
 </style>
@@ -2071,7 +2102,7 @@ ${html}
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>${escapeHtmlText(title)}</title>
 <style>
-  :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; }
+  :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
   body { margin: 0 auto; max-width: 760px; padding: 28px 24px; line-height: 1.6; color: #242426; background: #ffffff; }
   pre { padding: 14px; border-radius: 10px; background: #f5f5f7; overflow: auto; font-size: 13px; }
   @media (prefers-color-scheme: dark) { body { background: #141416; color: #ececef; } pre { background: #1f1f23; } }

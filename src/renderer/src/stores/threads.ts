@@ -1,6 +1,10 @@
 import { useEffect } from 'react'
 import { create } from 'zustand'
 import {
+  cleanupSettledCardDrafts,
+  pruneThreadCardDrafts,
+} from '@renderer/features/session/composer/card-draft-sync'
+import {
   applyPatches,
   coalescePatches,
   hasToolDigest,
@@ -47,6 +51,7 @@ import { toolFileChange } from '@renderer/features/session/media/tool-changes'
 import { forgetOutline, invalidateOutlines } from '@renderer/features/session/outline/outline-cache'
 import { forgetReadingPosition } from '@renderer/features/session/reading-position'
 import { shareSignatureSlot } from '@renderer/features/session/thread-items'
+import { KeepTrying, timedOut } from '@renderer/lib/keep-trying'
 import { isPageHidden, subscribePageVisibility } from '@renderer/lib/page-visibility'
 import { sessionFolder } from '@renderer/lib/session-folder'
 import {
@@ -56,6 +61,19 @@ import {
   type ThreadFlushMode,
 } from './frame-batch'
 import { useSessionsStore } from './sessions'
+import { reconcilePendingSwitch } from './agent-switch'
+import {
+  KEEP_OBSERVED_DESKTOP,
+  KEEP_OBSERVED_WEB,
+  KEEP_WATCHED_DESKTOP,
+  KEEP_WATCHED_WEB,
+  MAX_KEEP_OBSERVED_DESKTOP,
+  MAX_KEEP_OBSERVED_WEB,
+  MAX_KEEP_WATCHED_DESKTOP,
+  pickObservedDrops,
+} from './thread-watch'
+import { createThreadPrefetcher } from './thread-prefetch'
+import { trimBackgroundReplica } from './thread-trim'
 import { translateFinishedThought, useThoughtTranslationsStore } from './thought-translations'
 import { clearSessionContext } from './usage'
 
@@ -148,21 +166,19 @@ interface ThreadsStore {
 
 export const useThreadsStore = create<ThreadsStore>()(() => ({ replicas: {} }))
 
-/** 最近查看并保持观察的会话数：桌面端提升至 8 以覆盖多并发切换，并额外豁免运行中会话（硬上限 12）。 */
-const KEEP_WATCHED_DESKTOP = 8
-const MAX_KEEP_WATCHED_DESKTOP = 12
-const KEEP_WATCHED_WEB = 1
-/**
- * 非置顶且非运行中的后台缓存会话保留的尾部条目上限（高于单页 PAGE_LIMIT=500，避免单页或
- * 单次补屏会话在切走时被立刻淘汰）；超限时优先按分页边界裁剪回尾部窗口并更新 `older` 游标。
- */
 export const MAX_BACKGROUND_REPLICA_ENTRIES = 1_000
 const isWebClient = (): boolean =>
   typeof window !== 'undefined' &&
   (window as { kettu?: { client?: string } }).kettu?.client === 'web'
 const keepWatchedLimit = (): number => (isWebClient() ? KEEP_WATCHED_WEB : KEEP_WATCHED_DESKTOP)
+const observedLimits = () =>
+  isWebClient()
+    ? { soft: KEEP_OBSERVED_WEB, hard: MAX_KEEP_OBSERVED_WEB }
+    : { soft: KEEP_OBSERVED_DESKTOP, hard: MAX_KEEP_OBSERVED_DESKTOP }
 
 const watched: string[] = [] // most recent last
+const observed: string[] = [] // secondary card observers, disjoint from `watched`
+const rewatches = new KeepTrying()
 // The sessions the split shows, folded panes included; they stay watched however many there are.
 let pinned: string[] = []
 let pinnedSet = new Set<string>()
@@ -421,6 +437,13 @@ export function isFresh(sessionId: string, entryId: string): boolean {
   return at !== undefined && performance.now() - at < FRESH_FOR_MS
 }
 
+let openFailed: ((sessionId: string, error: unknown) => unknown) | null = null
+
+/** Hears of each session that did not open, whose own view shows the error meanwhile. */
+export function registerOpenFailed(heard: (sessionId: string, error: unknown) => unknown): void {
+  openFailed = heard
+}
+
 function setReplica(sessionId: string, replica: Replica): void {
   useThreadsStore.setState((s) => ({ replicas: { ...s.replicas, [sessionId]: replica } }))
 }
@@ -429,6 +452,9 @@ function fetchSnapshot(
   sessionId: string,
   method: 'sessions.open' | 'sessions.snapshot',
   preserveGap = false,
+  // Told how it failed, for a caller that tries again; the replica says so either way.
+  failed?: (error: unknown) => void,
+  silent?: () => boolean,
 ): Promise<void> {
   const gen = ensureReplicaGen(sessionId)
   const existing = snapshotsInFlight.get(sessionId)
@@ -462,6 +488,13 @@ function fetchSnapshot(
     .catch((error: unknown) => {
       clear()
       if (!isCurrentReplicaGen(sessionId, gen)) return
+      if (silent?.()) {
+        prefetcher.forget(sessionId)
+        invalidateReplica(sessionId)
+        void host('sessions.unwatch', { sessionId }).catch(() => {})
+        clearSessionBuffers(sessionId)
+        return
+      }
       const latest = useThreadsStore.getState().replicas[sessionId]
       setReplica(sessionId, {
         ...EMPTY,
@@ -470,6 +503,8 @@ function fetchSnapshot(
         status: 'error',
         error: errorMessage(error),
       })
+      openFailed?.(sessionId, error)
+      failed?.(error)
     })
     .finally(clear)
   entry.run = run
@@ -570,11 +605,15 @@ function receiveSnapshot(
     writingStalled,
     clockOffset: clockOffsetOf(snapshot),
   })
+  reconcilePendingSwitch(sessionId, state.session)
   // The snapshot does not say which tools finished since this window last followed the thread.
   const advanced = seq > (previous?.seq ?? 0) || previous?.epoch !== snapshot.epoch
   if (previous?.state ? advanced : isTurnRunning(state.session)) {
     markSessionMediaStale(sessionId, mediaFolders(sessionId, state))
     if (!isTurnRunning(state.session)) recheckStaleMedia()
+  }
+  if (gap === null) {
+    pruneThreadCardDrafts(sessionId, state)
   }
   scheduleWritingStallCheck(now)
   if (overflowed) {
@@ -711,8 +750,9 @@ function flush(mode: ThreadFlushMode = 'all'): void {
 
   for (const batch of batches) {
     const replica = (next ?? replicas)[batch.sessionId]
-    if (!replica) continue
-    if (!replica.state || currentSnapshotInFlight(batch.sessionId)) {
+    const inFlight = currentSnapshotInFlight(batch.sessionId)
+    if (!replica && !inFlight) continue
+    if (!replica?.state || inFlight) {
       if (pendingOverflow.has(batch.sessionId)) continue
       const list = pending.get(batch.sessionId) ?? []
       if (list.length >= MAX_PENDING_BATCHES) {
@@ -799,6 +839,8 @@ function flush(mode: ThreadFlushMode = 'all'): void {
         writingStalled,
       }
       noteMediaChanges(batch.sessionId, prevState, state, batch.patches)
+      cleanupSettledCardDrafts(batch.sessionId, prevState, state, batch.patches, resets)
+      reconcilePendingSwitch(batch.sessionId, state.session)
     } catch (error) {
       if (!(error instanceof UnknownEntryError)) console.error(error)
       refetch.add(batch.sessionId)
@@ -1549,73 +1591,49 @@ function isActiveReplica(replica: Replica | undefined): boolean {
   return status === 'running' || status === 'awaiting_permission' || status === 'starting'
 }
 
-function trimBackgroundReplica(sessionId: string, replica: Replica): Replica | null {
-  const state = replica.state
-  if (!state) return null
-  if (replica.gap && replica.gap.beforeEntryId in state.byId) {
-    const keptState = replacePrefixBefore(state, replica.gap.beforeEntryId, [])
-    pageBoundaries.delete(sessionId)
-    bumpWindowEpoch(sessionId)
-    return {
-      ...replica,
-      state: keptState,
-      older: replica.gap.before,
-      loadingOlder: false,
-      olderFailure: null,
-      gap: null,
+function evictPrefetchedReplicas(dropped: ReadonlySet<string>): void {
+  for (const sessionId of dropped) {
+    invalidateReplica(sessionId)
+    void host('sessions.unwatch', { sessionId }).catch(() => {})
+    clearSessionBuffers(sessionId)
+  }
+  useThreadsStore.setState((s) => {
+    let changed = false
+    const next = { ...s.replicas }
+    for (const sessionId of dropped) {
+      if (sessionId in next) {
+        delete next[sessionId]
+        changed = true
+      }
     }
-  }
-  const boundaries = pageBoundaries.get(sessionId)
-  if (!boundaries || boundaries.length === 0) return null
+    return changed ? { replicas: next } : s
+  })
+}
 
-  const { order, byId } = state
-  const valid: { entryId: string; older: number; cutIndex: number }[] = []
-  for (const boundary of boundaries) {
-    if (!(boundary.entryId in byId)) continue
-    const cutIndex = order.indexOf(boundary.entryId)
-    if (cutIndex > 0 && cutIndex < order.length) {
-      valid.push({ entryId: boundary.entryId, older: boundary.older, cutIndex })
-    }
-  }
-  if (valid.length === 0) {
-    pageBoundaries.delete(sessionId)
-    return null
-  }
-  valid.sort((a, b) => a.cutIndex - b.cutIndex)
+const prefetcher = createThreadPrefetcher({
+  isWeb: isWebClient,
+  isTracked: (id) => watched.includes(id) || observed.includes(id),
+  isPinned: (id) => pinnedSet.has(id),
+  hasLiveViewer: (id) => liveViewers.has(id),
+  replicaStatus: (id) => useThreadsStore.getState().replicas[id]?.status ?? null,
+  hasInFlightSnapshot: (id) => Boolean(currentSnapshotInFlight(id)),
+  startFetch: (sessionId) => {
+    ensureReplicaGen(sessionId)
+    const watching = host('sessions.watch', { sessionId }).catch(() => {})
+    const fetching = fetchSnapshot(sessionId, 'sessions.open', false, undefined, () =>
+      prefetcher.isPrefetchOnly(sessionId),
+    )
+    return Promise.all([watching, fetching]).then(() => {})
+  },
+  evictReplica: evictPrefetchedReplicas,
+})
 
-  const chosen =
-    valid.find((item) => order.length - item.cutIndex <= MAX_BACKGROUND_REPLICA_ENTRIES) ??
-    valid[valid.length - 1]!
-
-  const keptOrder = order.slice(chosen.cutIndex)
-  const keptById: Record<string, ThreadEntry> = {}
-  for (const id of keptOrder) {
-    const entry = byId[id]
-    if (entry) keptById[id] = entry
-  }
-
-  let trimmedPlan = replica.plan
-  for (let i = chosen.cutIndex - 1; i >= 0; i--) {
-    const entry = byId[order[i]!]
-    if (entry?.kind === 'plan') {
-      trimmedPlan = entry
-      break
-    }
-  }
-
-  const remainingBoundaries = valid
-    .filter((item) => item.cutIndex > chosen.cutIndex)
-    .map(({ entryId, older }) => ({ entryId, older }))
-  if (remainingBoundaries.length > 0) pageBoundaries.set(sessionId, remainingBoundaries)
-  else pageBoundaries.delete(sessionId)
-
-  return {
-    ...replica,
-    state: { session: state.session, order: keptOrder, byId: keptById },
-    older: chosen.older,
-    olderFailure: null,
-    plan: trimmedPlan,
-  }
+/**
+ * Speculatively warms a cold session's snapshot into the isolated prefetch pool without stealing
+ * focus, mutating `watched`/`pinned` state, or evicting active conversations.
+ */
+export function prefetchSession(sessionId: string): Promise<void> {
+  return prefetcher.prefetch(sessionId)
 }
 
 /**
@@ -1649,7 +1667,13 @@ function dropUnwatched(): void {
         continue
       }
       if (pagesInFlight.has(id) || gapInFlight.has(id) || currentSnapshotInFlight(id)) continue
-      const compact = trimBackgroundReplica(id, replica)
+      const compact = trimBackgroundReplica(
+        id,
+        replica,
+        MAX_BACKGROUND_REPLICA_ENTRIES,
+        pageBoundaries,
+        bumpWindowEpoch,
+      )
       if (compact) trimmed.set(id, compact)
       else dropped.add(id)
     }
@@ -1704,16 +1728,39 @@ function dropUnwatched(): void {
   })
 }
 
-/** Shows a session: watches it, loads its replica if needed, and keeps a few recent ones live. */
-export function focusSession(sessionId: string): Promise<void> {
-  const at = watched.indexOf(sessionId)
-  const wasWatched = at >= 0
-  if (at >= 0) watched.splice(at, 1)
-  watched.push(sessionId)
-  dropUnwatched()
+/** Evicts excess secondary card observers without touching user-watched or pinned sessions. */
+function dropObserved(): void {
+  const replicas = useThreadsStore.getState().replicas
+  const dropped = pickObservedDrops(observed, observedLimits(), {
+    isPinned: (id) => pinnedSet.has(id),
+    hasLiveViewer: (id) => liveViewers.has(id),
+    isActive: (id) => isActiveReplica(replicas[id]),
+  })
+  if (dropped.size === 0) return
+  for (let i = observed.length - 1; i >= 0; i--) {
+    const sessionId = observed[i]!
+    if (!dropped.has(sessionId)) continue
+    observed.splice(i, 1)
+    invalidateReplica(sessionId)
+    void host('sessions.unwatch', { sessionId }).catch(() => {})
+    clearSessionBuffers(sessionId)
+  }
+  useThreadsStore.setState((s) => {
+    let changed = false
+    const next = { ...s.replicas }
+    for (const sessionId of dropped) {
+      if (sessionId in next) {
+        delete next[sessionId]
+        changed = true
+      }
+    }
+    return changed ? { replicas: next } : s
+  })
+}
 
+function openTrackedSession(sessionId: string, wasTracked: boolean): Promise<void> {
   const replica = useThreadsStore.getState().replicas[sessionId]
-  if (wasWatched && replica?.status === 'ready') {
+  if (wasTracked && replica?.status === 'ready') {
     if (queuedLast.has(sessionId) || resync.has(sessionId)) {
       urgentSessions.add(sessionId)
       scheduleFrameFlush()
@@ -1722,15 +1769,40 @@ export function focusSession(sessionId: string): Promise<void> {
     return Promise.resolve()
   }
   ensureReplicaGen(sessionId)
-  if (!replica) {
-    setReplica(sessionId, { ...EMPTY, status: 'loading' })
-  } else if (replica.status === 'error') {
+  if (!replica) setReplica(sessionId, { ...EMPTY, status: 'loading' })
+  else if (replica.status === 'error')
     setReplica(sessionId, { ...replica, status: 'loading', error: null })
-  }
-  // Asked together: the host takes them in order, so it watches before it reads the snapshot.
   const watching = host('sessions.watch', { sessionId }).catch(() => {})
   const method = replica?.state ? 'sessions.snapshot' : 'sessions.open'
   return Promise.all([watching, fetchSnapshot(sessionId, method)]).then(() => {})
+}
+
+/** Shows a session: watches it, loads its replica if needed, and keeps a few recent ones live. */
+export function focusSession(sessionId: string): Promise<void> {
+  const at = watched.indexOf(sessionId)
+  if (at >= 0) watched.splice(at, 1)
+  const obsAt = observed.indexOf(sessionId)
+  if (obsAt >= 0) observed.splice(obsAt, 1)
+  const wasPrefetched = prefetcher.take(sessionId)
+  watched.push(sessionId)
+  dropUnwatched()
+  return openTrackedSession(sessionId, at >= 0 || obsAt >= 0 || wasPrefetched)
+}
+
+/** Watches a session for a secondary card without taking a user `watched` slot or evicting user chats. */
+export function observeSession(sessionId: string): Promise<void> {
+  const inWatched = watched.includes(sessionId)
+  let wasObserved = false
+  let wasPrefetched = false
+  if (!inWatched) {
+    const at = observed.indexOf(sessionId)
+    wasObserved = at >= 0
+    if (at >= 0) observed.splice(at, 1)
+    wasPrefetched = prefetcher.take(sessionId)
+    observed.push(sessionId)
+    dropObserved()
+  }
+  return openTrackedSession(sessionId, inWatched || wasObserved || wasPrefetched)
 }
 
 /**
@@ -1741,8 +1813,9 @@ export function focusSession(sessionId: string): Promise<void> {
  */
 export function rewatchAll(only?: (sessionId: string) => boolean): void {
   invalidateOutlines(only)
+  prefetcher.evictMatching(only)
   if (!only) legacyPageWindowHosts.clear()
-  for (const sessionId of [...watched]) {
+  for (const sessionId of [...watched, ...observed]) {
     if (only && !only(sessionId)) continue
     legacyPageWindowHosts.delete(sessionHost(sessionId) ?? '')
     const gen = bumpReplicaGen(sessionId)
@@ -1754,18 +1827,32 @@ export function rewatchAll(only?: (sessionId: string) => boolean): void {
     jumpTokens.delete(sessionId)
     clearInFlightEntries(sessionId)
     forgetOutline(sessionId)
-    void host('sessions.watch', { sessionId })
-      .catch(() => {})
-      .then(() => {
-        if (!isCurrentReplicaGen(sessionId, gen) || !watched.includes(sessionId)) return
-        return fetchSnapshot(sessionId, 'sessions.snapshot', false)
-      })
+    const shown = (): boolean =>
+      isCurrentReplicaGen(sessionId, gen) &&
+      (watched.includes(sessionId) || observed.includes(sessionId))
+    void rewatches.start(
+      sessionId,
+      async () => {
+        if (!shown()) return
+        const problems: unknown[] = []
+        const note = (error: unknown): void => void problems.push(error)
+        await host('sessions.watch', { sessionId }).catch(note)
+        if (!shown()) return
+        await fetchSnapshot(sessionId, 'sessions.snapshot', false, note)
+        const lost = problems.find(timedOut)
+        if (lost !== undefined) throw lost
+      },
+      { again: timedOut },
+    )
   }
 }
 
 export function forgetSession(sessionId: string): void {
   const at = watched.indexOf(sessionId)
   if (at >= 0) watched.splice(at, 1)
+  const obsAt = observed.indexOf(sessionId)
+  if (obsAt >= 0) observed.splice(obsAt, 1)
+  prefetcher.forget(sessionId)
   invalidateReplica(sessionId)
   clearSessionBuffers(sessionId)
   suggestionHolds.delete(sessionId)
@@ -2041,12 +2128,13 @@ export function showSending(
  */
 function isOwnMessage(sessionId: string, entry: ThreadEntry): entry is UserEntry {
   if (entry.kind !== 'user' || entry.from || entry.approval || entry.kettu) return false
+  // Another host gives this client an id of its own, so there any device's message counts.
+  if (sessionHost(sessionId) !== null) return Boolean(entry.device)
   if (isWebClient()) {
     if (!entry.device) return false
     const ownDeviceId = useWebHostStore.getState().host?.device.id ?? null
     return ownDeviceId === null || entry.device.id === ownDeviceId
   }
-  if (sessionHost(sessionId) !== null) return Boolean(entry.device)
   return !entry.device
 }
 

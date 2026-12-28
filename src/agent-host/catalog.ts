@@ -37,10 +37,12 @@ import { DEEPSEEK } from './agents/deepseek'
 import { DEVIN } from './agents/devin'
 import { DIMCODE } from './agents/dimcode'
 import { DIRAC } from './agents/dirac'
+import { DOUBAO } from './agents/doubao'
 import { DROID } from './agents/droid'
 import { fakeAgent } from './agents/fake-agent'
 import { FAST_AGENT } from './agents/fast-agent'
 import { GEMINI } from './agents/gemini'
+import { GITLAB_DUO } from './agents/gitlab-duo'
 import { GLM } from './agents/glm'
 import { GOOSE } from './agents/goose'
 import { GROK } from './agents/grok'
@@ -69,7 +71,7 @@ import { TRAE } from './agents/trae'
 import { VTCODE } from './agents/vtcode'
 import { ZCODE } from './agents/zcode'
 import { listArchiveInstalls, programPath, type InstalledArchive } from './archive-install'
-import type { BinaryInstalls } from './binary-install'
+import { npmShimUpdateCommand, type BinaryInstalls } from './binary-install'
 import {
   commandOf,
   fileState,
@@ -78,7 +80,10 @@ import {
   type InstalledPackage,
 } from './chosen-program'
 import type { AdapterLookup } from './codex-binary'
+import type { AgentConnection } from './connection'
 import { isDesktopAppBinary } from './desktop-app-binary'
+import type { HostedContext } from './driver'
+import type { OptionsFreshness } from './agent-manager/options-freshness'
 import { findCommand, findCommands, needsShell, type Env } from './find-command'
 import { inNpmRange, usable, type HarnessRule } from './harness-manifest'
 import { t, type HostKey } from './i18n'
@@ -89,6 +94,8 @@ import {
   isNodeScriptFile,
   packageCli,
   resolveNodeScriptCli,
+  SHIM_LIMIT,
+  shimTarget,
   type AdapterCli,
   type CliFiles,
   type CliProbe,
@@ -172,6 +179,9 @@ export type LaunchKind =
 /** How Kettu talks to an agent; each protocol has its driver in `drivers.ts`. */
 export type { AgentProtocol }
 
+/** Whether a harness's model catalog is cached agent-wide or per `(agent, folder)`. */
+export type ModelCatalogScope = 'agent' | 'folder'
+
 /**
  * An interface of the harness's own that an agent runs on in place of the definition's protocol
  * whenever it can. The definition's protocol runs instead for a version of the program outside
@@ -193,6 +203,12 @@ export interface AgentDefinition {
   registryId: string
   /** The plugin that added it, for one that is not Kettu's own. */
   plugin?: NonNullable<AgentStatus['plugin']>
+  /** The account elsewhere an external Bot stands for; no list of agents shows one. */
+  external?: {
+    connect(context: HostedContext): AgentConnection
+    /** It listens for what the assistant sends on its own, so it does not stop while idle. */
+    keepRunning(): boolean
+  }
   /** Variables its process gets and no command line shows, since they may hold secrets. */
   launchEnv?: Readonly<Record<string, string>>
   /** The protocol it speaks; ACP when not given. */
@@ -291,6 +307,16 @@ export interface AgentDefinition {
   /** What Kettu knows of the models it lists, for an agent that picks who does a workflow step. */
   modelNotes?: readonly ModelNote[]
   /**
+   * Whether the harness's model catalog is shared agent-wide or scoped per `(agent, folder)`.
+   * Defaults to `'folder'` via `modelCatalogScopeOf`.
+   */
+  modelCatalogScope?: ModelCatalogScope
+  /**
+   * Custom model-options freshness policy for harnesses that watch external config files or read
+   * models outside a hidden session; defaults to `GENERIC_OPTIONS_FRESHNESS`.
+   */
+  optionsFreshness?: OptionsFreshness
+  /**
    * Shares its sign-in and session history with the vendor's own apps, so signing out and deleting
    * a session say what reaches them (agy 1.5.9 and the Antigravity app).
    */
@@ -370,6 +396,12 @@ export function protocolOf(def: AgentDefinition): AgentProtocol {
   return def.protocol ?? 'acp'
 }
 
+export function modelCatalogScopeOf(
+  def: Pick<AgentDefinition, 'modelCatalogScope'> | undefined,
+): ModelCatalogScope {
+  return def?.modelCatalogScope ?? 'folder'
+}
+
 // Re-exported so a definition is still read from the catalog that lists it.
 export {
   AMP,
@@ -423,6 +455,8 @@ export {
   KIRO,
   TRAE,
   DEVECO,
+  DOUBAO,
+  GITLAB_DUO,
 }
 
 /** The catalog; the fake agent exists only when main passes its path. */
@@ -478,8 +512,36 @@ export function buildCatalog(fakeAgentPath: string | null): AgentDefinition[] {
     KIRO,
     TRAE,
     DEVECO,
+    DOUBAO,
+    GITLAB_DUO,
   ]
-  if (fakeAgentPath) catalog.push(fakeAgent(fakeAgentPath))
+  if (fakeAgentPath) {
+    // Dev/test override: back listed built-in harnesses with the fake agent while keeping each
+    // harness's own id and name so multi-agent scenarios can run without live credentials.
+    const fakeHarnesses = new Set(
+      (process.env.KETTU_FAKE_HARNESSES ?? '')
+        .split(',')
+        .map((id) => id.trim())
+        .filter(Boolean),
+    )
+    if (fakeHarnesses.size > 0) {
+      const base = fakeAgent(fakeAgentPath)
+      for (let i = 0; i < catalog.length; i++) {
+        const def = catalog[i]!
+        if (fakeHarnesses.has(def.id)) {
+          catalog[i] = {
+            ...base,
+            id: def.id,
+            name: def.name,
+            registryId: def.registryId,
+            ...(def.modelCatalogScope ? { modelCatalogScope: def.modelCatalogScope } : {}),
+            ...(def.optionsFreshness ? { optionsFreshness: def.optionsFreshness } : {}),
+          }
+        }
+      }
+    }
+    catalog.push(fakeAgent(fakeAgentPath))
+  }
   return catalog
 }
 
@@ -836,7 +898,8 @@ function routedDetection(
   ctx: Pick<DetectContext, 'nodeRuntime' | 'sessionRouterPath'>,
   display: CommandWords,
   env: Record<string, string>,
-): Detection {
+  version?: string,
+): Extract<Detection, { state: 'available' }> {
   const runtime = ctx.nodeRuntime
   const flag = sessionFlagArgs(launch.sessionFlag)
   const valueFlags = (launch.sessionArgs ?? []).map((name) => `${SESSION_ARG}${name}`)
@@ -856,6 +919,7 @@ function routedDetection(
       shell: false,
       display: { ...display, env },
       program,
+      ...(version ? { version } : {}),
     },
     adapter: null,
   }
@@ -1071,6 +1135,22 @@ function checkUserCli(
     }
   }
   return { found: { ...found, installed } }
+}
+
+/** `missing`, naming the npm command that replaces a Windows shim with the native program. */
+async function withNpmUpdate(
+  def: AgentDefinition,
+  missing: Detection,
+  files: CliFiles,
+): Promise<Detection> {
+  if (missing.state === 'available' || !def.installs) return missing
+  const { path: shim, problem } = missing.cli ?? {}
+  if (!shim || problem?.kind !== 'unsupported' || problem.reason !== 'windows-shim') return missing
+  const text = await files.readText(shim, SHIM_LIMIT).catch(() => null)
+  const target = text === null ? null : shimTarget(text, shim)
+  const command = target && npmShimUpdateCommand(def.installs, shim, target)
+  if (!command) return missing
+  return { ...missing, detail: t('detect.cliWindowsShimNpm', { detail: missing.detail, command }) }
 }
 
 /** What every launch of the harness's own program adds. */
@@ -1432,7 +1512,7 @@ async function detectInstall(def: AgentDefinition, ctx: DetectContext): Promise<
         if ('missing' in found) return found.missing
         const { runs, result } = await check(found.found)
         current = runs.current
-        if ('missing' in result) return result.missing
+        if ('missing' in result) return withNpmUpdate(def, result.missing, files)
         cli = result.found
       }
       // A library runs in the host, so the user's Node.js only runs npm, to install it.
@@ -1708,8 +1788,19 @@ async function detectInstall(def: AgentDefinition, ctx: DetectContext): Promise<
             if (!(await ctx.isExecutable(command))) continue
             const display = { command, args: installed.args, env }
             const { version, dir } = installed
+            const detected =
+              launch.perSession && ctx.sessionRouterPath
+                ? routedDetection(
+                    command,
+                    { ...launch, args: installed.args },
+                    ctx,
+                    display,
+                    env,
+                    version,
+                  )
+                : binaryDetection(command, installed.args, ctx.platform, display, env, version)
             return {
-              ...binaryDetection(command, installed.args, ctx.platform, display, env, version),
+              ...detected,
               release: { version, dir },
             }
           } catch {

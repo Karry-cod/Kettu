@@ -3,13 +3,16 @@ import type { FitAddon } from '@xterm/addon-fit'
 import { isSummaryBotWorkReadOnly } from '@renderer/stores/bots'
 import { isTerminalControlKey, matchesShortcutEvent, resolveShortcut } from '@shared/shortcuts'
 import { DEFAULT_TERMINAL_SIZE, TERMINAL_FLOW } from '@shared/terminal-host'
+import { TerminalInputQueue, TerminalReplayGate } from '@shared/terminal-input'
 import { emitAppEvent } from '@renderer/app/events'
+import { toast } from '@renderer/components/ui/toast'
 import { openSessionLink } from '@renderer/features/session/open-link'
 import { isShellResizing } from '@renderer/features/shell/shell-resize'
 import { copyOrTell, tellPasteBlocked } from '@renderer/lib/clipboard'
 import { ClipboardBlocked, readClipboardText } from '@renderer/lib/clipboard-access'
 import { createCssColorResolver } from '@renderer/lib/css-color'
 import { notifyTerminal, terminalHost, terminals } from '@renderer/lib/host'
+import { i18n } from '@renderer/lib/i18n'
 import { isMac, isMod, isWeb, platform } from '@renderer/lib/platform'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useSettingsStore } from '@renderer/stores/settings'
@@ -77,8 +80,10 @@ export interface Instance {
   webgl: { addon: { dispose(): void }; canvas: HTMLCanvasElement | null } | null
   /** OSC 133 command prompt tracker, when attached. */
   shellIntegration?: ShellIntegration
-  /** Resolves an in-flight replay write if the instance is disposed before xterm drains it. */
-  cancelReplay?: () => void
+  /** Ordered sender for chunked pastes and single-chunk typing. */
+  inputQueue?: TerminalInputQueue
+  /** Coordinates attach/replay/live phases and suppresses historical query replies. */
+  replayGate?: TerminalReplayGate
   /** 防止异步创建与销毁竞态下重复调用 dispose。 */
   disposed?: boolean
 }
@@ -361,11 +366,25 @@ async function create(id: string, token: { current: Promise<Instance> | null }):
     notifyHeld: () => held(instance),
   })
 
+  const inputQueue = new TerminalInputQueue({
+    notify: (data) => notifyTerminal('terminals.input', { id, data }),
+    request: (data) => terminals('terminals.input', { id, data }),
+    onError: () => {
+      toast(i18n.t('terminal:view.pasteFailed'), undefined, { tone: 'warning' })
+    },
+  })
+  const replayGate = new TerminalReplayGate(terminalHost(id) === null)
+  instance.inputQueue = inputQueue
+  instance.replayGate = replayGate
+
   term.attachCustomKeyEventHandler((event) => keys.handleKey(event))
-  // Keystrokes use one-way fire-and-forget messages to avoid per-key RPC round-trips.
+  // Keystrokes use one-way fire-and-forget messages; oversized pastes chunk and serialize via
+  // request-response so nothing is silently dropped or reordered.
   term.onData((data) => {
     if (isTerminalReadOnly(id)) return
-    notifyTerminal('terminals.input', { id, data })
+    const filtered = replayGate.filterInput(data)
+    if (!filtered) return
+    inputQueue.send(filtered)
   })
   // While an agent's turn uses the terminal, keys are held back in keyHandler. onData also carries
   // xterm.js's answers to the program, such as focus and cursor reports, so IME text and pastes are
@@ -393,9 +412,6 @@ async function create(id: string, token: { current: Promise<Instance> | null }):
   // Track attach/replay phases so replay parses at the PTY's exact size before mount fits,
   // local FIFO pre-attach data is not duplicated, and post-attach bursts stay ordered.
   let unacked = 0
-  let phase: 'attaching' | 'replaying' | 'live' = 'attaching'
-  const local = terminalHost(id) === null
-  const queued: string[] = []
   const ack = (chars: number) => {
     unacked += chars
     if (unacked >= TERMINAL_FLOW.ackChars) {
@@ -418,28 +434,28 @@ async function create(id: string, token: { current: Promise<Instance> | null }):
 
   setSink(
     id,
-    (data) => {
-      if (phase === 'live') {
-        write(data)
-      } else if (phase === 'attaching' && local) {
-        // Sent on the local FIFO port before `attach` resolved, so it is already in `replay`.
-        ack(data.length)
-      } else {
-        queued.push(data)
-      }
-    },
+    (data) => replayGate.onData(data, ack, write),
     // Another host's terminal, attached again or caught up after falling behind.
     (replay) => {
       if (instance.disposed) return
-      term.reset()
-      term.write(replay)
+      replayGate.onStreamReplay(
+        replay,
+        (chunk, done) => {
+          term.reset()
+          if (!chunk) {
+            done()
+            return
+          }
+          term.write(chunk, done)
+        },
+        write,
+      )
     },
   )
   let attached = false
   try {
-    const { replay, cols, rows } = await terminals('terminals.attach', { id })
+    const { replay, cols, rows, replayed } = await terminals('terminals.attach', { id })
     attached = true
-    phase = 'replaying'
     if (isCurrent()) {
       const validCols =
         typeof cols === 'number' && Number.isInteger(cols) && cols >= 2 && cols <= 1000
@@ -455,21 +471,11 @@ async function create(id: string, token: { current: Promise<Instance> | null }):
         }
         instance.size = { cols: validCols, rows: validRows }
       }
-      if (replay) {
-        // Wait for xterm to finish parsing `replay` at the PTY's dimensions before `mount()`
-        // resizes to the viewport, so zsh `PROMPT_SP` erases cleanly without wrapping `%`.
-        await new Promise<void>((resolve) => {
-          let done = false
-          const finish = () => {
-            if (done) return
-            done = true
-            instance.cancelReplay = undefined
-            resolve()
-          }
-          instance.cancelReplay = finish
-          term.write(replay, finish)
-        })
-      }
+      // Wait for xterm to finish parsing `replay` at the PTY's dimensions before `mount()`
+      // resizes to the viewport, suppressing terminal query replies for already-seen history.
+      await replayGate.beginAttachReplay(replay, replayed !== false, (chunk, done) => {
+        term.write(chunk, done)
+      })
     }
   } catch {
     // A terminal the host no longer knows: the tab shows it as stopped.
@@ -480,8 +486,7 @@ async function create(id: string, token: { current: Promise<Instance> | null }):
     disposeInstance(instance)
     return instance
   }
-  phase = 'live'
-  for (const data of queued.splice(0)) write(data)
+  replayGate.enterLive(write)
 
   ready.set(id, instance)
   // 注册在调用方 .then(mount) 之后：若视图在创建期间已切走从未 mount，则纳入离屏 LRU 池管理。
@@ -573,8 +578,9 @@ export function mount(instance: Instance, container: HTMLElement, webgl: boolean
 }
 
 /**
- * Takes the instance off the page while keeping its buffer, scroll position, and pooled WebGL
- * context so returning to this tab paints immediately without context rebuild flicker.
+ * Takes the instance off the page while keeping its buffer, scroll position, and live PTY intact.
+ * Releases its WebGL2 context once hidden so offscreen terminals do not hold GPU memory; returning
+ * to the tab transparently rebuilds WebGL in `mount()`.
  */
 export function unmount(instance: Instance, container?: HTMLElement | null): void {
   if (container && instance.container !== container) return
@@ -582,6 +588,12 @@ export function unmount(instance: Instance, container?: HTMLElement | null): voi
   instance.visible = false
   instance.container = null
   instance.element.remove()
+  if (instance.webgl) {
+    // Defer by one microtask so same-commit reparenting (e.g. side <-> bottom dock) keeps its context.
+    queueMicrotask(() => {
+      if (!instance.visible && !instance.disposed) releaseWebgl(instance)
+    })
+  }
   if (ready.get(instance.id) === instance) {
     touchHiddenPool(instance.id)
     evictHiddenIfFull()
@@ -677,10 +689,18 @@ function releaseWebgl(instance: Instance): void {
   const webgl = instance.webgl
   if (!webgl) return
   instance.webgl = null
-  webgl.addon.dispose()
+  try {
+    webgl.addon.dispose()
+  } catch {
+    // Ignore errors when the renderer has already detached from its canvas.
+  }
   // A disposed renderer leaves its context to the garbage collector, which the page's limit on
   // live contexts still counts until then.
-  webgl.canvas?.getContext('webgl2')?.getExtension('WEBGL_lose_context')?.loseContext()
+  try {
+    webgl.canvas?.getContext('webgl2')?.getExtension('WEBGL_lose_context')?.loseContext()
+  } catch {
+    // Ignore context-loss failures if the canvas context is already gone.
+  }
 }
 
 /**
@@ -722,7 +742,8 @@ export function fitNow(instance: Instance): boolean {
 function disposeInstance(instance: Instance): void {
   if (instance.disposed) return
   instance.disposed = true
-  instance.cancelReplay?.()
+  instance.inputQueue?.dispose()
+  instance.replayGate?.dispose()
   instance.visible = false
   instance.container = null
   instance.shellIntegration?.dispose()

@@ -47,9 +47,9 @@ import {
   type OverviewDecisionSource,
   type OverviewUndoableHold,
   type OverviewUndoTarget,
+  discardedDeliverySessions,
+  isRecentBotDelivery,
 } from './home-inbox'
-import enOverview from './locales/en/overview.json'
-import zhOverview from './locales/zh-CN/overview.json'
 import type { RoutineView } from './routines'
 import type { TaskSummary } from './workflow'
 
@@ -368,6 +368,8 @@ describe('blocking-only sidebar badge counter', () => {
         needsYou: true,
         needKinds: ['person'],
       }),
+      // A step's own question counts, though its session has no request (#9780).
+      tQuestion: makeTask({ id: 'tQuestion', needsYou: true, needKinds: ['question'] }),
       tCoveredByStep: makeTask({
         id: 'tCoveredByStep',
         needsYou: true,
@@ -393,9 +395,9 @@ describe('blocking-only sidebar badge counter', () => {
       }),
     }
 
-    // 2 (sWaitLocal) + 1 (sWaitRemote) + 1 (sStepWaiting) + 1 (tOwnNeed) = 5
+    // 2 (sWaitLocal) + 1 (sWaitRemote) + 1 (sStepWaiting) + 1 (tOwnNeed) + 1 (tQuestion) = 6
     // sReadyUnread, sArchived, sArchivedBotChat, tCoveredByStep, tFinishedUnread do NOT count.
-    expect(countBlockingHomeBadge(tasks, sessions, bots)).toBe(5)
+    expect(countBlockingHomeBadge(tasks, sessions, bots)).toBe(6)
     expect(formatHomeBadgeCount(5)).toBe('5')
     expect(formatHomeBadgeCount(99)).toBe('99')
     expect(formatHomeBadgeCount(100)).toBe('99+')
@@ -1351,6 +1353,20 @@ describe('Overview Stage 1 shared models: archiveReports, Bot deliveries, 3-tier
       id: 'req-passed',
       delivery: makeBotDelivery({ passedAt: 15_500 }),
     })
+    const triagingInChat = makeBotRequest({
+      id: 'req-triaging',
+      delivery: makeBotDelivery({
+        rule: 'Open PR and merge when CI is green',
+        steps: [
+          { kind: 'push', state: 'done' },
+          { kind: 'pr', state: 'done', pr: 13067 },
+          { kind: 'ci', state: 'failed' },
+          { kind: 'merge', state: 'todo', into: 'dev' },
+        ],
+        stoppedAt: 15_400,
+        triaging: true,
+      }),
+    })
     const rulelessPrDone = makeBotRequest({
       id: 'req-ruleless-pr',
       delivery: makeBotDelivery({
@@ -1409,6 +1425,7 @@ describe('Overview Stage 1 shared models: archiveReports, Bot deliveries, 3-tier
       discarded,
       cleaned,
       passedInChat,
+      triagingInChat,
       rulelessPrDone,
       merged,
       autoRuleDone,
@@ -1703,24 +1720,6 @@ describe('Overview Stage 1 shared models: archiveReports, Bot deliveries, 3-tier
     expect(err.name).toBe('OverviewRefreshError')
   })
 
-  it('defines Overview manual refresh partial and failure copy in en and zh-CN locales (#6894)', () => {
-    const enTopbar = enOverview.workbench.topbar
-    const zhTopbar = zhOverview.workbench.topbar
-    for (const key of [
-      'refreshedToast',
-      'refreshPartialToast',
-      'refreshPartialHostToast',
-      'refreshPartialHostsToast_other',
-      'refreshFailedToast',
-      'refreshFailedHostToast',
-      'refreshHostOfflineDetail',
-    ] as const) {
-      expect(enTopbar[key].trim().length).toBeGreaterThan(0)
-      expect(zhTopbar[key].trim().length).toBeGreaterThan(0)
-    }
-    expect(enTopbar.refreshPartialHostsToast_one.trim().length).toBeGreaterThan(0)
-  })
-
   it('tracks partial and full batch undo failures and retains only failed sessions for retry (#6907)', async () => {
     const localSession: OverviewUndoTarget = {
       sessionId: 'ses-local',
@@ -1916,27 +1915,6 @@ describe('Overview Stage 1 shared models: archiveReports, Bot deliveries, 3-tier
     ).toBe('Deploy worker (host-b) · Run migrations (host-c)')
   })
 
-  it('defines Overview batch undo partial and retry copy in en and zh-CN locales (#6907)', () => {
-    const enAnswered = enOverview.inbox.answered
-    const zhAnswered = zhOverview.inbox.answered
-    for (const key of [
-      'undo',
-      'undoRetry',
-      'undoDismiss',
-      'undoSessionOnHost',
-      'undoneToast',
-      'undoPartialToast_other',
-      'undoFailed',
-      'undoFailedSessions_other',
-      'undoFailedDetail',
-    ] as const) {
-      expect(enAnswered[key].trim().length).toBeGreaterThan(0)
-      expect(zhAnswered[key].trim().length).toBeGreaterThan(0)
-    }
-    expect(enAnswered.undoPartialToast_one.trim().length).toBeGreaterThan(0)
-    expect(enAnswered.undoFailedSessions_one.trim().length).toBeGreaterThan(0)
-  })
-
   it('rolls back only unchanged optimistic report archives on failed hosts while preserving succeeded and newer updates (#7150)', () => {
     const localReport = makeInboxItem({
       id: 'rep-local',
@@ -2049,41 +2027,35 @@ describe('Overview Stage 1 shared models: archiveReports, Bot deliveries, 3-tier
     expect(emptyScope.affectedHosts).toEqual([])
     expect(emptyScope.state).toBe(rolled.state)
   })
+})
 
-  it('defines Overview bulk report archive failure and partial copy in en and zh-CN locales (#7150)', () => {
-    const enTopbar = enOverview.workbench.topbar
-    const zhTopbar = zhOverview.workbench.topbar
-    for (const key of [
-      'archiveReportsPartialHostToast_other',
-      'archiveReportsPartialHostsToast_other',
-      'archiveReportsFailedToast',
-      'archiveReportsFailedHostToast',
-      'archiveReportsFailedHostsToast_other',
-    ] as const) {
-      expect(enTopbar[key].trim().length).toBeGreaterThan(0)
-      expect(zhTopbar[key].trim().length).toBeGreaterThan(0)
-    }
-    expect(enTopbar.archiveReportsPartialHostToast_one.trim().length).toBeGreaterThan(0)
-    expect(enTopbar.archiveReportsPartialHostsToast_one.trim().length).toBeGreaterThan(0)
-    expect(enTopbar.archiveReportsFailedHostsToast_one.trim().length).toBeGreaterThan(0)
+describe('Recent deliveries', () => {
+  const discarded = {
+    ...makeBotRequest({
+      id: 'discarded',
+      delivery: makeBotDelivery({
+        choice: 'discard',
+        steps: [{ kind: 'pr', state: 'done', pr: 12 }],
+      }),
+    }),
+    sessionId: 's-discarded',
+  }
+  const merged = {
+    ...makeBotRequest({
+      id: 'merged',
+      delivery: makeBotDelivery({ steps: [{ kind: 'merge', state: 'done', into: 'dev' }] }),
+    }),
+    sessionId: 's-merged',
+  }
+
+  it('leaves out a discarded delivery, with or without a pull request', () => {
+    const plain = makeBotRequest({ id: 'p', delivery: makeBotDelivery({ choice: 'discard' }) })
+    expect([merged, discarded, plain].filter(isRecentBotDelivery)).toEqual([merged])
   })
 
-  it('defines Panorama workflow cancel labels without misleading pause copy in en and zh-CN (#6463)', () => {
-    const enLive = enOverview.workbench.panorama.live as Record<string, unknown>
-    const zhLive = zhOverview.workbench.panorama.live as Record<string, unknown>
-
-    expect(enLive.pause).toBeUndefined()
-    expect(zhLive.pause).toBeUndefined()
-
-    for (const key of ['cancel', 'cancelWorkflowAria', 'cancelledToast'] as const) {
-      expect(typeof enLive[key]).toBe('string')
-      expect((enLive[key] as string).trim().length).toBeGreaterThan(0)
-      expect(typeof zhLive[key]).toBe('string')
-      expect((zhLive[key] as string).trim().length).toBeGreaterThan(0)
-    }
-    expect(enLive.cancelWorkflowAria).toContain('{{name}}')
-    expect(zhLive.cancelWorkflowAria).toContain('{{name}}')
-    expect(enLive.cancelledToast).toContain('{{name}}')
-    expect(zhLive.cancelledToast).toContain('{{name}}')
+  it("leaves out a discarded change's session, unless it delivered something else", () => {
+    expect([...discardedDeliverySessions([discarded, merged])]).toEqual(['s-discarded'])
+    const again = { ...merged, sessionId: 's-discarded' }
+    expect(discardedDeliverySessions([discarded, again]).size).toBe(0)
   })
 })

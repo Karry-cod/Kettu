@@ -5,10 +5,11 @@
 
 import { useEffect, useMemo } from 'react'
 import type { RemoteDesktopHostStatus } from '@shared/remote-desktop'
-import { isWeb } from '@renderer/lib/platform'
+import { isWeb, multiHost } from '@renderer/lib/platform'
 import { isHostOnline, useOtherHosts } from '@renderer/stores/hosts'
 import {
   isRemoteDesktopSessionAlive,
+  pruneRemoteDesktopSessions,
   useRemoteDesktopSessionsStore,
   type RemoteDesktopSessionSnapshot,
 } from '@renderer/stores/remote-desktop-sessions'
@@ -95,7 +96,9 @@ export function useRemoteDesktopAvailability(): RemoteDesktopAvailability {
   const ownWindows = useScreenWindowCount()
 
   useEffect(() => {
-    if (!isWeb) pruneRemoteDesktopHostStatuses(otherHosts)
+    if (!multiHost) return
+    pruneRemoteDesktopHostStatuses(otherHosts)
+    pruneRemoteDesktopSessions(otherHosts)
   }, [otherHosts])
 
   // Prefetch Remote Desktop status each time a paired host comes online (deduplicated & cached),
@@ -107,7 +110,7 @@ export function useRemoteDesktopAvailability(): RemoteDesktopAvailability {
     .join(',')
 
   useEffect(() => {
-    if (isWeb || !onlineHostKey) return
+    if (!onlineHostKey) return
     for (const hostId of onlineHostKey.split(',')) {
       if (hostId) prefetchRemoteDesktopHostStatus(hostId)
     }

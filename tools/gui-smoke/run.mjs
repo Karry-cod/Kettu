@@ -1,8 +1,10 @@
 // @ts-check
+/* global window */
 // Opens a built Kettu in a throwaway profile and clicks through the first run, every page of the
 // sidebar, the composer's menus and every Settings section. Any crash fails the run: the
 // error boundary showing, the renderer or the app exiting, an uncaught exception in the page, or
-// React reporting an update loop. A release is only made from builds that pass it.
+// React reporting an update loop. It also counts the frames of a running session (beat.mjs).
+// A release is only made from builds that pass it.
 //
 //   node tools/gui-smoke/run.mjs --app <executable> [--arg <app argument>]... [--locale en|zh-CN]
 //     [--sidebar classic|activity] [--out <folder>] [--no-sandbox]
@@ -23,6 +25,8 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { chromium } from 'playwright-core'
+import { checkBeat, checkRest } from './beat.mjs'
+import { checkTitleBars } from './title-bar.mjs'
 
 const { values } = parseArgs({
   options: {
@@ -90,6 +94,81 @@ writeFileSync(
     appearance: { sidebarStyle: sidebar },
     onboarding: { done: false, step: 'welcome' },
     updates: { automatic: 'off' },
+  }),
+)
+// Seed a couple of settled Inbox messages so the Inbox sidebar entry is visible (an empty Inbox
+// hides its entry) and `walkPages()` always opens and verifies the Inbox view in both packaged
+// and unpackaged builds.
+const smokeNow = Date.now()
+mkdirSync(join(data, 'state'), { recursive: true })
+writeFileSync(
+  join(data, 'state', 'agent-inbox.json'),
+  JSON.stringify({
+    version: 1,
+    legacyAutoReportsArchivedAt: smokeNow,
+    inboxOnlySentCleanedAt: smokeNow,
+    items: [
+      {
+        id: 'ibx-smoke-1',
+        sessionId: 'smoke-inbox-session-1',
+        routineId: 'smoke-inbox-routine',
+        sender: { kind: 'routine', id: 'smoke-inbox-routine' },
+        agentId: 'claude-code',
+        kind: 'report',
+        renderKind: 'report',
+        title: 'Weekly dependency audit',
+        intro:
+          'Checked all workspace packages.\n\n| Package | Current | Latest |\n|---|---|---|\n| charts | 3.8.1 | 4.0.2 |',
+        context:
+          'Checked all workspace packages.\n\n| Package | Current | Latest |\n|---|---|---|\n| charts | 3.8.1 | 4.0.2 |',
+        items: [
+          {
+            id: 'upgrade',
+            title: 'Upgrade build tools',
+            choices: [
+              { id: 'now', title: 'Merge now', recommended: true },
+              { id: 'later', title: 'Wait' },
+            ],
+            answered: { choiceId: 'now', label: 'Merge now', at: smokeNow - 60_000 },
+          },
+        ],
+        facts: [{ label: 'Checks', value: 'All passing' }],
+        taskTitle: 'Dependency audit',
+        createdAt: smokeNow - 120_000,
+        updatedAt: smokeNow - 60_000,
+        unread: true,
+        status: 'done',
+        done: {
+          answer: { items: [{ itemId: 'upgrade', choiceId: 'now' }] },
+          at: smokeNow - 60_000,
+          label: 'Merge now',
+          outcome: 'Sent follow-up to session',
+        },
+      },
+      {
+        id: 'ibx-smoke-0',
+        sessionId: 'smoke-inbox-session-0',
+        routineId: 'smoke-inbox-routine',
+        sender: { kind: 'routine', id: 'smoke-inbox-routine' },
+        agentId: 'claude-code',
+        kind: 'failed',
+        renderKind: 'failure',
+        title: 'Earlier upload timed out',
+        context: 'Transient network error on the previous run.',
+        times: 2,
+        taskTitle: 'Dependency audit',
+        createdAt: smokeNow - 3_600_000,
+        updatedAt: smokeNow - 3_500_000,
+        unread: false,
+        status: 'done',
+        done: {
+          answer: 'approve',
+          at: smokeNow - 3_500_000,
+          label: 'Done',
+          outcome: 'Done',
+        },
+      },
+    ],
   }),
 )
 
@@ -175,9 +254,14 @@ try {
   await walkOnboarding()
   await walkPages()
   await walkMarketplace()
+  await walkBotSettings()
+  await walkProjectSettings()
   await walkSessionImport()
   await walkComposerMenus()
   await walkSettings()
+  await step('frames of a running session', () => checkBeat(browser, page, join(root, 'project')))
+  await step('frames of a Bot at rest', () => checkRest(browser, page))
+  await walkTitleBars()
 } catch (error) {
   steps.push({ name: 'walk', ok: false, error: describe(error), ms: 0 })
   await shoot('walk-error').catch(() => {})
@@ -220,21 +304,43 @@ async function walkOnboarding() {
 async function walkPages() {
   if (sidebar === 'activity') {
     await step('page: newSession', () => page.locator('[data-ab-item="newSession"]').click())
+    // Wait for the seeded Inbox messages to hydrate so the Inbox entry is never silently skipped.
+    await page.locator('button[data-page="overview"]').waitFor({ timeout: 10_000 })
     const ids = await page
       .locator('button[data-page]')
       .evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-page') ?? ''))
     if (ids.length === 0) throw new Error('the activity bar shows no pages')
+    if (!ids.includes('overview')) throw new Error('the activity bar skipped the Inbox page')
     for (const id of ids) {
-      await step(`page: ${id}`, () => page.locator(`button[data-page="${id}"]`).click())
+      await step(`page: ${id}`, async () => {
+        await page.locator(`button[data-page="${id}"]`).click()
+        if (id === 'overview') {
+          await page.locator('[data-kettu-region="overview"]').waitFor()
+          await page.locator('.k-ib-row').first().waitFor()
+        }
+      })
     }
     return
   }
+  const inboxPattern = /inbox|收件箱/i
+  await page.locator(CLASSIC_PAGES).filter({ hasText: inboxPattern }).first().waitFor({
+    timeout: 10_000,
+  })
   const names = await page
     .locator(CLASSIC_PAGES)
     .evaluateAll((nodes) => nodes.map((node) => (node.textContent ?? '').trim()))
   if (names.length === 0) throw new Error('the sidebar shows no pages')
+  if (!names.some((name) => inboxPattern.test(name))) {
+    throw new Error('the sidebar skipped the Inbox page')
+  }
   for (const [index, name] of names.entries()) {
-    await step(`page: ${name || index + 1}`, () => page.locator(CLASSIC_PAGES).nth(index).click())
+    await step(`page: ${name || index + 1}`, async () => {
+      await page.locator(CLASSIC_PAGES).nth(index).click()
+      if (inboxPattern.test(name)) {
+        await page.locator('[data-kettu-region="overview"]').waitFor()
+        await page.locator('.k-ib-row').first().waitFor()
+      }
+    })
   }
 }
 
@@ -251,16 +357,78 @@ async function walkMarketplace() {
   const tabs = await page
     .locator('[data-market-tab]')
     .evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-market-tab') ?? ''))
+  const cards = page.locator('[data-kettu-slot="marketplace-card"]')
   for (const id of tabs) {
     await step(`marketplace: ${id}`, () => page.locator(`[data-market-tab="${id}"]`).click())
-  }
-  await step('marketplace: installed', () => page.locator('[data-market-tab="installed"]').click())
-  const kinds = await page.locator('[role="tab"][data-installed-tab]').count()
-  for (let index = 0; index < kinds; index += 1) {
-    await step(`marketplace: installed tab ${index + 1}`, () =>
-      page.locator('[role="tab"][data-installed-tab]').nth(index).click(),
+    if (id === 'all' || id === 'installed' || id === 'published') continue
+    // The catalog needs the network, so a kind may show nothing to open.
+    if ((await cards.count()) === 0) continue
+    await step(`marketplace: ${id}, first item`, () =>
+      cards.first().click({ position: { x: 24, y: 24 } }),
     )
   }
+  await step('marketplace: installed', () => page.locator('[data-market-tab="installed"]').click())
+  const filters = page.locator('.mkt-filters .mkt-chips > button')
+  for (let index = 0; index < (await filters.count()); index += 1) {
+    await step(`marketplace: installed filter ${index + 1}`, () => filters.nth(index).click())
+  }
+  await step('marketplace: add', () => page.locator('.mkt-add').click())
+  await step('marketplace: add closed', () => page.keyboard.press('Escape'))
+}
+
+/** A Bot's skills and MCP page and its add dialog, which only a Bot has. */
+async function walkBotSettings() {
+  await step('bot settings: skills and MCP', async () => {
+    await page.evaluate(() =>
+      /** @type {any} */ (window).kettu.agents.request('bots.create', {
+        name: 'Smoke',
+        handle: 'smoke',
+        agentId: 'claude-code',
+      }),
+    )
+    await page.locator('[data-bot-id]').first().click()
+    await page.locator('.kbw-ident').first().click()
+    await page.locator('[data-bot-settings-page="tools"]').click()
+    await page.locator('.kbt-row [role="switch"]').waitFor()
+  })
+  await step('bot settings: add skills and MCP', async () => {
+    await page.locator('.kbs-head--act button').click()
+    await page.locator('.kbt-dialog').waitFor()
+  })
+  await step('bot settings: close the add dialog', async () => {
+    // The first Escape only leaves the search field.
+    await page.keyboard.press('Escape')
+    await page.keyboard.press('Escape')
+    await page.locator('.kbt-dialog').waitFor({ state: 'detached' })
+  })
+}
+
+/** Every page of a project's settings, from its menu in the sidebar. */
+async function walkProjectSettings() {
+  await step('project settings: open', async () => {
+    const project = join(root, 'settings-project')
+    mkdirSync(project, { recursive: true })
+    spawnSync('git', ['init', '--quiet', project])
+    await page.evaluate(
+      (path) => /** @type {any} */ (window).kettu.agents.request('projects.add', { path }),
+      project,
+    )
+    await page
+      .locator('[data-project-row]', { hasText: 'settings-project' })
+      .first()
+      .click({ button: 'right' })
+    await page.locator('[data-project-settings-item]').click()
+    await page.locator('.kettu-ps__nav [data-page="worktrees"]').waitFor()
+  })
+  for (const id of ['folders', 'skills', 'mcp', 'worktrees', 'general']) {
+    await step(`project settings: ${id}`, async () => {
+      await page.locator(`.kettu-ps__nav [data-page="${id}"]`).click()
+    })
+  }
+  await step('project settings: close', async () => {
+    await page.keyboard.press('Escape')
+    await page.locator('.kettu-ps').waitFor({ state: 'detached' })
+  })
 }
 
 async function walkSessionImport() {
@@ -335,6 +503,43 @@ async function walkSettings() {
   }
   await walkSshAddDialog(ids)
   await step('settings: close', () => page.keyboard.press('Escape'))
+}
+
+/** Every title bar keeps room to drag the window by, and no control in it drags the window. */
+async function walkTitleBars() {
+  await step('title bar: drag regions', async () => {
+    const sessionId = await fakeSession()
+    if (sessionId) await page.locator(`[data-session-id="${sessionId}"]`).first().click()
+    await sleep(settleMs)
+    // The pointer opens the hover card of the row it is on, which was seen over the sidebar's toggle
+    // once the sidebar was hidden, where it took the next press.
+    await page.mouse.move(0, 0)
+    await page.locator('[data-slot="hover-card-content"]').first().waitFor({ state: 'detached' })
+    const problems = await checkTitleBars(page, { sessionId })
+    if (problems.length > 0) throw new Error(problems.join('; '))
+  })
+}
+
+/**
+ * A session with the fake agent, which only an unpackaged build has: a packaged one is measured with
+ * the page it shows, whose title is short.
+ * @returns {Promise<string | undefined>}
+ */
+async function fakeSession() {
+  const project = join(root, 'project')
+  mkdirSync(project, { recursive: true })
+  return page.evaluate(async (path) => {
+    const { agents } = /** @type {any} */ (window).kettu
+    await agents.request('projects.add', { path })
+    const made = await agents
+      .request('sessions.create', {
+        agentId: 'fake-agent',
+        projectPath: path,
+        prompt: [{ type: 'text', text: 'hello' }],
+      })
+      .catch(() => null)
+    return made?.id
+  }, project)
 }
 
 /**

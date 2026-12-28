@@ -336,14 +336,12 @@ export function KettuResumeDivider({
       <Marker variant="separator" className="text-xs">
         <CollapsibleTrigger
           disabled={!expandable}
-          className="group/compaction inline-flex h-7 max-w-full flex-none items-center gap-1.5 rounded-full px-2.5 outline-none transition-colors duration-(--duration-fast) disabled:cursor-default enabled:pr-2 enabled:hover:bg-hover enabled:hover:text-foreground enabled:focus-visible:bg-hover enabled:focus-visible:text-foreground"
+          className="group/compaction inline-flex h-7 min-w-0 flex-initial items-center gap-1.5 rounded-full px-2.5 outline-none transition-colors duration-(--duration-fast) disabled:cursor-default enabled:pr-2 enabled:hover:bg-hover enabled:hover:text-foreground enabled:focus-visible:bg-hover enabled:focus-visible:text-foreground"
         >
           <MarkerIcon className="grid size-3.5 place-items-center">
             <BrandIcon size={14} />
           </MarkerIcon>
-          <MarkerContent className="truncate group-data-[variant=separator]/marker:flex-initial">
-            {label}
-          </MarkerContent>
+          <MarkerContent className="truncate">{label}</MarkerContent>
           {expandable && (
             <HugeiconsIcon
               icon={ArrowRight01Icon}
@@ -355,7 +353,7 @@ export function KettuResumeDivider({
         </CollapsibleTrigger>
       </Marker>
       {expandable && (
-        <CollapsibleContent className={PANEL}>
+        <CollapsibleContent className={PANEL} keepMounted={false}>
           <div
             className="ks-compaction-summary mx-px mt-1.5 mb-px rounded-xl bg-card px-3.5 py-2.5 text-muted-foreground shadow-card"
             data-selectable=""

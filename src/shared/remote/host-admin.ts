@@ -5,7 +5,16 @@
 import type { ThemeComponentSource } from '../theme-components/files'
 import type { ThumbnailPage, ThumbnailPart } from '../artifacts'
 import { DEFAULT_CLI_SETTINGS, resolveCliSettings, type CliSettings } from '../cli-agents'
-import { isComputerApp, isStopShortcut, type ComputerUseStatus } from '../computer-use'
+import {
+  isComputerApp,
+  isStopShortcut,
+  normalizeComputerApp,
+  normalizeComputerAppId,
+  sameComputerAppGrant,
+  sameComputerAppId,
+  type ComputerApp,
+  type ComputerUseStatus,
+} from '../computer-use'
 import { PortRequestError } from '../port-rpc'
 import { DEFAULT_REMOTE_DESKTOP_SETTINGS, isRemoteDesktopQuality } from '../remote-desktop'
 import type { DebugStatus } from '../debug'
@@ -121,7 +130,9 @@ export const HOST_SETTING_KEYS = {
     'archiveInactiveConfirmedDays',
     'agentPasswords',
     'strictPermissions',
+    'toolLoopAbortCap',
     'documentProjectFiles',
+    'replyCards',
     'lightModel',
     'localizeUpstreamTitles',
     'sessionTitleConstraints',
@@ -140,15 +151,16 @@ export const HOST_SETTING_KEYS = {
   mcp: 'all',
   marketplace: 'all',
   startModes: 'all',
+  atLimit: 'all',
   idleSessions: 'all',
   workflow: 'all',
   startedSessions: 'all',
   bots: 'all',
   updates: 'all',
   diagnostics: 'all',
-  computerUse: ['enabled', 'allowedApps', 'pauseOnUse', 'stopShortcut'],
+  computerUse: ['enabled', 'allowedApps', 'blockedApps', 'pauseOnUse', 'stopShortcut'],
   remoteDesktop: 'all',
-  notifications: ['botWork'],
+  notifications: ['subSessions', 'botWork'],
   usage: ['fromComputer', 'disabledLogAgents', 'customLogPaths'],
   remote: ['name', 'relayRegions', 'allowUserForwards', 'allowLanForwards', 'inbox'],
 } as const satisfies Partial<Record<keyof SettingsFile, 'all' | readonly string[]>>
@@ -210,6 +222,8 @@ export interface HostSettingsPart {
   > & {
     /** Require confirmation cards for non-dangerous guardrails; absent from older hosts (defaults to false). */
     strictPermissions?: SettingsFile['general']['strictPermissions']
+    /** Opt-in hard abort cap for consecutive identical tool-call loops; absent from older hosts (defaults to null). */
+    toolLoopAbortCap?: SettingsFile['general']['toolLoopAbortCap']
     /** Absent from older hosts, which save no document into its project by themselves. */
     documentProjectFiles?: SettingsFile['general']['documentProjectFiles']
     /** Default agent for new sessions on this host; absent from older hosts, which ask each time. */
@@ -239,6 +253,8 @@ export interface HostSettingsPart {
     /** Days without activity after which sessions are archived; absent from older hosts, which never do. */
     archiveInactiveDays?: SettingsFile['general']['archiveInactiveDays']
     archiveInactiveConfirmedDays?: SettingsFile['general']['archiveInactiveConfirmedDays']
+    /** Whether agents draw cards in their replies; absent from older hosts, which know none. */
+    replyCards?: SettingsFile['general']['replyCards']
   }
   agents: SettingsFile['agents']
   addedAgents: SettingsFile['addedAgents']
@@ -253,6 +269,8 @@ export interface HostSettingsPart {
   mcp: SettingsFile['mcp']
   marketplace: SettingsFile['marketplace']
   startModes: SettingsFile['startModes']
+  /** Per-agent quota-exhausted rules; absent from older hosts. */
+  atLimit?: SettingsFile['atLimit']
   idleSessions: SettingsFile['idleSessions']
   workflow: Pick<SettingsFile['workflow'], 'maxWorkingSteps'> & {
     /** Workflow 功能总开关；旧版宿主缺省时默认开启。 */
@@ -335,7 +353,7 @@ export interface HostSettingsPart {
   /** Remote desktop host settings; absent from older hosts or headless daemons without desktop support. */
   remoteDesktop?: SettingsFile['remoteDesktop']
   /** Host-side notification filtering switches; absent from older hosts (defaults to false). */
-  notifications?: Partial<Pick<SettingsFile['notifications'], 'botWork'>>
+  notifications?: Partial<Pick<SettingsFile['notifications'], 'subSessions' | 'botWork'>>
   /** Local CLI opt-in settings; read-only for paired devices, off by default. */
   cli?: CliSettings
 }
@@ -527,6 +545,36 @@ function cloudOf(part: HostSettingsPart['cloud'] | undefined): SettingsFile['clo
     : structuredClone(DEFAULT_SETTINGS.cloud)
 }
 
+function sanitizeAllowedApps(raw: unknown): ComputerApp[] {
+  if (!Array.isArray(raw)) return []
+  const out: ComputerApp[] = []
+  for (const app of raw) {
+    if (!isComputerApp(app)) continue
+    if (out.some((known) => sameComputerAppGrant(known, app))) continue
+    const clean = normalizeComputerApp(app)
+    out.push({
+      id: app.id,
+      name: app.name,
+      ...(clean.installRoot ? { installRoot: clean.installRoot } : {}),
+      ...(clean.publisher ? { publisher: clean.publisher } : {}),
+      ...(clean.path ? { path: clean.path } : {}),
+    })
+  }
+  return out
+}
+
+function sanitizeBlockedApps(raw: unknown): ComputerApp[] {
+  if (!Array.isArray(raw)) return []
+  const out: ComputerApp[] = []
+  for (const app of raw) {
+    if (!isComputerApp(app)) continue
+    const id = normalizeComputerAppId(app.id)
+    if (!id || out.some((known) => sameComputerAppId(known.id, id))) continue
+    out.push({ id, name: app.name.trim() || id })
+  }
+  return out
+}
+
 /** The host's computer use section as a client keeps it, from a host of any version. */
 function computerUseOf(
   part: HostSettingsPart['computerUse'] | undefined,
@@ -540,9 +588,8 @@ function computerUseOf(
       typeof part.allowRemoteAgentAutomation === 'boolean'
         ? part.allowRemoteAgentAutomation
         : DEFAULT_SETTINGS.computerUse.allowRemoteAgentAutomation,
-    allowedApps: Array.isArray(part.allowedApps)
-      ? part.allowedApps.filter(isComputerApp).map((app) => ({ id: app.id, name: app.name }))
-      : [],
+    allowedApps: sanitizeAllowedApps(part.allowedApps),
+    blockedApps: sanitizeBlockedApps(part.blockedApps),
     pauseOnUse:
       typeof part.pauseOnUse === 'boolean'
         ? part.pauseOnUse
@@ -655,6 +702,11 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
       next.remoteDesktop = remoteDesktopOf(value as HostSettingsPart['remoteDesktop'] | undefined)
       continue
     }
+    if (section === 'atLimit') {
+      if (value === undefined) delete next.atLimit
+      else next.atLimit = structuredClone(value)
+      continue
+    }
     if (keys === 'all') {
       // A host older than a section or newer field works with defaults for missing keys.
       const fallback = DEFAULT_SETTINGS[section as keyof SettingsFile]
@@ -704,6 +756,7 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
           DEFAULT_SETTINGS.general.autoArchiveFinishedBotWork,
         archiveInactiveDays: hostGeneral.archiveInactiveDays ?? null,
         archiveInactiveConfirmedDays: hostGeneral.archiveInactiveConfirmedDays ?? null,
+        toolLoopAbortCap: hostGeneral.toolLoopAbortCap ?? null,
         localizeUpstreamTitles:
           hostGeneral.localizeUpstreamTitles ?? DEFAULT_SETTINGS.general.localizeUpstreamTitles,
         sessionTitleConstraints:
@@ -724,6 +777,7 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
       const hostNotifications = (value as HostSettingsPart['notifications'] | undefined) ?? {}
       next.notifications = {
         ...own,
+        subSessions: hostNotifications.subSessions ?? DEFAULT_SETTINGS.notifications.subSessions,
         botWork: hostNotifications.botWork ?? DEFAULT_SETTINGS.notifications.botWork,
       }
       continue
@@ -998,6 +1052,7 @@ export const ARTIFACT_RECORDS = [
   'repin',
   'deleteComment',
   'deleteCommentMessage',
+  'commentBatches',
   'projectFiles',
   'officeFiles',
 ] as const
@@ -1097,7 +1152,10 @@ export interface HostAdminContract {
   /** Closes an active pairing code owned by the calling device. */
   'remote.closePairing': { params: { codeId: number }; result: null }
   /** Answers a pairing confirmation owned by the calling device. */
-  'remote.answerPairing': { params: { codeId: number; add: boolean; name: string }; result: null }
+  'remote.answerPairing': {
+    params: { codeId: number; add: boolean; name: string; attempt?: string }
+    result: null
+  }
   /**
    * The request of a device of the account that waits now, if any; returned only to paired native
    * mobile clients permitted to approve discovery requests, and null to other device kinds.

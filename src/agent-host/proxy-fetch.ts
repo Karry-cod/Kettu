@@ -20,6 +20,7 @@ import {
   type ResolvedProxy,
   type SystemProxyResolver,
 } from './proxy-resolve'
+import { noteRoute, onRoute } from './request-route'
 
 export type Fetch = typeof fetch
 
@@ -28,9 +29,19 @@ export interface ProxyFetchOptions {
   resolveSystemProxy?: SystemProxyResolver
   /** Optional DNS lookup function applied to direct (non-proxied) connections. */
   lookup?: LookupFunction
+  /** Optional per-hop DNS lookup selector applied to direct (non-proxied) redirected hops. */
+  redirectLookup?: (url: URL, initial: URL) => LookupFunction | undefined
   /** Optional validator called on each followed redirect target before dispatching the next hop. */
-  validateRedirect?: (url: URL) => void
+  validateRedirect?: (url: URL, from: URL, initial: URL) => void | Promise<void>
 }
+
+interface ProxyFetchConfig {
+  env: () => Env | undefined
+  platform: Platform
+  options: ProxyFetchOptions
+}
+
+const proxyFetchConfigs = new WeakMap<Fetch, ProxyFetchConfig>()
 
 const MAX_REDIRECTS = 20
 const REDIRECTS = new Set([301, 302, 303, 307, 308])
@@ -129,7 +140,7 @@ export function proxyFetch(
   platform: Platform = process.platform as Platform,
   options: ProxyFetchOptions = {},
 ): Fetch {
-  return (async (input: Parameters<Fetch>[0], init?: RequestInit) => {
+  const fetcher = (async (input: Parameters<Fetch>[0], init?: RequestInit) => {
     const variables = env() ?? {}
     const href = input instanceof Request ? input.url : String(input)
     const url = URL.parse(href)
@@ -143,11 +154,12 @@ export function proxyFetch(
     const redirectMode = init?.redirect ?? (input instanceof Request ? input.redirect : 'follow')
     if (
       !options.lookup &&
+      !options.redirectLookup &&
       !options.validateRedirect &&
       !initialProxy.url &&
       (redirectMode !== 'follow' || !hasOriginBoundHeaders(input, init))
     ) {
-      return globalThis.fetch(input, init)
+      return onRoute(globalThis.fetch(input, init), url, null)
     }
     return send(
       new Request(input, init),
@@ -156,9 +168,40 @@ export function proxyFetch(
       initialProxy,
       options.resolveSystemProxy,
       options.lookup,
+      options.redirectLookup,
       options.validateRedirect,
     )
   }) as Fetch
+  proxyFetchConfigs.set(fetcher, { env, platform, options })
+  return fetcher
+}
+
+/**
+ * Derives a `proxyFetch` with additional redirect validation or lookup hooks while preserving the
+ * original proxy environment and OS proxy resolver, or returns null if `fetchFn` was not created
+ * by `proxyFetch`.
+ */
+export function withProxyFetchGuard(
+  fetchFn: Fetch,
+  extra: Pick<ProxyFetchOptions, 'lookup' | 'redirectLookup' | 'validateRedirect'>,
+): Fetch | null {
+  const config = proxyFetchConfigs.get(fetchFn)
+  if (!config) return null
+  const prevValidate = config.options.validateRedirect
+  const nextValidate = extra.validateRedirect
+  const validateRedirect: ProxyFetchOptions['validateRedirect'] =
+    prevValidate && nextValidate
+      ? async (url, from, initial) => {
+          await prevValidate(url, from, initial)
+          await nextValidate(url, from, initial)
+        }
+      : (nextValidate ?? prevValidate)
+  return proxyFetch(config.env, config.platform, {
+    ...config.options,
+    ...(extra.lookup ? { lookup: extra.lookup } : {}),
+    ...(extra.redirectLookup ? { redirectLookup: extra.redirectLookup } : {}),
+    ...(validateRedirect ? { validateRedirect } : {}),
+  })
 }
 
 async function send(
@@ -168,29 +211,36 @@ async function send(
   initialProxy: ResolvedProxy,
   resolveSystemProxy?: SystemProxyResolver,
   lookup?: LookupFunction,
-  validateRedirect?: (url: URL) => void,
+  redirectLookup?: (url: URL, initial: URL) => LookupFunction | undefined,
+  validateRedirect?: (url: URL, from: URL, initial: URL) => void | Promise<void>,
 ): Promise<Response> {
   const { signal } = request
   signal.throwIfAborted()
   let body = request.body ? Buffer.from(await request.arrayBuffer()) : null
   let method = request.method
   const headers = new Headers(request.headers)
-  let url = new URL(request.url)
+  const initialUrl = new URL(request.url)
+  let url = initialUrl
   for (let redirects = 0; ; redirects++) {
     const resolvedProxy =
       redirects === 0
         ? initialProxy
         : await resolveProxyForUrl(url, env, platform, resolveSystemProxy)
+    const hopLookup = redirects === 0 ? lookup : (redirectLookup?.(url, initialUrl) ?? lookup)
     let status: number
     let location: string | undefined
-    if (!resolvedProxy.url && !lookup) {
-      const response = await globalThis.fetch(url, {
-        method,
-        headers,
-        ...(body !== null ? { body: new Uint8Array(body) } : {}),
-        redirect: 'manual',
-        signal,
-      })
+    if (!resolvedProxy.url && !hopLookup) {
+      const response = await onRoute(
+        globalThis.fetch(url, {
+          method,
+          headers,
+          ...(body !== null ? { body: new Uint8Array(body) } : {}),
+          redirect: 'manual',
+          signal,
+        }),
+        url,
+        null,
+      )
       status = response.status
       location = response.headers.get('location') ?? undefined
       if (!REDIRECTS.has(status) || location === undefined || request.redirect === 'manual') {
@@ -211,12 +261,13 @@ async function send(
         body,
         proxyUrl: resolvedProxy.url,
         signal,
-        ...(lookup ? { lookup } : {}),
+        ...(hopLookup ? { lookup: hopLookup } : {}),
       })
       status = answer.statusCode ?? 0
       location = answer.headers.location
       if (!REDIRECTS.has(status) || location === undefined || request.redirect === 'manual') {
-        return toResponse(answer, url, redirects > 0, method, signal)
+        const response = toResponse(answer, url, redirects > 0, method, signal)
+        return noteRoute(response, url, resolvedProxy.url)
       }
       discard(answer)
     }
@@ -226,7 +277,7 @@ async function send(
     if (!next || (next.protocol !== 'https:' && next.protocol !== 'http:')) {
       throw new TypeError(`The redirect to ${location.slice(0, 200)} is not an http(s) address`)
     }
-    validateRedirect?.(next)
+    await validateRedirect?.(next, url, initialUrl)
     if (
       ((status === 301 || status === 302) && method === 'POST') ||
       (status === 303 && method !== 'GET' && method !== 'HEAD')
@@ -290,7 +341,7 @@ function exchange(options: Exchange): Promise<IncomingMessage> {
       // Node names the proxy in a failed tunnel's error, with the sign-in its address carries.
       error.message = redactCredentialsInText(error.message)
       if (error.stack) error.stack = redactCredentialsInText(error.stack)
-      reject(new TypeError(error.message, { cause: error }))
+      reject(noteRoute(new TypeError(error.message, { cause: error }), url, proxyUrl))
     })
     outgoing.end(options.body ?? undefined)
   })

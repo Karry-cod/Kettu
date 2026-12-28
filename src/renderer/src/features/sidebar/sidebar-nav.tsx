@@ -15,7 +15,7 @@ import { isHiddenSidebarPageActive, partitionSidebarPages } from '@shared/sideba
 import { newSession, resolveCurrentNewSessionDraft } from '@renderer/app/actions'
 import { Icon, type AppShellProps, type ShellNavItem } from '@renderer/components/affect/app-shell'
 import { useLocalMarketplaceSummary } from '@renderer/features/marketplace/hooks'
-import { useOverviewBadge } from '@renderer/features/overview/use-overview'
+import { useHasInboxMessages, useInboxBadge } from '@renderer/features/inbox/senders-model'
 import { useRemoteDesktopAvailability } from '@renderer/features/remote-desktop/remote-desktop-availability'
 import {
   runningRoutinesCount,
@@ -23,17 +23,17 @@ import {
   signalText,
 } from '@renderer/features/routines/model'
 import { useShownRoutines } from '@renderer/features/routines/window-routines'
-import { useHasSessionDraft } from '@renderer/features/session/composer/drafts'
 import { useSidebarPages, type SidebarPageEntry } from '@renderer/features/slots/sidebar-slot'
 import { useThemeComponent, useThemeLayout } from '@renderer/features/theme-components/hooks'
 import { ThemedControl } from '@renderer/features/theme-components/themed-control'
-import { formatShortcut } from '@renderer/lib/platform'
+import { useFormattedShortcut } from '@renderer/lib/shortcuts'
 import { usePendingSession } from '@renderer/stores/pending-sessions'
 import { useProjectsStore } from '@renderer/stores/projects'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useSettingsStore } from '@renderer/stores/settings'
 import { openMarketplace, useViewStore } from '@renderer/stores/view'
 import {
+  DraftHeld,
   MarketplaceSignalMark,
   NavDraftPill,
   NavShortcut,
@@ -62,8 +62,10 @@ export interface SidebarNavModel {
   active: SidebarPage | 'newSession' | null
   activeSidebarPage: SidebarPage | null
   moreActive: boolean
-  hasNewSessionDraft: boolean
+  /** Read with `useHasSessionDraft` by the row that marks it, so a draft renders that row alone. */
+  newSessionDraftKey: string
   overviewWaiting: number
+  overviewUnread: number
   routineSignal: ReturnType<typeof strongestSignal>
   routineRunningCount: number
   routines: { end: ReactNode; name: string | undefined }
@@ -79,9 +81,11 @@ export interface SidebarNavModel {
 export function useSidebarNavModel(): SidebarNavModel {
   const { t } = useTranslation('sidebar')
   const labels = { newSession: t('nav.newSession'), more: t('nav.more') }
-  const pages = useSidebarPages()
+  const hasInboxMessages = useHasInboxMessages()
+  // An empty Inbox has no entry here, while Settings still lists the page to place or hide it.
+  const pages = useSidebarPages().filter((page) => page.key !== 'overview' || hasInboxMessages)
   const routines = useRoutinesRow()
-  const overviewBadge = useOverviewBadge()
+  const inboxBadge = useInboxBadge()
   const remoteDesktop = useRemoteDesktopAvailability()
   const marketplaceSummary = useLocalMarketplaceSummary()
   const marketplaceSignal = deriveSidebarMarketplaceSignal(marketplaceSummary)
@@ -130,7 +134,6 @@ export function useSidebarNavModel(): SidebarNavModel {
   const activeSidebarPage: SidebarPage | null = active && active !== 'newSession' ? active : null
   const moreActive = isHiddenSidebarPageActive(activeSidebarPage, split.hidden)
   const newSessionDraftKey = useCurrentNewSessionDraftKey()
-  const hasNewSessionDraft = useHasSessionDraft(newSessionDraftKey)
 
   return {
     labels,
@@ -142,8 +145,9 @@ export function useSidebarNavModel(): SidebarNavModel {
     active,
     activeSidebarPage,
     moreActive,
-    hasNewSessionDraft,
-    overviewWaiting: overviewBadge.waiting,
+    newSessionDraftKey,
+    overviewWaiting: inboxBadge.handOffs,
+    overviewUnread: inboxBadge.unread,
     routineSignal: routines.signal,
     routineRunningCount: routines.runningCount,
     routines: { end: routines.end, name: routines.name },
@@ -170,14 +174,16 @@ export function useSidebarNav(): Pick<AppShellProps, 'nav' | 'active' | 'onNavig
     active,
     activeSidebarPage,
     moreActive,
-    hasNewSessionDraft,
+    newSessionDraftKey,
     overviewWaiting,
+    overviewUnread,
     routines,
     marketplaceSignal,
     remoteDesktop,
     openPage,
   } = useSidebarNavModel()
   const usageEnd = useUsageEnd()
+  const newSessionShortcut = useFormattedShortcut('newSession')
   const themed = useThemeComponent('sidebar.pages')
   const hover = useThemeLayout('sidebar.pages')?.hover
   /** The row as the theme draws it, or App Shell's own. */
@@ -190,6 +196,7 @@ export function useSidebarNav(): Pick<AppShellProps, 'nav' | 'active' | 'onNavig
     }: { id: SidebarPage | 'newSession' | 'more'; label: string; icon: IconSvgElement },
     end: ReactNode,
     detail?: string,
+    draft = false,
   ): ReactElement => {
     if (!themed) {
       return hover?.includes(id)
@@ -205,8 +212,8 @@ export function useSidebarNav(): Pick<AppShellProps, 'nav' | 'active' | 'onNavig
           label,
           current: id === 'more' ? moreActive : active === id,
           detail,
-          draft: id === 'newSession' && hasNewSessionDraft,
-          shortcut: id === 'newSession' ? formatShortcut('Mod+N') : undefined,
+          draft,
+          shortcut: id === 'newSession' ? newSessionShortcut || undefined : undefined,
         }}
         parts={{ icon: (size = 16) => <Icon icon={icon} size={size} />, end }}
         {...(hover?.includes(id) ? { 'data-theme-hover': '' } : undefined)}
@@ -215,11 +222,16 @@ export function useSidebarNav(): Pick<AppShellProps, 'nav' | 'active' | 'onNavig
   }
   const ends: Record<OwnSidebarPage, PageEnd> = {
     overview: {
-      end: overviewWaiting > 0 ? <OverviewBadge waiting={overviewWaiting} /> : undefined,
+      end:
+        overviewWaiting > 0 || overviewUnread > 0 ? (
+          <OverviewBadge waiting={overviewWaiting} unread={overviewUnread} />
+        ) : undefined,
       detail:
         overviewWaiting > 0
           ? t('activityBar.signals.overviewWaiting', { count: overviewWaiting })
-          : undefined,
+          : overviewUnread > 0
+            ? t('activityBar.signals.overviewUnread', { count: overviewUnread })
+            : undefined,
     },
     artifacts: {},
     routines: { end: routines.end, ariaLabel: routines.name, detail: routines.name },
@@ -241,17 +253,20 @@ export function useSidebarNav(): Pick<AppShellProps, 'nav' | 'active' | 'onNavig
     if (isOwnSidebarPage(key)) return ends[key]
     return badge === null ? {} : { end: <PluginBadgeMark badge={badge} /> }
   }
-  const newSessionTooltip = hasNewSessionDraft ? (
+  const newSessionTooltip = (
     <>
       <span>{t('row.draftTooltip')}</span>
-      <span className="shrink-0 whitespace-pre opacity-60">{` ${formatShortcut('Mod+N')}`}</span>
+      {newSessionShortcut && (
+        <span className="shrink-0 whitespace-pre opacity-60">{` ${newSessionShortcut}`}</span>
+      )}
     </>
-  ) : undefined
-  const newSessionEnd = hasNewSessionDraft ? (
-    <NavDraftPill active={active === 'newSession'} />
-  ) : (
-    <NavShortcut keys="Mod+N" />
   )
+  const newSessionEnd = (drafted: boolean) =>
+    drafted ? (
+      <NavDraftPill active={active === 'newSession'} />
+    ) : (
+      <NavShortcut formatted={newSessionShortcut} />
+    )
   const moreEnd =
     hiddenPages.some((page) => page.key === 'marketplace') && marketplaceSignal ? (
       <MarketplaceSignalMark signal={marketplaceSignal} />
@@ -261,31 +276,44 @@ export function useSidebarNav(): Pick<AppShellProps, 'nav' | 'active' | 'onNavig
       id: 'newSession',
       label: labels.newSession,
       icon: PencilEdit02Icon,
-      end: newSessionEnd,
-      ariaLabel: hasNewSessionDraft ? `${labels.newSession} — ${t('row.draftTooltip')}` : undefined,
+      end: <DraftHeld draftKey={newSessionDraftKey}>{newSessionEnd}</DraftHeld>,
       wrap: (row) => (
-        <NavMenu
-          row={draw(
-            row,
-            { id: 'newSession', label: labels.newSession, icon: PencilEdit02Icon },
-            newSessionEnd,
-            hasNewSessionDraft ? t('row.draftTooltip') : undefined,
+        <DraftHeld draftKey={newSessionDraftKey}>
+          {(drafted) => (
+            <NavMenu
+              row={draw(
+                drafted
+                  ? cloneElement(row as RowButton, {
+                      'aria-label': `${labels.newSession} — ${t('row.draftTooltip')}`,
+                    })
+                  : row,
+                { id: 'newSession', label: labels.newSession, icon: PencilEdit02Icon },
+                newSessionEnd(drafted),
+                drafted ? t('row.draftTooltip') : undefined,
+                drafted,
+              )}
+              tooltip={drafted ? newSessionTooltip : undefined}
+            />
           )}
-          tooltip={newSessionTooltip}
-        />
+        </DraftHeld>
       ),
     },
     ...visiblePages.map((page) => {
-      const { key: id, label, icon } = page
+      const { key: id, icon } = page
+      const label = page.title ?? page.label
       const { end, ariaLabel, detail } = endOf(page)
       return {
         id,
         label,
         icon,
         end,
-        ariaLabel,
+        ariaLabel: ariaLabel ?? page.title,
         wrap: (row: ReactElement) => (
-          <NavMenu row={draw(row, { id, label, icon }, end, detail)} page={page} />
+          <NavMenu
+            row={draw(row, { id, label, icon }, end, detail)}
+            page={page}
+            tooltip={page.hostLabel ? label : undefined}
+          />
         ),
       }
     }),

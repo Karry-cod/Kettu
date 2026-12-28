@@ -110,6 +110,9 @@
 .ks-outline {
   width: 36px;
   height: 0;
+  /* Own compositing layer so the 36px rail is not squashed into a viewport-wide Overlap layer
+     with sibling overlays above the scrolling thread. */
+  transform: translateZ(0);
 }
 .ks-outline[data-compact] {
   width: 22px;
@@ -214,6 +217,16 @@
   font-size: var(--text-caption);
   font-variant-numeric: tabular-nums;
 }
+/* Fixed total-turns header above the hover list; height matches LIST_HEAD so rows stay aligned. */
+.ks-outline__head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  box-sizing: border-box;
+  height: calc(28px * var(--ui-scale));
+  padding: 0 13px;
+  border-bottom: var(--hairline) solid var(--border-subtle);
+}
 /* What a row ends with when it has no matches: when it was sent, or the running or loading dots. */
 .ks-outline__time,
 .ks-outline__count {
@@ -221,6 +234,7 @@
   font-size: var(--text-caption);
   font-weight: var(--weight-normal);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   color: var(--thread-faint);
 }
 .ks-outline__item[data-highlighted] .ks-outline__time,

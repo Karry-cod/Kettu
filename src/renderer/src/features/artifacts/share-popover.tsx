@@ -1,9 +1,10 @@
 // The viewer's Share button and the popover its panel opens in. The button says who can open the
 // page once others can. Main holds the accounts and makes every request.
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Globe02Icon, LockPasswordIcon, Share08Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
+import type { ShareAccess } from '@shared/sharing'
 import { Icon, Popover } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
@@ -16,9 +17,16 @@ interface ShareButtonProps extends ShareProps {
   /** Opened from elsewhere, as a card's menu does: the panel alone, where it is put. */
   open?: boolean
   onOpenChange?: (open: boolean) => void
+  /** Keep the Share trigger button visible even when `open` is controlled externally. */
+  showButton?: boolean
   /** Its icon alone, where the bar has no room for its word. */
   compact?: boolean
+  /** Told who else can open the page, null for nobody, where another control says it. */
+  onOthers?: (others: SharedWith) => void
 }
+
+/** Who besides the user can open a page, at the widest it may stand. */
+export type SharedWith = Exclude<ShareAccess, 'private'> | null
 
 /** Publishing happens on the artifact's host, with that host's accounts. */
 export function ShareButton(props: ShareButtonProps) {
@@ -33,13 +41,16 @@ export function ShareButton(props: ShareButtonProps) {
 function ShareButtonBody({
   open: asked,
   onOpenChange,
+  showButton,
   compact = false,
+  onOthers,
   ...props
 }: ShareButtonProps) {
   const { t } = useTranslation('artifacts')
   const [own, setOwn] = useState(false)
   const open = asked ?? own
   const setOpen = onOpenChange ?? setOwn
+  const renderTrigger = showButton ?? asked === undefined
   const share = useShare(props, open, () => setOpen(true))
   const close = (): void => {
     setOpen(false)
@@ -47,14 +58,16 @@ function ShareButtonBody({
   }
   // Only who else can open it is worth a word; a private page reads as Share.
   const others = (share.page || share.pending) && share.access !== 'private' ? share.access : null
+  useEffect(() => onOthers?.(others), [others, onOthers])
   const word = others ? t(`share.access.${others}`) : t('share.button')
   // With no room for the word, the icon says it, as on the artifact's card.
   const mark =
     others === 'public' ? Globe02Icon : others === 'code' ? LockPasswordIcon : Share08Icon
   return (
     <span className="ui-as-anchor k-share">
-      {asked === undefined && (
-        <Tooltip>
+      {renderTrigger && (
+        // A button of its own with and without the word: one that changed would glide to its width.
+        <Tooltip key={compact ? 'icon' : 'word'}>
           <TooltipTrigger
             render={
               <Button

@@ -9,6 +9,7 @@ import {
   USER_FONT_ROLES,
 } from '@shared/settings'
 import { fullSidebarOrder } from '@shared/sidebar-pages'
+import { syncsBundleIcon } from '@renderer/lib/app-icons'
 import { useFormattedShortcut } from '@renderer/lib/shortcuts'
 import { formatShortcut, isMac, isWeb, isWindows } from '@renderer/lib/platform'
 import { useHostScope } from '@renderer/stores/host-scope'
@@ -22,9 +23,11 @@ import type { RowDef, SectionDef } from './model'
 import {
   AlwaysOnTop,
   BackgroundMotion,
+  NewSessionGlow,
   TrustInKettuLook,
   CloseSidePanelWithLastTab,
   ColorMode,
+  PowerSaving,
   ReduceMotion,
   SidebarActivityTime,
   SidebarAutoFollow,
@@ -42,6 +45,7 @@ import { group } from './section-group'
 export function useAppearanceSection(): SectionDef {
   const { t, i18n } = useTranslation('settings')
   const themeGroup = group('theme', t('appearance.groups.theme'))
+  const motionGroup = group('motion', t('appearance.groups.motion'))
   const textGroup = group('text', t('appearance.groups.text'), {
     card: () => <TextCard />,
   })
@@ -119,22 +123,34 @@ export function useAppearanceSection(): SectionDef {
         render: () => <ColorMode />,
       },
       {
+        id: 'trust-in-kettu-look',
+        setting: 'appearance.trust-in-kettu-look',
+        group: themeGroup,
+        render: () => <TrustInKettuLook label={t('appearance.trustInKettuLook.name')} />,
+      },
+      {
+        id: 'power-saving',
+        setting: 'appearance.power-saving',
+        group: motionGroup,
+        render: () => <PowerSaving label={t('appearance.powerSaving.name')} />,
+      },
+      {
         id: 'reduce-motion',
         setting: 'appearance.reduce-motion',
-        group: themeGroup,
+        group: motionGroup,
         render: () => <ReduceMotion />,
       },
       {
         id: 'background-motion',
         setting: 'appearance.background-motion',
-        group: themeGroup,
+        group: motionGroup,
         render: () => <BackgroundMotion label={t('appearance.backgroundMotion.name')} />,
       },
       {
-        id: 'trust-in-kettu-look',
-        setting: 'appearance.trust-in-kettu-look',
-        group: themeGroup,
-        render: () => <TrustInKettuLook label={t('appearance.trustInKettuLook.name')} />,
+        id: 'new-session-glow',
+        setting: 'appearance.new-session-glow',
+        group: motionGroup,
+        render: () => <NewSessionGlow label={t('appearance.newSessionGlow.name')} />,
       },
       {
         id: 'zoom',
@@ -229,12 +245,16 @@ export function useAppearanceSection(): SectionDef {
         layout: 'custom',
         render: () => <AppIconTiles />,
       },
-      {
-        id: 'mac-sync-app-bundle-icon',
-        setting: 'appearance.mac-sync-app-bundle-icon',
-        searchOnly: true,
-        render: () => null,
-      },
+      ...(!isWeb && syncsBundleIcon(appearance.appIcon)
+        ? [
+            {
+              id: 'mac-sync-app-bundle-icon',
+              setting: 'appearance.mac-sync-app-bundle-icon' as const,
+              searchOnly: true,
+              render: () => null,
+            },
+          ]
+        : []),
       {
         id: 'tray-icon-style',
         setting: 'appearance.tray-icon-style',
@@ -348,13 +368,13 @@ export function useAppearanceSection(): SectionDef {
         ),
       },
       // Drawn by the group's card, which puts them in the sidebar's order.
-      ...shownPages.map(({ key, label, plugin }): RowDef => ({
+      ...shownPages.map(({ key, label, title, plugin }): RowDef => ({
         id: pageRow(key),
         ...(isOwnSidebarPage(key)
           ? { setting: `appearance.sidebar-${key}` as const }
           : {
               setting: 'appearance.sidebar-plugin-pages',
-              item: { name: label, description: plugin?.title },
+              item: { name: title ?? label, description: plugin?.title },
             }),
         group: sidebar,
         render: () => null,

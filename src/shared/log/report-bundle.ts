@@ -5,7 +5,6 @@
 import { randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import JSZip from 'jszip'
 import type { AgentDiagnostics, DiagnosticsBundle, SessionSummary } from '../agent-host'
 import type { DeviceReport } from '../remote/host-admin'
 import {
@@ -18,6 +17,7 @@ import {
   type ReportRequest,
 } from '../report'
 import type { SettingsFile } from '../settings'
+import { ensurePrivateFolder, PRIVATE_FILE_MODE, tightenFile } from './make-folder'
 import { VERBOSE_PREFIX } from './process-log'
 
 export type ReportContent = string | Uint8Array
@@ -473,6 +473,7 @@ export function reportListing(files: Map<string, ReportContent>): ReportFileInfo
 }
 
 export async function zipReport(files: Map<string, ReportContent>): Promise<Uint8Array> {
+  const { default: JSZip } = await import('jszip')
   const zip = new JSZip()
   for (const [name, content] of files) zip.file(name, content)
   return zip.generateAsync({
@@ -494,9 +495,10 @@ export async function writeReport(parts: ReportParts, dir: string): Promise<Repo
         message: `The report is ${zip.byteLength} bytes, over ${REPORT_MAX_BYTES}`,
       }
     }
-    await fs.mkdir(dir, { recursive: true })
+    await ensurePrivateFolder(dir)
     const file = path.join(dir, `${randomUUID()}.zip`)
-    await fs.writeFile(file, zip, { mode: 0o600 })
+    await fs.writeFile(file, zip, { mode: PRIVATE_FILE_MODE })
+    await tightenFile(file)
     return { ok: true, file, files: reportListing(files), size: zip.byteLength }
   } catch (error) {
     return { ok: false, reason: 'failed', message: (error as Error).message }

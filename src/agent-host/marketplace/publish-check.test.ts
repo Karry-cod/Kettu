@@ -535,6 +535,26 @@ steps:
       const plainCheck = await checkFolder(plainDir, APP)
       expect(plainCheck.problems).toEqual([])
       expect(plainCheck.locales).toBeNull()
+      expect(plainCheck.minKettuVersion).toBeNull()
+    })
+
+    it('sets minKettuVersion to 0.1.109 when workflow.yaml configures limits.parallel', async () => {
+      const parallelWorkflow = `format: 2
+name: Parallel Check
+description: Runs five branches concurrently.
+limits:
+  parallel: 5
+steps:
+  - id: run
+    name: Run
+    prompt: Work in parallel.
+    next: done
+`
+      const dir = await put({ 'workflow.yaml': parallelWorkflow }, path.join(root, 'parallel-wf'))
+      const check = await checkFolder(dir, APP)
+      expect(check.problems).toEqual([])
+      expect(check.kind).toBe('workflow')
+      expect(check.minKettuVersion).toBe('0.1.109')
     })
   })
 
@@ -1169,6 +1189,23 @@ steps:
       },
     ])
     expect(check.listing?.missingLanguages).toEqual(['en'])
+  })
+
+  it('finds the screenshots the service will: the ones named, else .kettu/screenshots', async () => {
+    const files = {
+      'SKILL.md': SKILL,
+      'a.png': 'x',
+      '.kettu/screenshots/10.png': 'x',
+      '.kettu/screenshots/2.webp': 'x',
+      '.kettu/screenshots/notes.txt': 'x',
+    }
+    await put(files)
+    const own = (await checkFolder(root, APP)).listing?.screenshots
+    expect(own).toEqual(['.kettu/screenshots/2.webp', '.kettu/screenshots/10.png'])
+    const screenshots = ['screenshots/10.png', 'a.png']
+    await put({ ...files, '.kettu/listing.json': JSON.stringify({ screenshots }) })
+    const named = (await checkFolder(root, APP)).listing?.screenshots
+    expect(named).toEqual(['.kettu/screenshots/10.png', 'a.png'])
   })
 
   it('names each field of .kettu/listing.json that does not read', async () => {

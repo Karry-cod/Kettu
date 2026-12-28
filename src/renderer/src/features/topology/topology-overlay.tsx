@@ -15,18 +15,21 @@ import {
   type Topology,
 } from '@shared/remote/topology'
 import { Dialog, DialogContent, DialogTitle } from '@renderer/components/ui/dialog'
-import { isWeb } from '@renderer/lib/platform'
+import { multiHost } from '@renderer/lib/platform'
 import { scopeOfHost } from '@renderer/stores/host-scope'
 import { connectTo, useOtherHosts } from '@renderer/stores/hosts'
 import { closeTopology, useTopologyStore, type TopologyScope } from '@renderer/stores/topology'
-import { openSettings, openSettingsItem } from '@renderer/stores/view'
+import { openSettings } from '@renderer/stores/view'
 import { Segmented, SetButton } from '../settings/controls'
-import { openHostSettingsItem, openHostSettingsRow } from '../settings/host-sections'
-import { useDiscoveredHosts, useRereadDiscovered } from '../settings/use-discovered'
+import {
+  openComputerSettings,
+  openHostSettingsItem,
+  openHostSettingsRow,
+} from '../settings/host-sections'
 import { otherCenter, pathColor, relayName, remoteOffText, viaName, type T } from './labels'
 import { TopologyGraph, TopologyLegend } from './topology-graph'
 import { TopologyInspector } from './topology-inspector'
-import { useFleetTopology, useLocalTopology } from './use-topology'
+import { useLiveTopology } from './use-topology'
 
 const ZOOM_MIN = 0.7
 const ZOOM_MAX = 1.4
@@ -63,12 +66,7 @@ function Sheet() {
   const showStandby = useTopologyStore((s) => s.showStandby)
   const others = useOtherHosts()
   const fleet = scope === 'fleet'
-  const account = useDiscoveredHosts()
-  useRereadDiscovered()
-  const local = useLocalTopology(hostId, account)
-  const all = useFleetTopology(fleet, account)
-  const topology = fleet ? all : local
-  const remoteOn = scopeOfHost(hostId).useRemoteStore((s) => s.status?.state === 'on')
+  const { account, local, topology, remoteOn } = useLiveTopology(hostId, scope)
   const [zoom, setZoom] = useState(1)
   const toast = usePathToasts(topology, t, i18n.language)
   const select = (id: string | null): void =>
@@ -82,7 +80,7 @@ function Sheet() {
     void scopeOfHost(fleet ? null : hostId)
       .api.remote.measureRelays()
       .catch(() => {})
-    if (!isWeb && (fleet || hostId === null))
+    if (multiHost && (fleet || hostId === null))
       void window.kettu.hosts.measureRelays().catch(() => {})
   }
   const openEnd = (end: TopoEnd): void => {
@@ -94,7 +92,7 @@ function Sheet() {
       if (host) connectTo(host)
     } else if (end.kind === 'device' && end.deviceId) {
       openHostSettingsItem(end.pairedWith?.[0] ?? null, 'remote', end.deviceId)
-    } else if (end.hostId) openSettingsItem('hosts', end.hostId)
+    } else if (end.hostId) openComputerSettings(end.hostId)
   }
   const relaySettings = (): void => {
     closeTopology()
@@ -134,7 +132,7 @@ function Sheet() {
           ))}
         </div>
         <span className="topo-head__spacer" />
-        {!isWeb && others.length > 0 && (
+        {others.length > 0 && (
           <Segmented
             size="md"
             label={t('remote.topology.scope.label')}

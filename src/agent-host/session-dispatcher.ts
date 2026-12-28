@@ -1,6 +1,7 @@
 // Cross-session and cross-host dispatch in the agent host: finds paired hosts and their projects,
 // starts and messages sessions there, and keeps a persisted ledger that drives completion reports.
 
+import type { BotToolSet } from '@shared/bot-tools'
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
@@ -12,7 +13,7 @@ import type {
   RemoteDelegationRecordParams,
   SessionSummary,
 } from '@shared/agent-host'
-import { harnessOf, type AgentId } from '@shared/agents'
+import { harnessOf, isExternalAgent, type AgentId } from '@shared/agents'
 import { countHostWorkingSessions, type BotWorkVisibility } from '@shared/bots'
 import {
   ACTIVE_DISPATCH_STATUSES,
@@ -39,6 +40,7 @@ import {
   type RemoteToolUnarchiveResult,
   type ReportPendingWork,
 } from '@shared/host-dispatch'
+import { hostStateText, seenHost, staleHost } from '@shared/host-reach'
 import type { ModeRank, WorkflowPermissionMode } from '@shared/permission-modes'
 import type { Platform } from '@shared/platform'
 import { mayHaveArrived } from '@shared/pending-send'
@@ -52,6 +54,17 @@ import { classifyRemoteSessionFailure } from './session-failure'
 import { isRanked, normalizeModeAlias } from './started-mode'
 import type { CliSessionEvent } from './cli-agents'
 import { writeFileAtomic, type LogFn } from './storage'
+import {
+  activeTurnDispatchGroup,
+  assignDispatchQueueOrder,
+  awaitingIdleDispatches,
+  maybeRearmDispatchAwaitingIdle,
+  orderedTurnDispatches,
+  prunePersistedDispatches,
+  RemoteIdleCoordinator,
+  supersedeAwaitingIdleForOrigin,
+} from './sessions/remote-idle-reports'
+import { hostsUnanswered, requireReachable, wakeStandbyTarget } from './unreachable-host'
 
 const LEDGER_VERSION = 1
 const MAX_KEPT_DISPATCHES = 200
@@ -90,6 +103,8 @@ export interface PersistedRemoteDispatch {
   baseTurnStartedAt?: number | null
   settled: boolean
   settledAt?: number
+  /** True after a "not idle" report was delivered and one final idle/terminal report is owed. */
+  awaitingIdle?: boolean
   status: SessionStatus
   round: number
   /** Whether someone else's text set off the turn that sent it; absent before 0.1.97. */
@@ -106,6 +121,8 @@ export interface SessionDispatcherDeps {
   platform: Platform
   hostId(): string
   hostName(): string
+  /** The skills and servers of the Bot a session belongs to, null for an ordinary one. */
+  toolsOf?(sessionId: string): BotToolSet | null
   projects(): readonly Project[]
   /** Optional scanned project list (ensures local multi-repo discovery before first list_targets). */
   projectsScanned?(): Promise<readonly Project[]>
@@ -222,9 +239,14 @@ export class SessionDispatcher {
   private pendingDispatches = 0
   /** In-flight `stopRemoteSession` guards keyed by `${originSessionId ?? '*'}\0${hostId}\0${sessionId}`. */
   private readonly stoppingRemote = new Map<string, number>()
-  /** Last known paired remote hosts, preserved as offline on bridge discovery timeouts. */
+  private readonly idleWatch: RemoteIdleCoordinator
+  /** Last known paired remote hosts, kept as stale while the bridge does not answer. */
   private remoteTargetsCache: HostBridgeTarget[] = []
   private remoteTargetsInFlight: Promise<HostBridgeTarget[]> | null = null
+  /** Whether the last question about the paired hosts got no answer, so some may be missing. */
+  targetsUnanswered = false
+  /** It got none because macOS paused the app. */
+  appPaused = false
   private loaded = false
   private eventsNeeded = false
   private readonly sessionEventListeners = new Set<(event: CliSessionEvent) => void>()
@@ -318,41 +340,11 @@ export class SessionDispatcher {
   }
 
   private orderedUnsettledDispatches(hostId: string, sessionId: string): PersistedRemoteDispatch[] {
-    const entries: { item: PersistedRemoteDispatch; index: number }[] = []
-    let index = 0
-    for (const item of this.dispatches.values()) {
-      if (!item.settled && item.targetHostId === hostId && item.targetSessionId === sessionId) {
-        entries.push({ item, index })
-      }
-      index++
-    }
-    entries.sort((a, b) => {
-      const aOrder = a.item.queueOrder
-      const bOrder = b.item.queueOrder
-      if (aOrder !== undefined && bOrder !== undefined && aOrder !== bOrder) {
-        return aOrder - bOrder
-      }
-      if (aOrder === undefined && bOrder !== undefined) return -1
-      if (aOrder !== undefined && bOrder === undefined) return 1
-      if (a.item.startedAt !== b.item.startedAt) return a.item.startedAt - b.item.startedAt
-      return a.index - b.index
-    })
-    return entries.map((entry) => entry.item)
+    return orderedTurnDispatches(this.dispatches.values(), hostId, sessionId)
   }
 
   private activeTurnDispatches(hostId: string, sessionId: string): PersistedRemoteDispatch[] {
-    const ordered = this.orderedUnsettledDispatches(hostId, sessionId)
-    if (ordered.length === 0) return []
-    const head = ordered[0]!
-    const groupKey = head.steeredIntoDispatchId ?? head.id
-    const active: PersistedRemoteDispatch[] = [head]
-    for (let i = 1; i < ordered.length; i++) {
-      const candidate = ordered[i]!
-      if (candidate.steeredIntoDispatchId === groupKey) {
-        active.push(candidate)
-      }
-    }
-    return active
+    return activeTurnDispatchGroup(this.dispatches.values(), hostId, sessionId)
   }
 
   private assignQueueOrder(
@@ -361,50 +353,13 @@ export class SessionDispatcher {
     placement: 'tail' | 'after_head' | 'front' | 'with_head',
     headTarget?: PersistedRemoteDispatch,
   ): number {
-    const existing = this.orderedUnsettledDispatches(hostId, sessionId)
-    if (existing.length === 0) return 1
-
-    if (placement === 'with_head' && headTarget && !headTarget.settled) {
-      const active = this.activeTurnDispatches(hostId, sessionId)
-      const activeIds = new Set(active.map((item) => item.id))
-      if (headTarget.queueOrder === undefined) {
-        for (const item of active) item.queueOrder = 1
-        let next = 2
-        for (const item of existing) {
-          if (!activeIds.has(item.id)) item.queueOrder = next++
-        }
-      }
-      return headTarget.queueOrder ?? 1
-    }
-
-    if (placement === 'front') {
-      let next = 2
-      for (const item of existing) {
-        item.queueOrder = next++
-      }
-      return 1
-    }
-
-    if (placement === 'after_head') {
-      const active = this.activeTurnDispatches(hostId, sessionId)
-      const activeIds = new Set(active.map((item) => item.id))
-      for (const item of active) item.queueOrder = 1
-      let next = 3
-      for (const item of existing) {
-        if (!activeIds.has(item.id)) item.queueOrder = next++
-      }
-      return 2
-    }
-
-    let maxOrder = 0
-    for (let i = 0; i < existing.length; i++) {
-      const item = existing[i]!
-      if (item.queueOrder === undefined) {
-        item.queueOrder = Math.max(maxOrder + 1, i + 1)
-      }
-      if (item.queueOrder > maxOrder) maxOrder = item.queueOrder
-    }
-    return maxOrder + 1
+    return assignDispatchQueueOrder(
+      this.dispatches.values(),
+      hostId,
+      sessionId,
+      placement,
+      headTarget,
+    )
   }
 
   private recordSettledSummary(
@@ -428,6 +383,23 @@ export class SessionDispatcher {
   constructor(private readonly deps: SessionDispatcherDeps) {
     this.now = deps.now ?? Date.now
     this.ledgerFile = path.join(deps.userDataPath, 'state', 'dispatches.json')
+    this.idleWatch = new RemoteIdleCoordinator({
+      dispatches: () => this.dispatches.values(),
+      now: () => this.now(),
+      isStoppingRemote: (originSessionId, hostId, sessionId) =>
+        this.isStoppingRemote(originSessionId, hostId, sessionId),
+      inspectRemoteSession: (hostId, sessionId) => this.inspectRemoteSession(hostId, sessionId),
+      commitSettleDispatch: (item, outcome) => this.commitSettleDispatch(item, outcome),
+      persistAndSync: () => {
+        this.pruneAndPersist()
+        this.syncEventsNeeded()
+      },
+      notifyFinal: (item, outcome, stopReason, errorText, options) =>
+        this.notifySettledDispatch(item, outcome, stopReason, errorText, {
+          ...options,
+          allowRearmIdle: false,
+        }),
+    })
   }
 
   /** Loads the ledger; remote events are subscribed to only while a dispatch is unsettled. */
@@ -472,13 +444,16 @@ export class SessionDispatcher {
   }
 
   private degradeCachedRemoteTargets(): HostBridgeTarget[] {
-    const degraded = this.remoteTargetsCache.map((target) => ({
-      ...target,
-      online: false,
-      load: null,
-    }))
-    this.remoteTargetsCache = degraded
-    return degraded
+    this.remoteTargetsCache = this.remoteTargetsCache.map((host) => staleHost(host, this.appPaused))
+    return this.remoteTargetsCache
+  }
+
+  /** The bridge's answer to a list that had timed out: it is there again, and so are the hosts. */
+  lateTargets(data: unknown, hostsOnly: boolean): void {
+    if (!this.targetsUnanswered || !Array.isArray(data)) return
+    this.targetsUnanswered = false
+    if (hostsOnly) this.applyRemoteHosts(data as HostBridgeTarget[])
+    else this.applyRemoteTargets(data as HostBridgeTarget[])
   }
 
   /** The local host as a target, with its projects and agents. */
@@ -551,7 +526,10 @@ export class SessionDispatcher {
   /** The paired hosts by name, without asking any of them; what was last seen on each is kept. */
   private async remoteHosts(): Promise<HostBridgeRef[]> {
     const listed = await this.askTargets({ kind: 'list_targets', hostsOnly: true })
-    if (!listed) return this.degradeCachedRemoteTargets()
+    return listed ? this.applyRemoteHosts(listed) : this.degradeCachedRemoteTargets()
+  }
+
+  private applyRemoteHosts(listed: HostBridgeTarget[]): HostBridgeTarget[] {
     const known = new Map(this.remoteTargetsCache.map((target) => [target.hostId, target]))
     this.remoteTargetsCache = listed.map((host) => {
       const { projects, agents } = known.get(host.hostId) ?? host
@@ -565,12 +543,11 @@ export class SessionDispatcher {
     call: Extract<HostBridgeCall, { kind: 'list_targets' }>,
   ): Promise<HostBridgeTarget[] | null> {
     if (!this.deps.bridge) return []
-    try {
-      const answer = await this.deps.bridge(call)
-      return answer.ok && Array.isArray(answer.data) ? (answer.data as HostBridgeTarget[]) : null
-    } catch {
-      return null
-    }
+    const answer = await this.deps.bridge(call).catch(() => null)
+    const listed = answer?.ok && Array.isArray(answer.data) ? answer.data : null
+    this.targetsUnanswered = listed === null
+    this.appPaused = answer?.ok === false && answer.paused === true
+    return listed as HostBridgeTarget[] | null
   }
 
   /** Resolves a host reference (id, display name, `local` or null) to the computer it names. */
@@ -583,7 +560,8 @@ export class SessionDispatcher {
   /** `resolveHost` with the computer's projects and agents, which it is asked for. */
   async resolveTarget(hostRef: string | null | undefined): Promise<HostBridgeTarget> {
     if (hostRef === undefined || hostRef === null) return this.localTarget()
-    return this.pickHost(hostRef, await this.listTargets())
+    const picked = this.pickHost(hostRef, await this.listTargets())
+    return wakeStandbyTarget(picked, this.deps.bridge, this.remoteTargetsCache)
   }
 
   /** Finds a reference among the hosts, whose first is the local one. */
@@ -596,10 +574,10 @@ export class SessionDispatcher {
     const lower = clean.toLowerCase()
     const byName = hosts.find((item) => item.name.trim().toLowerCase() === lower)
     if (byName) return byName
+    // A host it never got to know may well be paired.
+    if (this.targetsUnanswered && hosts.length === 1) throw hostsUnanswered(clean, this.appPaused)
     const available = hosts
-      .map(
-        (item) => `${item.name} (${item.hostId ?? 'local'}, ${item.online ? 'online' : 'offline'})`,
-      )
+      .map((item) => `${item.name} (${item.hostId ?? 'local'}, ${hostStateText(item)})`)
       .join(', ')
     throw new HostError(
       'not_found',
@@ -757,11 +735,12 @@ export class SessionDispatcher {
   }
 
   async listRemoteSessions(hostId: string, projectPath?: string): Promise<SessionSummary[]> {
-    return this.callBridge<SessionSummary[]>({
+    const all = await this.callBridge<SessionSummary[]>({
       kind: 'list_sessions',
       hostId,
       ...(projectPath ? { projectPath } : {}),
     })
+    return all.filter(({ agentId }) => !isExternalAgent(agentId))
   }
 
   async inspectRemoteSession(hostId: string, sessionId: string): Promise<RemoteSessionInspect> {
@@ -832,14 +811,13 @@ export class SessionDispatcher {
     if (!params.targetHost.hostId) {
       throw invalidParams('startRemoteFromTool requires a remote hostId.')
     }
-    if (!params.targetHost.online) {
-      throw new HostError('unavailable', `Host "${params.targetHost.name}" is offline.`)
-    }
+    requireReachable(params.targetHost)
     const detached = params.detach === true
     const report = detached ? false : params.report
     const localHostId = this.deps.hostId().trim() || 'local'
     const localHostName = this.deps.hostName().trim()
     const originTitle = this.deps.sessionTitle(params.originSessionId)
+    const tools = this.deps.toolsOf?.(params.originSessionId)
     const from: FromSession = {
       sessionId: params.originSessionId,
       title: originTitle,
@@ -885,6 +863,7 @@ export class SessionDispatcher {
               hostId: localHostId,
               ...(localHostName ? { hostName: localHostName } : {}),
               sessionId: params.originSessionId,
+              ...(tools ? { tools } : {}),
             },
           }),
     }
@@ -1040,9 +1019,7 @@ export class SessionDispatcher {
     if (!params.targetHost.hostId) {
       throw invalidParams('sendRemoteFromTool requires a remote hostId.')
     }
-    if (!params.targetHost.online) {
-      throw new HostError('unavailable', `Host "${params.targetHost.name}" is offline.`)
-    }
+    requireReachable(params.targetHost)
     const localHostId = this.deps.hostId()
     const localHostName = this.deps.hostName()
     const originTitle = this.deps.sessionTitle(params.originSessionId)
@@ -1281,6 +1258,7 @@ export class SessionDispatcher {
       ])
       for (const id of stoppedIds) {
         this.recentSummaries.delete(this.summaryCacheKey(hostId, id))
+        this.idleWatch.bumpTeardownEpoch(hostId, id)
       }
       // Settle matching unsettled dispatches as stopped without waking the caller that initiated
       // `stop_session`, preventing late or racing remote completion reports.
@@ -1317,6 +1295,7 @@ export class SessionDispatcher {
       byAgent,
     })
     // An archived target settles its open dispatches, so the origin is not woken.
+    this.idleWatch.bumpTeardownEpoch(hostId, sessionId)
     let changed = false
     for (const item of this.dispatches.values()) {
       if (
@@ -1327,6 +1306,7 @@ export class SessionDispatcher {
       ) {
         item.settled = true
         item.settledAt = this.now()
+        delete item.awaitingIdle
         changed = true
       }
     }
@@ -1409,9 +1389,7 @@ export class SessionDispatcher {
     if (!params.targetHost.hostId) {
       throw invalidParams('switchRemoteSessionAgentFromTool requires a remote hostId.')
     }
-    if (!params.targetHost.online) {
-      throw new HostError('unavailable', `Host "${params.targetHost.name}" is offline.`)
-    }
+    requireReachable(params.targetHost)
     const sendsFollowUp = params.text !== undefined
     const trackReport = sendsFollowUp && params.report
     const localHostId = this.deps.hostId()
@@ -1607,9 +1585,7 @@ export class SessionDispatcher {
         `Target host "${params.targetHostId}" resolves to the origin host itself; pass targetHostId: null for same-host delegation.`,
       )
     }
-    if (!host.online) {
-      throw new HostError('unavailable', `Host "${params.targetHostName ?? host.name}" is offline.`)
-    }
+    requireReachable({ ...host, name: params.targetHostName ?? host.name })
     const minSummarySeq = this.summarySeq
     this.pendingDispatches++
     this.syncEventsNeeded()
@@ -1743,6 +1719,7 @@ export class SessionDispatcher {
     }
     if (event.kind === 'session_removed') {
       const key = this.summaryCacheKey(event.hostId, event.sessionId)
+      this.idleWatch.bumpTeardownEpoch(event.hostId, event.sessionId)
       this.recentSummaries.delete(key)
       this.lastSettledSummary.delete(key)
       const affected = [...this.dispatches.values()].filter(
@@ -1768,7 +1745,7 @@ export class SessionDispatcher {
     }
     if (event.kind === 'host_offline') {
       this.remoteTargetsCache = this.remoteTargetsCache.map((target) =>
-        target.hostId === event.hostId ? { ...target, online: false, load: null } : target,
+        target.hostId === event.hostId ? { ...seenHost(target, false), load: null } : target,
       )
       this.emitSessionEvent({
         hostId: event.hostId,
@@ -1780,7 +1757,7 @@ export class SessionDispatcher {
     if (event.kind === 'host_online') {
       this.remoteTargetsCache = this.remoteTargetsCache.map((target) =>
         target.hostId === event.hostId
-          ? { ...target, online: true, name: event.hostName.trim() || target.name }
+          ? { ...seenHost(target, true), name: event.hostName.trim() || target.name }
           : target,
       )
       this.emitSessionEvent({
@@ -1820,7 +1797,8 @@ export class SessionDispatcher {
     summarySeq = ++this.summarySeq,
   ): Promise<void> {
     const activeGroup = this.activeTurnDispatches(hostId, summary.id)
-    if (activeGroup.length === 0) return
+    const awaitingGroup = awaitingIdleDispatches(this.dispatches.values(), hostId, summary.id)
+    if (activeGroup.length === 0 && awaitingGroup.length === 0) return
 
     let dirty = false
     const turnEndedAt = summary.lastTurn?.endedAt ?? null
@@ -1931,8 +1909,18 @@ export class SessionDispatcher {
 
     if (toNotify.length > 0) {
       this.recordSettledSummary(hostId, summary.id, summarySeq, turnEndedAt)
-      // Advance queued followers before yielding to async report delivery so duplicate summaries
-      // from the settled turn cannot prematurely settle the next queued dispatch.
+      for (const settled of toNotify) {
+        if (settled.item.kind === 'agent' && settled.item.report) {
+          supersedeAwaitingIdleForOrigin(
+            this.dispatches.values(),
+            settled.item.originSessionId,
+            hostId,
+            summary.id,
+            this.now(),
+            settled.item.id,
+          )
+        }
+      }
       const remaining = this.orderedUnsettledDispatches(hostId, summary.id)
       for (const follower of remaining) {
         if (turnEndedAt !== null) {
@@ -1957,10 +1945,12 @@ export class SessionDispatcher {
           { failure: settled.failure, summary },
         )
       }
+      await this.idleWatch.processSummary(hostId, summary)
       return
     }
 
-    if (dirty) {
+    const handledAwaiting = await this.idleWatch.processSummary(hostId, summary)
+    if (dirty && !handledAwaiting) {
       this.pruneAndPersist()
     }
   }
@@ -1973,6 +1963,7 @@ export class SessionDispatcher {
     item.settled = true
     item.settledAt = this.now()
     item.status = outcome === 'failed' ? 'failed' : 'ready'
+    delete item.awaitingIdle
     delete item.skipPriorCancel
     delete item.baseTurnStartedAt
     return true
@@ -1988,7 +1979,10 @@ export class SessionDispatcher {
     if (!this.commitSettleDispatch(item, outcome)) return
     this.pruneAndPersist()
     this.syncEventsNeeded()
-    await this.notifySettledDispatch(item, outcome, stopReason, errorText, options)
+    await this.notifySettledDispatch(item, outcome, stopReason, errorText, {
+      ...options,
+      allowRearmIdle: false,
+    })
   }
 
   private async notifySettledDispatch(
@@ -2000,23 +1994,46 @@ export class SessionDispatcher {
       deliverReport?: boolean
       failure?: SessionEndedFailure | null
       summary?: SessionSummary | null
+      inspected?: RemoteSessionInspect | null
+      allowRearmIdle?: boolean
     },
   ): Promise<void> {
+    const teardownEpoch = this.idleWatch.epochOf(item.targetHostId, item.targetSessionId)
     let excerpt: string | undefined
-    let inspected: RemoteSessionInspect | null = null
-    if (outcome === 'completed') {
+    let inspected: RemoteSessionInspect | null = options?.inspected ?? null
+    if (outcome === 'completed' && inspected === null) {
       inspected = await this.inspectRemoteSession(item.targetHostId, item.targetSessionId).catch(
         () => null,
       )
-      if (inspected?.lastReply) {
-        excerpt = clampLine(inspected.lastReply, MAX_SUMMARY_CHARS)
-      }
+    }
+    if (inspected?.lastReply) {
+      excerpt = clampLine(inspected.lastReply, MAX_SUMMARY_CHARS)
     }
     const latestSummary = inspected?.summary ?? options?.summary ?? null
     const pendingWork = summarizeReportPendingWork(item.targetSessionId, inspected?.runningWork, {
       waitingRequests: latestSummary?.permissionCount,
       stillRunning: latestSummary?.stillRunning,
     })
+    if (
+      maybeRearmDispatchAwaitingIdle({
+        item,
+        allowRearmIdle: options?.allowRearmIdle,
+        deliverReport: options?.deliverReport,
+        pendingWork,
+        teardownEpochMatches:
+          this.idleWatch.epochOf(item.targetHostId, item.targetSessionId) === teardownEpoch,
+        isStoppingRemote: this.isStoppingRemote(
+          item.originSessionId,
+          item.targetHostId,
+          item.targetSessionId,
+        ),
+        turnEndedAt:
+          latestSummary?.lastTurn?.endedAt ?? options?.summary?.lastTurn?.endedAt ?? null,
+      })
+    ) {
+      this.pruneAndPersist()
+      this.syncEventsNeeded()
+    }
 
     // 1. Write or update the origin's completion or failure card, for manual and agent dispatches.
     if (item.kind === 'manual' || item.id.startsWith(STARTED_ID_PREFIX)) {
@@ -2105,19 +2122,7 @@ export class SessionDispatcher {
   }
 
   private pruneAndPersist(): void {
-    if (this.dispatches.size > MAX_KEPT_DISPATCHES) {
-      const sorted = [...this.dispatches.values()].sort((a, b) => b.startedAt - a.startedAt)
-      const keep = new Set(
-        sorted
-          .filter((item) => !item.settled)
-          .concat(sorted.filter((item) => item.settled).slice(0, MAX_KEPT_DISPATCHES))
-          .slice(0, MAX_KEPT_DISPATCHES)
-          .map((item) => item.id),
-      )
-      for (const id of [...this.dispatches.keys()]) {
-        if (!keep.has(id)) this.dispatches.delete(id)
-      }
-    }
+    prunePersistedDispatches(this.dispatches, MAX_KEPT_DISPATCHES)
     const payload: PersistedLedgerFile = {
       version: LEDGER_VERSION,
       dispatches: [...this.dispatches.values()],

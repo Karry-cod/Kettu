@@ -54,6 +54,9 @@ const SAVE_FRAME_MS = 60_000
 /** How long a SW-backed save waits for the service worker to start fetching before timing out. */
 const SAVE_START_TIMEOUT_MS = 30_000
 
+/** Concurrent in-flight range chunk requests per plain-HTTP web file download (well below MAX_FILE_STREAMS). */
+export const FILE_READ_PIPELINE = 3
+
 /**
  * Concurrency cap on `media.read` RPCs per web `HostLink`, kept below `MAX_MEDIA_STREAMS`
  * so multi-image views and viewer probes queue cleanly instead of triggering host `busy` errors.
@@ -141,6 +144,16 @@ interface CachedBlob {
 
 const blobsByFile = new Map<string, CachedBlob>()
 
+const linkKeys = new WeakMap<HostLink, number>()
+let nextLinkKey = 1
+
+/** Tells the files of one host from another's, which may lie at the same path. */
+function linkKey(link: HostLink): number {
+  let key = linkKeys.get(link)
+  if (key === undefined) linkKeys.set(link, (key = nextLinkKey++))
+  return key
+}
+
 type ReadResult =
   | (Omit<Extract<MediaReadResult, { kind: 'granted' }>, 'bytes'> & { bytes: ArrayBuffer })
   | Exclude<MediaReadResult, { kind: 'granted' }>
@@ -178,6 +191,8 @@ interface WebDownloadTransfer {
 
 /** A file a media URL of the page names: where it is on the host, and what it was when granted. */
 interface Known {
+  /** The connection to the host that has the file. */
+  link: HostLink
   kind?: 'media' | 'file'
   params: MediaReadParams
   fileParams?: FileReadParams
@@ -239,12 +254,12 @@ function knownOf(url: string): Known | null {
 
 /** A part of a file the page knows, read from the host; `signal` cancels it there. */
 async function readPart(
-  link: HostLink,
   known: Known,
   offset: number,
   length: number,
   signal?: AbortSignal,
 ): Promise<Part> {
+  const { link } = known
   if (signal?.aborted) return { kind: 'cancelled' }
   if (length === 0) {
     const { name, mimeType, size, mtimeMs, version, etag } = known
@@ -342,7 +357,7 @@ async function readPart(
  * Starts the media worker where the browser has service workers, and answers its parts. Media
  * waits for it at most a moment, then is read whole as where there is none.
  */
-export function startMediaWorker(link: HostLink, script: string): void {
+export function startMediaWorker(script: string): void {
   const container = window.isSecureContext ? navigator.serviceWorker : undefined
   if (!container) return
   container.addEventListener('message', (event: MessageEvent) => {
@@ -390,7 +405,7 @@ export function startMediaWorker(link: HostLink, script: string): void {
     const untrack = transfer?.trackRead(() => cancel.abort())
     const prevSize = known.size
     const reportsTransfer = ask.reportsTransfer === true
-    void readPart(link, known, offset, length, cancel.signal).then((part) => {
+    void readPart(known, offset, length, cancel.signal).then((part) => {
       untrack?.()
       if (part.kind === 'cancelled') {
         if (!cancelledByWorker) {
@@ -448,6 +463,7 @@ async function grant(link: HostLink, params: MediaReadParams): Promise<MediaOpen
   const version = optionalString(mediaMeta.version)
   const etag = optionalString(mediaMeta.etag)
   const token = remember({
+    link,
     params,
     name: media.name,
     mimeType: media.mimeType,
@@ -474,7 +490,7 @@ async function grant(link: HostLink, params: MediaReadParams): Promise<MediaOpen
   if (streamed) return { kind: 'granted', grant: shown }
   // Without a service worker, reuse a still-held Blob URL when the file's version is unchanged
   // so revalidation avoids re-downloading the whole file.
-  const blobKey = `${params.sessionId ?? ''}\0${params.grantSessionId ?? ''}\0${params.projectPath}\0${params.path}`
+  const blobKey = `${linkKey(link)}\0${params.sessionId ?? ''}\0${params.grantSessionId ?? ''}\0${params.projectPath}\0${params.path}`
   const cachedBlob = blobsByFile.get(blobKey)
   if (
     cachedBlob &&
@@ -583,13 +599,121 @@ export interface SaveProgress {
   close(): void
 }
 
+interface QueuedChunk {
+  offset: number
+  length: number
+  controller: AbortController
+  promise: Promise<Part>
+}
+
+/**
+ * Reads a file in ordered `PART_BYTES` chunks while pipelining up to `FILE_READ_PIPELINE`
+ * concurrent range requests so high-RTT links do not stall between chunks.
+ */
+async function readPipelinedFile(options: {
+  known: Known
+  initialSize: number
+  signal: AbortSignal
+  onChunk: (part: Extract<Part, { kind: 'granted' }>, offset: number, total: number) => void
+}): Promise<{ cancelled: boolean; offset: number; total: number }> {
+  const { known, signal, onChunk } = options
+  let offset = 0
+  let total = options.initialSize
+  let baseline: FileVersion | null = null
+  let scheduledOffset = 0
+  const queue: QueuedChunk[] = []
+
+  const abortQueued = (): void => {
+    for (const item of queue.splice(0)) {
+      item.controller.abort()
+      void item.promise.catch(() => {})
+    }
+  }
+  const onParentAbort = (): void => {
+    abortQueued()
+  }
+  signal.addEventListener('abort', onParentAbort, { once: true })
+
+  const enqueueOne = (chunkOffset: number, chunkLength: number): void => {
+    const controller = new AbortController()
+    if (signal.aborted) controller.abort()
+    const promise = readPart(known, chunkOffset, chunkLength, controller.signal)
+    promise.catch(() => {})
+    queue.push({ offset: chunkOffset, length: chunkLength, controller, promise })
+  }
+
+  const fill = (): void => {
+    while (!signal.aborted && queue.length < FILE_READ_PIPELINE && scheduledOffset < total) {
+      const length = Math.min(PART_BYTES, total - scheduledOffset)
+      enqueueOne(scheduledOffset, length)
+      scheduledOffset += length
+    }
+  }
+
+  try {
+    fill()
+    while (offset < total) {
+      if (signal.aborted) return { cancelled: true, offset, total }
+      if (queue.length === 0) {
+        scheduledOffset = offset
+        fill()
+      }
+      const next = queue.shift()
+      if (!next) break
+      const part = await next.promise
+      if (part.kind === 'cancelled' || signal.aborted) {
+        abortQueued()
+        return { cancelled: true, offset, total }
+      }
+      if (part.kind !== 'granted') {
+        abortQueued()
+        throw new Error(part.error ?? 'The file is no longer available on its host')
+      }
+      if (part.length === 0 || part.offset !== offset) {
+        abortQueued()
+        throw new Error(FILE_CHANGED_ERROR)
+      }
+      const currentVersion = fileVersionOf(part)
+      if (baseline === null) {
+        baseline = currentVersion
+        if (part.size !== total) {
+          total = part.size
+          abortQueued()
+          scheduledOffset = offset + part.length
+        }
+      } else if (hasFileChanged(baseline, currentVersion)) {
+        abortQueued()
+        throw new Error(FILE_CHANGED_ERROR)
+      }
+      if (offset + part.length > total) {
+        abortQueued()
+        throw new Error(FILE_CHANGED_ERROR)
+      }
+      if (part.length < next.length && offset + part.length < total) {
+        abortQueued()
+        scheduledOffset = offset + part.length
+      }
+      offset += part.length
+      onChunk(part, offset, total)
+      fill()
+    }
+    if (offset !== total) {
+      abortQueued()
+      throw new Error(FILE_CHANGED_ERROR)
+    }
+    return { cancelled: false, offset, total }
+  } finally {
+    signal.removeEventListener('abort', onParentAbort)
+    abortQueued()
+  }
+}
+
 /**
  * Saves a file one of the page's media URLs names: through the worker straight to the browser's
- * downloads, or read here part by part, with its progress, into a file to save. False once the
- * save is cancelled, which `progress` is given the means to do; null for any other URL.
+ * downloads, or read here in pipelined chunks, with its progress, into a file to save. False once
+ * the save is cancelled, which `progress` is given the means to do; null for any other URL.
  */
 export async function saveMedia(
-  link: HostLink,
   url: string,
   progress: (name: string, cancel: () => void) => Promise<SaveProgress>,
 ): Promise<boolean | null> {
@@ -609,37 +733,18 @@ export async function saveMedia(
   const shown = await progress(known.name, () => cancel.abort())
   const parts: Blob[] = []
   try {
-    let offset = 0
-    let size = known.size
-    let baseline: FileVersion | null = null
-    shown.update(0, size)
-    while (offset < size) {
-      const part = await readPart(link, known, offset, PART_BYTES, cancel.signal)
-      if (part.kind === 'cancelled') return false
-      if (part.kind !== 'granted') {
-        throw new Error(part.error ?? 'The file is no longer available on its host')
-      }
-      if (part.length === 0 || part.offset !== offset) {
-        throw new Error(FILE_CHANGED_ERROR)
-      }
-      const currentVersion = fileVersionOf(part)
-      if (baseline === null) {
-        baseline = currentVersion
-        size = part.size
-      } else if (hasFileChanged(baseline, currentVersion)) {
-        throw new Error(FILE_CHANGED_ERROR)
-      }
-      if (offset + part.length > size) {
-        throw new Error(FILE_CHANGED_ERROR)
-      }
-      // A blob of each part lets the browser keep what came out of the page's memory.
-      parts.push(new Blob([part.bytes]))
-      offset += part.length
-      shown.update(offset, size)
-    }
-    if (offset !== size) {
-      throw new Error(FILE_CHANGED_ERROR)
-    }
+    shown.update(0, known.size)
+    const outcome = await readPipelinedFile({
+      known,
+      initialSize: known.size,
+      signal: cancel.signal,
+      onChunk: (part, offset, total) => {
+        // A blob of each part lets the browser keep what came out of the page's memory.
+        parts.push(new Blob([part.bytes]))
+        shown.update(offset, total)
+      },
+    })
+    if (outcome.cancelled) return false
     const blob = new Blob(parts, { type: known.mimeType })
     parts.length = 0
     downloadFile(blob, known.name)
@@ -911,6 +1016,7 @@ export async function downloadRemoteFileWeb(
       },
     })
     token = remember({
+      link,
       kind: 'file',
       params: { projectPath: params.projectPath ?? '', path: params.path },
       fileParams,
@@ -946,6 +1052,7 @@ export async function downloadRemoteFileWeb(
   const cancel = new AbortController()
   activeWebTransfers.set(transferId, () => cancel.abort())
   const known: Known = {
+    link,
     kind: 'file',
     params: { projectPath: params.projectPath ?? '', path: params.path },
     fileParams,
@@ -971,13 +1078,16 @@ export async function downloadRemoteFileWeb(
   void (async () => {
     let offset = 0
     let total = size
-    let baseline: FileVersion | null = null
     const parts: Blob[] = []
     try {
-      while (offset < total) {
-        const part = await readPart(link, known, offset, PART_BYTES, cancel.signal)
-        if (part.kind === 'cancelled') {
-          parts.length = 0
+      const outcome = await readPipelinedFile({
+        known,
+        initialSize: size,
+        signal: cancel.signal,
+        onChunk: (part, nextOffset, nextTotal) => {
+          parts.push(new Blob([part.bytes]))
+          offset = nextOffset
+          total = nextTotal
           onEvent({
             id: transferId,
             hostId: params.hostId,
@@ -986,47 +1096,13 @@ export async function downloadRemoteFileWeb(
             name,
             bytesDone: offset,
             bytesTotal: total,
-            state: 'cancelled',
+            state: 'running',
             startedAt,
             updatedAt: Date.now(),
           })
-          return
-        }
-        if (part.kind !== 'granted') {
-          throw new Error(part.error ?? 'The file is no longer available on its host')
-        }
-        if (part.length === 0 || part.offset !== offset) {
-          throw new Error(FILE_CHANGED_ERROR)
-        }
-        const currentVersion = fileVersionOf(part)
-        if (baseline === null) {
-          baseline = currentVersion
-          total = part.size
-        } else if (hasFileChanged(baseline, currentVersion)) {
-          throw new Error(FILE_CHANGED_ERROR)
-        }
-        if (offset + part.length > total) {
-          throw new Error(FILE_CHANGED_ERROR)
-        }
-        parts.push(new Blob([part.bytes]))
-        offset += part.length
-        onEvent({
-          id: transferId,
-          hostId: params.hostId,
-          direction: 'download',
-          kind: 'file',
-          name,
-          bytesDone: offset,
-          bytesTotal: total,
-          state: 'running',
-          startedAt,
-          updatedAt: Date.now(),
-        })
-      }
-      if (offset !== total) {
-        throw new Error(FILE_CHANGED_ERROR)
-      }
-      if (cancel.signal.aborted) {
+        },
+      })
+      if (outcome.cancelled || cancel.signal.aborted) {
         parts.length = 0
         onEvent({
           id: transferId,

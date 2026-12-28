@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import type { ICellData, IWorkbookData } from '@univerjs/presets'
-import { compareWorkbooks, resolveCells, type Workbook } from '@shared/artifact-sheet'
+import {
+  compareWorkbooks,
+  parseWorkbook,
+  resolveCells,
+  SHEET_LIMITS,
+  workbookText,
+  type Workbook,
+} from '@shared/artifact-sheet'
 import { keptOfSheet, sheetId, univerData, workbookOf } from './univer-data'
 
 const FACE = 'Inter'
@@ -52,6 +59,30 @@ describe('a cell the grid keeps as rich text', () => {
   it('keeps the formula of a cell that has one', () => {
     const [cell] = resolveCells(...((b) => [b, b.sheets[0]!] as const)(saved({ f: '=A2', v: 3 })))
     expect(cell).toMatchObject({ formula: '=A2', value: 3 })
+  })
+})
+
+describe('text longer than a cell holds', () => {
+  const long = 'x'.repeat(SHEET_LIMITS.text - 1)
+
+  it('is never cut on its way to be saved, which is refused instead', () => {
+    const formula = `=${'A1+'.repeat(3_000)}A1`
+    for (const cell of [
+      { v: `${long}-END!` },
+      rich(`${long}\u{1f43e}!\r\n`),
+      { f: formula, v: 1 },
+    ]) {
+      const book = saved(cell)
+      const [kept] = resolveCells(book, book.sheets[0]!)
+      expect(kept!.formula ?? kept!.value).toBe(cell.f ?? cell.v ?? `${long}\u{1f43e}!`)
+      expect(parseWorkbook(workbookText(book))).not.toHaveProperty('book')
+    }
+  })
+
+  it('is cut at a whole character where a formula works it out', () => {
+    const book = saved({ f: '=REPT(A2,9)', v: `${long}\u{1f43e}` })
+    expect(values(book)).toEqual([long])
+    expect(parseWorkbook(workbookText(book))).toHaveProperty('book')
   })
 })
 
@@ -108,5 +139,34 @@ describe('what the grid does not show', () => {
     })
     expect(again.sheets[0]!.hiddenRows).toEqual(['5:8', '400', '900:1048576'])
     expect(again.sheets[0]!.cells).toMatchObject({ A1: 1.2, A2: { v: 1.5, text: '1.50' } })
+  })
+
+  it('keeps native Excel error flags until the cell is edited', () => {
+    const withErrors: Workbook = {
+      sheets: [
+        {
+          name: 'Data',
+          cells: {
+            A1: { v: '#N/A', error: true },
+            A2: '#N/A',
+            B1: { f: '=1/0', v: '#DIV/0!', error: true },
+          },
+        },
+      ],
+    }
+    const data = univerData(withErrors, FACE) as IWorkbookData
+    const keptMap = new Map(withErrors.sheets.map((sheet, i) => [sheetId(i), keptOfSheet(sheet)]))
+    const untouched = workbookOf(data, withErrors, FACE, keptMap)
+    expect(untouched.sheets[0]!.cells).toEqual(withErrors.sheets[0]!.cells)
+    expect(compareWorkbooks(withErrors, untouched)).toEqual([])
+
+    // Editing A1 to plain text drops the error marker while leaving B1 intact.
+    data.sheets['sheet-0']!.cellData![0]![0]!.v = 'fixed'
+    const edited = workbookOf(data, withErrors, FACE, keptMap)
+    expect(edited.sheets[0]!.cells).toEqual({
+      A1: 'fixed',
+      A2: '#N/A',
+      B1: { f: '=1/0', v: '#DIV/0!', error: true },
+    })
   })
 })

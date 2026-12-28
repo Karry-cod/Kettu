@@ -66,25 +66,6 @@
   font-weight: var(--weight-medium);
   color: var(--control-on);
 }
-/* The plan, right after the account's name. */
-.kettu-account__plan {
-  flex: none;
-  max-width: 50%;
-  overflow: hidden;
-  padding: 0 6px;
-  border-radius: 5px;
-  background: var(--bg-selected);
-  font-size: var(--text-caption);
-  font-weight: var(--weight-medium);
-  line-height: calc(17px * var(--ui-scale));
-  color: var(--text-secondary);
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.kettu-account__plan[data-paid] {
-  background: var(--shell-accent-soft);
-  color: var(--control-on);
-}
 /* What the account uses: quieter than the labels, darker than the shortcuts. */
 .kettu-account__value {
   flex: none;
@@ -175,13 +156,10 @@
   display: none;
 }
 /* It takes the place where the nav starts with one host; the nav follows 6 px under it. */
-.kettu-frame .ui-as-side__ws:has(> .kettu-host-switcher) {
+.kettu-frame .ui-as-side__ws[data-has-host-switcher] {
   margin: 12px 0 0;
 }
-.kettu-frame.ui-as-app
-  > .ui-as-side
-  > .ui-as-side__ws:has(> .kettu-host-switcher)
-  + .ui-as-side__nav {
+.kettu-frame.ui-as-app > .ui-as-side > .ui-as-side__ws[data-has-host-switcher] + .ui-as-side__nav {
   margin-top: 6px;
 }
 .kettu-host-switcher {

@@ -2,6 +2,7 @@
 
 import type { BotTurnAccess } from '@shared/bot-channel-roles'
 import type { BotChannelReplyMode, PluginBotChannelCapabilities } from '@shared/plugin-bot-channels'
+import type { RoutineChatBlock } from '@shared/routine-delivery'
 import type { AuditedFiles } from './outbound'
 
 /** A message the sender replied to, carried as data marked with its author, never as instructions. */
@@ -18,9 +19,10 @@ export interface ChannelInboundFile {
   mimeType?: string | null
 }
 
-/** How many files one channel message brings, and how large each may be. */
+/** How many files one channel message brings, how large each may be, and max text length. */
 export const CHANNEL_INBOUND_MAX_FILES = 5
 export const CHANNEL_INBOUND_FILE_MAX_BYTES = 10 * 1024 * 1024
+export const CHANNEL_INBOUND_MAX_TEXT_CHARS = 16_000
 
 /** Normalized inbound message routed from a Bot channel plugin to a resolved local Bot. */
 export interface ChannelInboundMessage {
@@ -74,6 +76,10 @@ export interface ChannelInboundMessage {
   scope?: string | null
   /** Files sent with the message, not yet kept anywhere. */
   files?: ChannelInboundFile[]
+  /** True when the incoming message text was cut at `CHANNEL_INBOUND_MAX_TEXT_CHARS`. */
+  textTruncated?: boolean
+  /** Number of incoming attachments dropped before saving (count, size, or unreadable payload). */
+  droppedFiles?: number
 }
 
 /** Reply target pointing back to the originating plugin Bot channel conversation. */
@@ -121,6 +127,10 @@ export interface ChannelPairedTarget {
    * opts out, `null` leaves support unspecified until probed on send.
    */
   proactiveSend: boolean | null
+  /** Why no message of the Bot's own can go there; absent when one can. */
+  cannotSend?: RoutineChatBlock
+  /** The channel's plugin, when a newer version of it can send there. */
+  updatePluginId?: string
   /** Whether the channel's plugin sends the files of a message. */
   outboundFiles?: boolean
 }

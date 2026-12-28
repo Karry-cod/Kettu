@@ -10,6 +10,7 @@ import { ARTIFACT_ID } from '@shared/artifacts'
 import type { AttachmentGrant } from '@shared/attachments'
 import { parseSessionBrowserTabs, type SessionBrowserTab } from '@shared/browser'
 import { isControlOutcome } from '@shared/control'
+import { isAgentId } from '@shared/thread'
 import type { HostToMain, MainToHost } from '@shared/host-control'
 import type { AgentToPluginHost } from '@shared/plugin-host'
 import { isProtocolBridgeFailureCode } from '@shared/protocol-bridge'
@@ -20,6 +21,7 @@ import { configureAgyWorker } from './acp/agy-worker-client'
 import type { ProtocolBridgeAnswer } from './bridge'
 import { createGitService } from './git'
 import { AgentHost } from './host'
+import type { HostOptions } from './host/options'
 import { nodeThreadWorker } from './threads/store'
 import { nodeUsageWorker } from './usage/store'
 
@@ -66,6 +68,16 @@ function protocolBridgeAnswerOf(message: { path: unknown; error: unknown }): Pro
   }
 }
 
+/** Stand-ins for the services external Bots are at (`tools/fake-external`), for development. */
+function fakeExternalOf(env: NodeJS.ProcessEnv): HostOptions['fakeExternal'] {
+  const { KETTU_FAKE_MUSED: mused, KETTU_FAKE_CODEX: codex, KETTU_FAKE_EXTERNAL: server } = env
+  return {
+    ...(mused ? { mused } : {}),
+    ...(codex ? { codex } : {}),
+    ...(server ? { server } : {}),
+  }
+}
+
 export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>): StartedAgentHost {
   const send = (message: HostToMain): void => control.send(message)
   let host: Promise<AgentHost> | null = null
@@ -86,6 +98,7 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
       sessionRouterPath: message.sessionRouterPath,
       clineHostPath: message.clineHostPath,
       mcpBridgePath: message.mcpBridgePath ?? null,
+      processControlPath: message.processControlPath ?? null,
       mcpCommandPath: message.mcpCommandPath ?? null,
       appImagePath: message.appImagePath ?? null,
       settings: message.settings,
@@ -101,12 +114,15 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
       ...(typeof message.liveActivityEnabled === 'boolean'
         ? { liveActivityEnabled: message.liveActivityEnabled }
         : {}),
+      holdTasks: message.holdTasks === true,
+      replacesSilent: message.replacesSilent === true,
       send,
       exit: () => setImmediate(() => process.exit(0)),
       onCreated: (created) => {
         createdHost = created
       },
       git: (deps) => createGitService(deps),
+      ...(message.isPackaged ? {} : { fakeExternal: fakeExternalOf(process.env) }),
       mirrorTraffic: !message.isPackaged && process.env.KETTU_ACP_LOG === '1',
       threadWorker: (data) =>
         nodeThreadWorker(new Worker(message.threadWorkerPath, { workerData: data })),
@@ -152,6 +168,9 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
     switch (message.type) {
       case 'host:init':
         init(message)
+        break
+      case 'host:alive':
+        send({ type: 'host:alive' })
         break
       case 'host:settings':
         withHost((h) => h.updateSettings(message.settings))
@@ -370,7 +389,12 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
         break
       case 'host:external-mcp-status-request':
         withHost(
-          (h) => void h.externalMcpStatusForHost(message.requestId, message.rotateToken === true),
+          (h) =>
+            void h.externalMcpStatusForHost(
+              message.requestId,
+              message.rotateToken === true,
+              message.retry === true,
+            ),
         )
         break
       case 'host:update-resume-request':
@@ -397,6 +421,26 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
               ok: false,
               error: 'Agent host is not ready',
             })
+          }
+        }
+        break
+      case 'host:prepare-agent-remove-request':
+        if (Number.isSafeInteger(message.requestId) && isAgentId(message.agentId)) {
+          const { requestId, agentId, release } = message
+          const dispatched = withHost((h) => {
+            void h.prepareAgentRemove(agentId, release === true).then(
+              () => send({ type: 'host:prepare-agent-remove', requestId, ok: true }),
+              (error: unknown) =>
+                send({
+                  type: 'host:prepare-agent-remove',
+                  requestId,
+                  ok: false,
+                  error: error instanceof Error ? error.message : String(error),
+                }),
+            )
+          })
+          if (!dispatched) {
+            send({ type: 'host:prepare-agent-remove', requestId, ok: true })
           }
         }
         break
@@ -465,8 +509,12 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
             message.format,
             Number.isSafeInteger(message.sheet) ? message.sheet : undefined,
             message.results,
+            message.diagrams,
           ),
         )
+        break
+      case 'host:artifact-embedded-diagrams-request':
+        withHost((h) => h.artifactEmbeddedDiagrams(message.requestId, message.id, message.version))
         break
       case 'browser-result':
         if (Number.isSafeInteger(message.callId)) {

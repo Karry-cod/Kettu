@@ -15,7 +15,11 @@ import {
   Shield01Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import type { DetectedSource, MigrationPlanPreview } from '@shared/migration-contract'
+import {
+  MIGRATION_MAX_WORKSPACE_FILES,
+  type DetectedSource,
+  type MigrationPlanPreview,
+} from '@shared/migration-contract'
 import { Dropdown, Icon } from '@renderer/components/affect/app-shell'
 import { Dialog, DialogClose, DialogDescription, DialogTitle } from '@renderer/components/ui/dialog'
 import { RingSpinner } from '@renderer/components/ui/spinner'
@@ -27,10 +31,11 @@ import { SettingsDialogContent } from '@renderer/features/settings/settings-dial
 import { SETTINGS_CORE_STYLES } from '@renderer/features/settings/settings-styles'
 import { storageBytes } from '@renderer/lib/format'
 import { glideRef } from '@renderer/lib/row-glide'
-import { errorMessage, hostAt } from '@renderer/lib/host'
+import { botKey, errorMessage, hostAt } from '@renderer/lib/host'
 import { hostOfPath, hostPath } from '@renderer/lib/host-paths'
 import { usePersistentStyles } from '@renderer/lib/persistent-styles'
 import { useBotsStore } from '@renderer/stores/bots'
+import { scopeOfHost } from '@renderer/stores/host-scope'
 import { useResolveHostLabel } from '@renderer/stores/hosts'
 import {
   closeImportBotDialog,
@@ -52,12 +57,24 @@ import {
   resolvePreviewBotAvatar,
   secretMemoryLabels,
   skippedItemsForBot,
+  skippedWorkspaceFileLabels,
   type BotAccessChoice,
   type ImportBotCandidate,
 } from './import-bot-model'
 import { useMigrationAvailability } from './use-migration-availability'
 
 const NO_DETECTED_SOURCES: DetectedSource[] = []
+const MAX_APPLY_WARNING_ITEMS = 8
+
+interface ImportWarningEntry {
+  label: string
+  detail: string
+}
+
+interface ImportPartialOutcome {
+  botName: string
+  entries: ImportWarningEntry[]
+}
 
 const attachRailGlide = glideRef({
   // The gap between two Bots keeps the fill; the headings and package cards hide it.
@@ -178,6 +195,7 @@ export function ImportBotDialog({
   const [accessByPath, setAccessByPath] = useState<Record<string, BotAccessChoice>>({})
   const [importing, setImporting] = useState(false)
   const [importError, setImportError] = useState<string | null>(null)
+  const [importOutcome, setImportOutcome] = useState<ImportPartialOutcome | null>(null)
   const activeScanRef = useRef<string | null>(null)
   const mountedRef = useRef(true)
 
@@ -296,6 +314,7 @@ export function ImportBotDialog({
     setSelectedKey(key)
     setAccessByPath({})
     setImportError(null)
+    setImportOutcome(null)
     setOfflineError(null)
   }, [])
 
@@ -305,9 +324,10 @@ export function ImportBotDialog({
       setPickingKind(kind)
       setOfflineError(null)
       setImportError(null)
+      setImportOutcome(null)
       try {
         const mode = kind === 'zip' ? 'file' : 'folder'
-        const targetPath = await window.kettu.dialogs.chooseMigrationPackage(mode)
+        const targetPath = await scopeOfHost(hostId).api.dialogs.chooseMigrationPackage(mode)
         if (!targetPath) return
         const preview = await hostAt(hostId, 'migration.inspectOffline', {
           scanId: newScanId(kind),
@@ -345,6 +365,18 @@ export function ImportBotDialog({
 
   const secretFiles = useMemo(() => secretMemoryLabels(activeSkipped), [activeSkipped])
 
+  const skippedWorkspaceFiles = useMemo(
+    () => skippedWorkspaceFileLabels(activeSkipped),
+    [activeSkipped],
+  )
+
+  const workspaceTotalCount = activeCandidate?.bot.workspaceFileCount ?? 0
+  const workspaceOverLimit = workspaceTotalCount > MIGRATION_MAX_WORKSPACE_FILES
+  const workspaceSkippedCount = Math.max(
+    skippedWorkspaceFiles.length,
+    Math.max(0, workspaceTotalCount - MIGRATION_MAX_WORKSPACE_FILES),
+  )
+
   const hasCredentialSkips = useMemo(
     () => activeSkipped.some((item) => item.category === 'credential'),
     [activeSkipped],
@@ -361,6 +393,7 @@ export function ImportBotDialog({
     if (!activeCandidate || !proposedIdentity || importing) return
     setImporting(true)
     setImportError(null)
+    setImportOutcome(null)
     try {
       const hostName = hostId === null ? undefined : resolveHostLabel(hostId)
       const grants = buildProjectGrantsFromChoices(projects, accessByPath, hostName)
@@ -391,7 +424,23 @@ export function ImportBotDialog({
       }
       await useBotsStore.getState().load(hostId)
       if (result.createdBotIds?.[0]) {
-        openBot(result.createdBotIds[0])
+        openBot(botKey(hostId, result.createdBotIds[0]))
+      }
+      const outcomeEntries: ImportWarningEntry[] = [
+        ...result.skippedItems.map((item) => ({
+          label: item.label || item.path || '',
+          detail: item.reason,
+        })),
+        ...result.warnings.map((warning) => ({
+          label: warning.label || warning.path || warning.code,
+          detail: warning.message,
+        })),
+      ]
+      if (outcomeEntries.length > 0) {
+        if (mountedRef.current) {
+          setImportOutcome({ botName: proposedIdentity.name, entries: outcomeEntries })
+        }
+        return
       }
       toast(t('bots:importDialog.importedToast', { name: proposedIdentity.name }))
       onClose()
@@ -604,7 +653,37 @@ export function ImportBotDialog({
               </Notice>
             )}
 
-            {!activeCandidate || !proposedIdentity ? (
+            {importOutcome ? (
+              <Notice
+                variant="warning"
+                title={t('bots:importDialog.importedWithWarningsTitle', {
+                  name: importOutcome.botName,
+                })}
+                more={
+                  <ul className="k-bi-outcome-list" data-testid="import-bot-warnings">
+                    {importOutcome.entries.slice(0, MAX_APPLY_WARNING_ITEMS).map((entry, idx) => (
+                      <li key={idx} className="k-bi-outcome-item">
+                        {entry.label && (
+                          <strong className="k-bi-outcome-item__label">{entry.label}</strong>
+                        )}
+                        <span className="k-bi-outcome-item__detail">{entry.detail}</span>
+                      </li>
+                    ))}
+                    {importOutcome.entries.length > MAX_APPLY_WARNING_ITEMS && (
+                      <li className="k-bi-outcome-item k-bi-outcome-item--more">
+                        {t('bots:importDialog.importedWithWarningsMore', {
+                          count: importOutcome.entries.length - MAX_APPLY_WARNING_ITEMS,
+                        })}
+                      </li>
+                    )}
+                  </ul>
+                }
+              >
+                {t('bots:importDialog.importedWithWarningsSummary', {
+                  count: importOutcome.entries.length,
+                })}
+              </Notice>
+            ) : !activeCandidate || !proposedIdentity ? (
               <div className="k-bi-empty">
                 <span className="k-bi-empty__icon" aria-hidden>
                   <Icon icon={InboxDownloadIcon} size={20} />
@@ -689,25 +768,39 @@ export function ImportBotDialog({
 
                     <div className="k-bi-kv-row">
                       <span className="k-bi-kv-row__key">
-                        {(activeCandidate.bot.workspaceFileCount ?? 0) > 0
+                        {workspaceTotalCount > 0
                           ? t('bots:importDialog.rowWorkspaceFiles')
                           : t('bots:importDialog.rowSkills')}
                       </span>
                       <span className="k-bi-kv-row__val">
-                        {(activeCandidate.bot.workspaceFileCount ?? 0) > 0
-                          ? (activeCandidate.bot.workspaceMarkdownCount ?? 0) ===
-                            activeCandidate.bot.workspaceFileCount
-                            ? t('bots:importDialog.workspaceMarkdownCount', {
-                                count: activeCandidate.bot.workspaceFileCount,
-                              })
-                            : t('bots:importDialog.workspaceFilesCount', {
-                                count: activeCandidate.bot.workspaceFileCount,
-                              })
-                          : activeCandidate.bot.skillRefs.length > 0
-                            ? t('bots:importDialog.skillHintsCount', {
-                                count: activeCandidate.bot.skillRefs.length,
-                              })
-                            : t('bots:importDialog.none')}
+                        {workspaceTotalCount > 0 ? (
+                          workspaceOverLimit ? (
+                            <span className="k-bi-pill-warn">
+                              {t('bots:importDialog.workspaceFilesCapped', {
+                                imported: Math.min(
+                                  workspaceTotalCount,
+                                  MIGRATION_MAX_WORKSPACE_FILES,
+                                ),
+                                total: workspaceTotalCount,
+                              })}
+                            </span>
+                          ) : (activeCandidate.bot.workspaceMarkdownCount ?? 0) ===
+                            workspaceTotalCount ? (
+                            t('bots:importDialog.workspaceMarkdownCount', {
+                              count: workspaceTotalCount,
+                            })
+                          ) : (
+                            t('bots:importDialog.workspaceFilesCount', {
+                              count: workspaceTotalCount,
+                            })
+                          )
+                        ) : activeCandidate.bot.skillRefs.length > 0 ? (
+                          t('bots:importDialog.skillHintsCount', {
+                            count: activeCandidate.bot.skillRefs.length,
+                          })
+                        ) : (
+                          t('bots:importDialog.none')
+                        )}
                       </span>
                     </div>
 
@@ -817,6 +910,40 @@ export function ImportBotDialog({
                   </div>
                 </section>
 
+                {workspaceSkippedCount > 0 && (
+                  <Notice variant="warning" title={t('bots:importDialog.workspaceOverflowTitle')}>
+                    {workspaceOverLimit
+                      ? skippedWorkspaceFiles.length > 3
+                        ? t('bots:importDialog.workspaceOverflowBodyMore', {
+                            max: MIGRATION_MAX_WORKSPACE_FILES,
+                            count: workspaceSkippedCount,
+                            files: skippedWorkspaceFiles.slice(0, 3).join(', '),
+                            more: workspaceSkippedCount - 3,
+                          })
+                        : skippedWorkspaceFiles.length > 0
+                          ? t('bots:importDialog.workspaceOverflowBody', {
+                              max: MIGRATION_MAX_WORKSPACE_FILES,
+                              count: workspaceSkippedCount,
+                              files: skippedWorkspaceFiles.join(', '),
+                            })
+                          : t('bots:importDialog.workspaceOverflowUnknown', {
+                              max: MIGRATION_MAX_WORKSPACE_FILES,
+                              total: workspaceTotalCount,
+                              count: workspaceSkippedCount,
+                            })
+                      : skippedWorkspaceFiles.length > 3
+                        ? t('bots:importDialog.workspaceSkippedBodyMore', {
+                            count: workspaceSkippedCount,
+                            files: skippedWorkspaceFiles.slice(0, 3).join(', '),
+                            more: workspaceSkippedCount - 3,
+                          })
+                        : t('bots:importDialog.workspaceSkippedBody', {
+                            count: workspaceSkippedCount,
+                            files: skippedWorkspaceFiles.join(', '),
+                          })}
+                  </Notice>
+                )}
+
                 {/* Group 3: Safety note */}
                 <div className="k-bi-safety" role="note">
                   <span className="k-bi-safety__icon" aria-hidden>
@@ -848,27 +975,37 @@ export function ImportBotDialog({
         {/* Footer */}
         <div className="k-bi-foot">
           <span className="k-bi-foot__summary">
-            {proposedIdentity && activeCandidate
-              ? activeCandidate.bot.routines.length > 0
-                ? t('bots:importDialog.footerSummaryWithRoutines', {
-                    name: proposedIdentity.name,
-                  })
-                : t('bots:importDialog.footerSummary', { name: proposedIdentity.name })
-              : t('bots:importDialog.footerIdle')}
+            {importOutcome
+              ? t('bots:importDialog.footerImportedWithWarnings', { name: importOutcome.botName })
+              : proposedIdentity && activeCandidate
+                ? activeCandidate.bot.routines.length > 0
+                  ? t('bots:importDialog.footerSummaryWithRoutines', {
+                      name: proposedIdentity.name,
+                    })
+                  : t('bots:importDialog.footerSummary', { name: proposedIdentity.name })
+                : t('bots:importDialog.footerIdle')}
           </span>
           <div className="k-bi-foot__actions">
-            <SetButton variant="secondary" disabled={importing} onClick={onClose}>
-              {t('common:actions.cancel')}
-            </SetButton>
-            <SetButton
-              variant="primary"
-              loading={importing}
-              disabled={!activeCandidate || !proposedIdentity || importing}
-              onClick={() => void handleConfirm()}
-              data-testid="import-bot-confirm"
-            >
-              {t('bots:importDialog.confirmButton')}
-            </SetButton>
+            {importOutcome ? (
+              <SetButton variant="primary" onClick={onClose} data-testid="import-bot-done">
+                {t('common:actions.done')}
+              </SetButton>
+            ) : (
+              <>
+                <SetButton variant="secondary" disabled={importing} onClick={onClose}>
+                  {t('common:actions.cancel')}
+                </SetButton>
+                <SetButton
+                  variant="primary"
+                  loading={importing}
+                  disabled={!activeCandidate || !proposedIdentity || importing}
+                  onClick={() => void handleConfirm()}
+                  data-testid="import-bot-confirm"
+                >
+                  {t('bots:importDialog.confirmButton')}
+                </SetButton>
+              </>
+            )}
           </div>
         </div>
       </SettingsDialogContent>

@@ -334,6 +334,13 @@ export const HARNESS_CAPABILITIES: Readonly<Record<HarnessId, HarnessCapabilityM
     sideChat: SUPPORTED,
   }),
   plugin: acpProfile(LIMITS_NOT_YET_SUPPORTED),
+  // The other service's assistant works in its own cloud, so nothing of a session here applies.
+  external: acpProfile(UNAVAILABLE, {
+    fork: UNAVAILABLE,
+    mcp: UNAVAILABLE,
+    additionalDirectories: UNAVAILABLE,
+    workflowsAndRoutines: UNAVAILABLE,
+  }),
   'fake-agent': acpProfile(SUPPORTED, {
     fork: SUPPORTED,
     contextBreakdown: SUPPORTED,
@@ -387,6 +394,8 @@ export const HARNESS_CAPABILITIES: Readonly<Record<HarnessId, HarnessCapabilityM
   'corust-agent': acpProfile(LIMITS_NOT_YET_SUPPORTED),
   deveco: acpProfile(LIMITS_NOT_YET_SUPPORTED),
   dimcode: acpProfile(LIMITS_NOT_YET_SUPPORTED),
+  doubao: acpProfile(LIMITS_NOT_YET_SUPPORTED),
+  'gitlab-duo': acpProfile(LIMITS_NOT_YET_SUPPORTED),
   glm: acpProfile(LIMITS_NOT_YET_SUPPORTED),
   hermes: acpProfile(LIMITS_NOT_YET_SUPPORTED),
   kimchi: acpProfile(LIMITS_NOT_YET_SUPPORTED),

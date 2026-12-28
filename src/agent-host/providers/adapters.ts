@@ -24,6 +24,7 @@ import {
   providerModelEffortLevels,
   resolveProviderRoute,
 } from '@shared/agent-providers'
+import { hasListedLevels } from '@shared/codex-modes'
 import { piClaudeTraits, piThinkingLevels } from '@shared/pi-levels'
 import type { Platform } from '@shared/platform'
 import {
@@ -37,6 +38,7 @@ import {
   type ProviderProtocol,
 } from '@shared/providers'
 import type { AgentId, HarnessId } from '@shared/thread'
+import { claudeProviderAutoCompactWindow } from '../claude/compact-window'
 import { hasCustomClaudeBaseUrl, mergeClaudeSettings } from '../claude/reports'
 import {
   CODEX_CLI_ORIGINATOR,
@@ -53,6 +55,7 @@ import { isObject, readSettings } from '../settings-file'
 import {
   formatAnthropicCustomHeaders,
   hostLabelOf,
+  isManagedProviderKey,
   managedProviderKey,
   matchPresetByEndpoint,
   matchExistingProvider,
@@ -65,6 +68,12 @@ import {
 } from './backup'
 import { buildAcpProviderLaunch, type ProviderUserContext } from './acp-launch'
 import type { ProviderDaemon } from './hermes-gateway'
+import {
+  codexWindow,
+  resolveBindingContextWindow,
+  type TerminalCodexWindow,
+} from './binding-window'
+import { importedClaudeWindow } from './model-facts'
 import { PRIVATE_DIR_TOKEN, type PrivateRunCheck, type PrivateRunMirror } from './private-run'
 import type { ClineApiProvider, ClineModelApi } from '../cline/protocol'
 import { zcodeApiType, type ZCodeProviderPayload } from '../zcode/provider-file'
@@ -203,8 +212,10 @@ export interface SessionProviderLaunchSpec {
     modelProvider: string
     model: string
     config: Record<string, unknown>
-    /** The model's context window, which `config` alone cannot give every model. */
+    /** The model's context window, for the connection to apply as far as Codex needs it. */
     window?: CodexWindow
+    /** `effortLevels` are the provider's list, which Codex's own modes join. */
+    listedLevels?: boolean
   }
   /** OpenCode 对应的 provider 键、目标模型引用与配置段（供 OPENCODE_CONFIG_CONTENT 注入）。 */
   opencodeProviderEntry?: {
@@ -246,8 +257,8 @@ export interface TerminalWriteParams extends TerminalConfigContext {
   token: string | null
   /** 写入前用于自动加密备份原文件的备份管理器。 */
   backups: SealedConfigBackups
-  /** Writes the catalog Codex needs for the model's window; null without one. */
-  codexCatalog?: (model: string, window: CodexWindow | null) => Promise<string | null>
+  /** Finds out what Codex needs for the model's window, and writes its catalog. */
+  codexWindow?: (model: string, window: CodexWindow | null) => Promise<TerminalCodexWindow>
 }
 
 export interface TerminalClearParams extends TerminalConfigContext {
@@ -317,35 +328,6 @@ export function terminalConfigPath(ctx: TerminalConfigContext): string | null {
     default:
       return null
   }
-}
-
-/** 解析生效的上下文窗口（绑定显式覆盖优先，其次取模型元数据）。 */
-export function resolveBindingContextWindow(
-  provider: ModelProvider,
-  binding: AgentProviderBinding,
-  modelId: string,
-): number | null {
-  if (typeof binding.contextWindow === 'number' && binding.contextWindow > 0) {
-    return binding.contextWindow
-  }
-  const found = provider.models.find((m) => m.id === modelId)
-  if (typeof found?.contextWindow === 'number' && found.contextWindow > 0) {
-    return found.contextWindow
-  }
-  return null
-}
-
-/** `resolveBindingContextWindow` for Codex, with whether anyone but public data says so. */
-export function codexWindow(
-  provider: ModelProvider,
-  binding: AgentProviderBinding,
-  modelId: string,
-): CodexWindow | null {
-  const tokens = resolveBindingContextWindow(provider, binding, modelId)
-  if (tokens === null) return null
-  const chosen = typeof binding.contextWindow === 'number' && binding.contextWindow > 0
-  const filled = provider.models.find((model) => model.id === modelId)?.contextFilled === true
-  return { tokens, guessed: !chosen && filled }
 }
 
 function piApiForProtocol(
@@ -837,6 +819,7 @@ export function buildSessionProviderLaunch(
                 ANTHROPIC_API_KEY: '',
               }
       const encodedHeaders = formatAnthropicCustomHeaders(customHeaders)
+      const autoCompactWindow = claudeProviderAutoCompactWindow(model, contextWindow)
       const claudeEnv: Record<string, string> = {
         ANTHROPIC_BASE_URL: baseUrl,
         ...authEnv,
@@ -849,11 +832,9 @@ export function buildSessionProviderLaunch(
         ANTHROPIC_DEFAULT_SONNET_MODEL: model,
         ANTHROPIC_DEFAULT_OPUS_MODEL: model,
         CLAUDE_CODE_SUBAGENT_MODEL: subagentModel,
-        ...(contextWindow
-          ? {
-              CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(contextWindow),
-              CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(contextWindow),
-            }
+        CLAUDE_CODE_MAX_CONTEXT_TOKENS: contextWindow ? String(contextWindow) : '',
+        ...(autoCompactWindow !== null
+          ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(autoCompactWindow) }
           : {}),
       }
       return {
@@ -888,7 +869,6 @@ export function buildSessionProviderLaunch(
         model,
         // 第三方模型服务商会话重置 service_tier，避免用户 ~/.codex/config.toml 中的 `fast` 泄漏并触发不支持告警。
         service_tier: 'default',
-        ...(contextWindow ? { model_context_window: contextWindow } : {}),
         model_providers: {
           [providerKey]: entry,
         },
@@ -900,6 +880,7 @@ export function buildSessionProviderLaunch(
           model,
           config,
           ...(window ? { window } : {}),
+          ...(hasListedLevels(modelMeta) ? { listedLevels: true } : {}),
         },
         effortLevels,
       }
@@ -1357,6 +1338,43 @@ export function buildOfficialClaudeIsolationEnv(
   return clear
 }
 
+function hasNonEmptyClaudeEnvVar(
+  settingsEnv: Record<string, unknown>,
+  shellEnv: Readonly<Env>,
+  key: string,
+  platform: Platform,
+): boolean {
+  const fromShell = getEnv(shellEnv, key, platform)
+  if (fromShell !== undefined && fromShell.trim() !== '') return true
+  if (platform !== 'win32') {
+    const value = settingsEnv[key]
+    return typeof value === 'string' && value.trim() !== ''
+  }
+  const upper = key.toUpperCase()
+  return Object.entries(settingsEnv).some(
+    ([name, value]) =>
+      name.toUpperCase() === upper && typeof value === 'string' && value.trim() !== '',
+  )
+}
+
+/**
+ * Clears a stale `CLAUDE_CODE_AUTO_COMPACT_WINDOW` left beside a non-official `ANTHROPIC_BASE_URL`
+ * in `~/.claude/settings.json` or the shell so another provider's cap cannot leak into a Kettu
+ * custom-provider session or block `/autocompact`. Leaves explicit user settings untouched when
+ * no foreign gateway base URL is present.
+ */
+export function buildForeignClaudeCompactWindowClear(
+  userSettings: Record<string, unknown>,
+  shellEnv: Readonly<Env>,
+  platform: Platform,
+): Record<string, string> {
+  if (!hasCustomClaudeBaseUrl(shellEnv, userSettings, platform)) return {}
+  const settingsEnv = isObject(userSettings.env) ? userSettings.env : {}
+  return hasNonEmptyClaudeEnvVar(settingsEnv, shellEnv, 'CLAUDE_CODE_AUTO_COMPACT_WINDOW', platform)
+    ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '' }
+    : {}
+}
+
 /** 将 Kettu 托管的 OpenCode provider 条目无损合并进 `OPENCODE_CONFIG_CONTENT`（保留 skills 等其它键）。 */
 export function mergeOpenCodeConfigContent(
   existingContent: string | undefined,
@@ -1439,7 +1457,7 @@ export async function writeTerminalProviderConfig(
   const providerKey = managedProviderKey(params.provider.id)
   const customHeaders = sanitizeCustomHeaders(params.provider.headers)
   const window = codexWindow(params.provider, params.binding, model)
-  const catalog = (await params.codexCatalog?.(model, window)) ?? null
+  const codex = await params.codexWindow?.(model, window)
 
   const { backupId, written } = await params.backups.writeFile({
     agentId: params.agentId,
@@ -1453,6 +1471,7 @@ export async function writeTerminalProviderConfig(
           const encodedHeaders = formatAnthropicCustomHeaders(customHeaders)
           const useApiKey = params.provider.authKind === 'x-api-key' && token !== null
           const useAuthToken = params.provider.authKind === 'bearer' && token !== null
+          const autoCompactWindow = claudeProviderAutoCompactWindow(model, contextWindow)
           const changes: { path: string[]; value: unknown }[] = [
             { path: ['env', 'ANTHROPIC_BASE_URL'], value: baseUrl },
             { path: ['env', 'ANTHROPIC_API_KEY'], value: useApiKey ? token : undefined },
@@ -1467,7 +1486,7 @@ export async function writeTerminalProviderConfig(
             },
             {
               path: ['env', 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'],
-              value: contextWindow ? String(contextWindow) : undefined,
+              value: autoCompactWindow !== null ? String(autoCompactWindow) : undefined,
             },
           ]
           return applyJsoncChanges(text, changes)
@@ -1503,8 +1522,12 @@ export async function writeTerminalProviderConfig(
           nextObj.model_providers = providers
           nextObj.model_provider = providerKey
           nextObj.model = model
-          if (contextWindow) nextObj.model_context_window = contextWindow
-          setCatalog(nextObj, catalog)
+          if (contextWindow && !codex?.keepsOwn) nextObj.model_context_window = contextWindow
+          // One beside a provider of Kettu's is what an earlier version wrote, not the user's.
+          else if (codex?.keepsOwn && isManagedProviderKey(parsed.model_provider)) {
+            delete nextObj.model_context_window
+          }
+          setCatalog(nextObj, codex?.catalog ?? null)
           const next = text.trim() === '' ? stringifyToml(nextObj) : patchToml(text, nextObj)
           return next.endsWith('\n') ? next : `${next}\n`
         }
@@ -1907,9 +1930,7 @@ export async function scanDiscoveredProvidersWithSecrets(
           nonEmpty(settings.env.ANTHROPIC_SMALL_FAST_MODEL) ??
           nonEmpty(settings.env.ANTHROPIC_DEFAULT_HAIKU_MODEL)
         const subagentModel = nonEmpty(settings.env.CLAUDE_CODE_SUBAGENT_MODEL)
-        const contextWindow =
-          positiveInt(settings.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS) ??
-          positiveInt(settings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW)
+        const contextWindow = importedClaudeWindow(settings.env, model)
         results.push({
           discovered: {
             id: `claude:${name}`,

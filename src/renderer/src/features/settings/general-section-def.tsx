@@ -8,7 +8,7 @@ import { CloudSwitchRow, MarketplaceCatalogRow, OtherConnections } from './cloud
 import { GroupNote } from './rows'
 import { useLoginItemStatus } from './use-login-item'
 import { sendKeyDescription } from './send-key-text'
-import type { RowDef, SectionDef } from './model'
+import { systemHas, type RowDef, type SectionDef } from './model'
 import {
   AutoCollapseAfterTurn,
   AutoExpandDepthChoice,
@@ -29,15 +29,16 @@ export function useGeneralSection(): SectionDef {
   const { t } = useTranslation('settings')
   const input = group('input', t('general.groups.input'))
   const sendKey = useSettingsStore((s) => s.settings.general.sendKey)
+  const runningSend = useSettingsStore((s) => s.settings.general.runningSend)
   // Devices reach the computer only while Kettu runs, so remote access keeps it running.
   const remoteOn = useSettingsStore((s) => s.settings.remote.enabled)
   const sessions = group('sessions', t('general.groups.sessions'), {
-    note: isMac ? (
+    note: systemHas('general.background') ? (
       remoteOn && <GroupNote>{t('general.background.lockedByRemote')}</GroupNote>
     ) : (
       <CloseWindowNote />
     ),
-    noteFor: isMac ? 'background' : 'close-window',
+    noteFor: systemHas('general.background') ? 'background' : 'close-window',
   })
   const thread = group('thread', t('general.groups.thread'))
   const autoExpandTools = useSettingsStore((s) => s.settings.thread.autoExpandTools)
@@ -116,6 +117,13 @@ export function useGeneralSection(): SectionDef {
       {
         id: 'running-send',
         setting: 'general.running-send',
+        description: t(
+          runningSend === 'quickReply'
+            ? 'general.runningSend.descriptionQuickReply'
+            : runningSend === 'steer'
+              ? 'general.runningSend.descriptionSteer'
+              : 'general.runningSend.descriptionQueue',
+        ),
         group: input,
         render: () => <RunningSend />,
       },
@@ -152,25 +160,24 @@ export function useGeneralSection(): SectionDef {
           <GeneralSwitch field="confirmQuitWhileRunning" label={t('general.confirmQuit.name')} />
         ),
       },
-      isMac
-        ? {
-            id: 'background',
-            setting: 'general.background',
-            group: sessions,
-            render: () => (
-              <GeneralSwitch
-                field="background"
-                label={t('general.background.name')}
-                disabled={remoteOn}
-              />
-            ),
-          }
-        : {
-            id: 'close-window',
-            setting: 'general.close-window',
-            group: sessions,
-            render: () => <CloseWindowChoice />,
-          },
+      {
+        id: 'background',
+        setting: 'general.background',
+        group: sessions,
+        render: () => (
+          <GeneralSwitch
+            field="background"
+            label={t('general.background.name')}
+            disabled={remoteOn}
+          />
+        ),
+      },
+      {
+        id: 'close-window',
+        setting: 'general.close-window',
+        group: sessions,
+        render: () => <CloseWindowChoice />,
+      },
       {
         id: 'outline-summaries',
         setting: 'general.outline-summaries',

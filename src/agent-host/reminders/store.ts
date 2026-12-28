@@ -116,6 +116,11 @@ export class SessionReminders {
     return [...this.items.values()].filter((item) => this.shown(item)).map((item) => ({ ...item }))
   }
 
+  /** Whether `sessionId` currently has an open (pending or due) reminder. */
+  hasOpenFor(sessionId: string): boolean {
+    return this.openOf(sessionId) !== null
+  }
+
   /** Sets the session's one reminder, or changes the one it has. */
   set(params: SetReminderParams): SessionReminder {
     const { sessionId } = params
@@ -127,6 +132,7 @@ export class SessionReminders {
     const open = this.openOf(sessionId)
     if (params.id !== undefined && open?.id !== params.id) throw handled()
     const { expected } = params
+    if (!open && expected !== undefined && expected !== null) throw handled()
     if (open && expected !== undefined && !(expected && isExpectedReminder(open, expected))) {
       throw changed(open)
     }
@@ -224,10 +230,11 @@ export class SessionReminders {
    * A session changed: archived, it hides its reminder, and hides those of the sessions below
    * it; back again, each shows, and tells of itself when its time passed meanwhile.
    */
-  sessionsChanged(): void {
+  sessionsChanged(changedIds?: ReadonlySet<string>, checkDescendants = false): void {
     if (this.items.size === 0) return
     let back = false
     for (const item of this.items.values()) {
+      if (changedIds && !checkDescendants && !changedIds.has(item.sessionId)) continue
       const hide = this.deps.sessions.archived(item.sessionId)
       if (hide === this.hidden.has(item.id)) continue
       if (hide) {

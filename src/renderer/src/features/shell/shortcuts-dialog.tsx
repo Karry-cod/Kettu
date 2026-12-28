@@ -1,7 +1,12 @@
 import { useMemo, useState } from 'react'
 import { Search01Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import { isCustomizableShortcutId, isCustomizedShortcut } from '@shared/shortcuts'
+import {
+  DEFAULT_STOP_SESSION_SHORTCUT,
+  isCustomizableShortcutId,
+  isCustomizedShortcut,
+  sanitizeStopSessionShortcut,
+} from '@shared/shortcuts'
 import { Button } from '@renderer/components/ui/button'
 import {
   Dialog,
@@ -15,7 +20,13 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui
 import { isMac, isWeb, platform } from '@renderer/lib/platform'
 import { useSettingsStore } from '@renderer/stores/settings'
 import { openSettings, showShortcuts, useViewStore } from '@renderer/stores/view'
-import { keyCaps, shortcutList, type Shortcut, type ShortcutGroupName } from './shortcuts'
+import {
+  keyCaps,
+  shortcutList,
+  shortcutMatches,
+  type Shortcut,
+  type ShortcutGroupName,
+} from './shortcuts'
 import { Glyph } from './glyph'
 
 /** The shortcut table over the screen, from the account menu or Mod+/ anywhere. */
@@ -29,16 +40,21 @@ export function ShortcutsDialog() {
   const captureArea = useSettingsStore((s) =>
     isMac ? (s.settings.shortcuts?.captureArea ?? '') : '',
   )
+  const stopSession = useSettingsStore((s) =>
+    sanitizeStopSessionShortcut(s.settings.shortcuts?.stopSession),
+  )
   const [query, setQuery] = useState('')
   const rows = useMemo(() => {
-    const needle = query.trim().toLowerCase()
-    return shortcutList(sendKey, runningSend, !isWeb, overrides, toggleWindow, captureArea).filter(
-      (row) =>
-        needle === '' ||
-        t(`shortcuts.${row.action}`).toLowerCase().includes(needle) ||
-        keyCaps(row.keys).join(' ').toLowerCase().includes(needle),
-    )
-  }, [captureArea, overrides, query, runningSend, sendKey, t, toggleWindow])
+    return shortcutList(
+      sendKey,
+      runningSend,
+      !isWeb,
+      overrides,
+      toggleWindow,
+      captureArea,
+      stopSession,
+    ).filter((row) => shortcutMatches(query, row.keys, t(`shortcuts.${row.action}`)))
+  }, [captureArea, overrides, query, runningSend, sendKey, stopSession, t, toggleWindow])
 
   return (
     <Dialog
@@ -80,6 +96,7 @@ export function ShortcutsDialog() {
               <div className="flex flex-col gap-5">
                 <ShortcutGroup group="sessions" rows={rows} />
                 <ShortcutGroup group="composer" rows={rows} />
+                <ShortcutGroup group="git" rows={rows} />
               </div>
             </div>
           )}
@@ -105,6 +122,9 @@ export function ShortcutsDialog() {
 function ShortcutGroup({ group, rows }: { group: ShortcutGroupName; rows: Shortcut[] }) {
   const { t } = useTranslation(['shell', 'settings'])
   const overrides = useSettingsStore((s) => s.settings.shortcuts?.overrides)
+  const stopSession = useSettingsStore((s) =>
+    sanitizeStopSessionShortcut(s.settings.shortcuts?.stopSession),
+  )
   const mine = rows.filter((row) => row.group === group)
   if (mine.length === 0) return null
   return (
@@ -117,11 +137,17 @@ function ShortcutGroup({ group, rows }: { group: ShortcutGroupName; rows: Shortc
           const editable =
             isCustomizableShortcutId(row.action) ||
             row.action === 'toggleWindow' ||
-            row.action === 'captureArea'
+            row.action === 'captureArea' ||
+            row.action === 'cancelTurn'
           const customized =
-            isCustomizableShortcutId(row.action) &&
-            isCustomizedShortcut(row.action, overrides, platform)
+            (isCustomizableShortcutId(row.action) &&
+              isCustomizedShortcut(row.action, overrides, platform)) ||
+            (row.action === 'cancelTurn' && stopSession !== DEFAULT_STOP_SESSION_SHORTCUT)
           const caps = keyCaps(row.keys)
+          const fixedTooltip =
+            row.action === 'newBrowserTab'
+              ? t('settings:shortcuts.browserPaneOnlyHint')
+              : t('settings:shortcuts.fixedHint')
           return (
             <div
               key={`${row.group}:${row.action}`}
@@ -148,11 +174,11 @@ function ShortcutGroup({ group, rows }: { group: ShortcutGroupName; rows: Shortc
                     <TooltipTrigger
                       render={
                         <span className="font-mono text-small text-tertiary">
-                          {caps.join(isMac ? '' : '+')}
+                          {row.keys === 'Esc Esc' ? 'Esc Esc' : caps.join(isMac ? '' : '+')}
                         </span>
                       }
                     />
-                    <TooltipContent>{t('settings:shortcuts.fixedHint')}</TooltipContent>
+                    <TooltipContent>{fixedTooltip}</TooltipContent>
                   </Tooltip>
                 )}
               </dd>

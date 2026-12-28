@@ -13,6 +13,8 @@ type Box = {
   width: number
   height: number
   clip: string | null
+  /** CSS max-width cap keeping a rounded row width inside its list or negative-margin bleed box. */
+  maxWidth: string | undefined
   glides: boolean
 }
 
@@ -116,6 +118,19 @@ export function GlideHighlight({ className, rest }: { className?: string; rest?:
       const clip = cut
         ? `inset(${inset(edges.top - y)} ${inset(x + width - edges.right)} ${inset(y + height - edges.bottom)} ${inset(edges.left - x)})`
         : null
+      // Both widths are rounded, each its own way. Rows with negative `x` (such as `.rc-row`
+      // with symmetric negative `margin-inline`) bleed `-x` past each edge of `list`, so cap their
+      // highlight at the list's subpixel width plus that bleed unless the row truly overflows.
+      const maxWidth =
+        x >= 0
+          ? x + width <= list.clientWidth + 1
+            ? `calc(100% - ${x}px)`
+            : undefined
+          : x + width <= list.clientWidth + 1
+            ? `calc(100% + ${-x}px)`
+            : x + width <= list.clientWidth - x + 1
+              ? `calc(100% + ${-2 * x}px)`
+              : undefined
       const shouldGlide = glides && !sameRow
       setBox((last) =>
         last &&
@@ -123,9 +138,10 @@ export function GlideHighlight({ className, rest }: { className?: string; rest?:
         last.y === y &&
         last.width === width &&
         last.height === height &&
-        last.clip === clip
+        last.clip === clip &&
+        last.maxWidth === maxWidth
           ? last
-          : { x, y, width, height, clip, glides: shouldGlide && last !== null },
+          : { x, y, width, height, clip, maxWidth, glides: shouldGlide && last !== null },
       )
     }
     const place = () => measure(true)
@@ -175,7 +191,17 @@ export function GlideHighlight({ className, rest }: { className?: string; rest?:
         box ? { x: box.x, y: box.y, opacity: 1, clipPath: box.clip ?? 'none' } : { opacity: 0 }
       }
       transition={box?.glides ? glide : { duration: box ? 0 : 0.1 }}
-      style={box ? { width: box.width, height: box.height } : undefined}
+      // A rounded width can pass the list's edge by a part of a pixel when the display is scaled, and
+      // that much is enough for a horizontal scrollbar.
+      style={
+        box
+          ? {
+              width: box.width,
+              height: box.height,
+              maxWidth: box.maxWidth,
+            }
+          : undefined
+      }
       className={cn('pointer-events-none absolute top-0 left-0 rounded-lg bg-selected', className)}
     />
   )

@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync } from 
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { botChats, type BotChat, type BotRequest } from '@shared/bots'
+import type { BotToolItem } from '@shared/bot-tools'
 import { tempFolder } from '../testing/temp'
 import { localBotRecords } from './bot-records'
 import type { BotRecordStore } from './records/calls'
@@ -171,6 +172,39 @@ describe('chats of a Bot saved before the database', () => {
   })
 })
 
+describe('an external Bot', () => {
+  const save = (dir: string, agentId: string, external?: object): void => {
+    writeOlderBot(dir, [chat(1), { ...chat(2), external: { id: 'talk-1' } } as BotChat])
+    const saved = JSON.parse(readFileSync(botFile(dir), 'utf8')) as object
+    writeFileSync(botFile(dir), JSON.stringify({ ...saved, agentId, external }))
+  }
+
+  it('keeps its account and which conversation each chat is', async () => {
+    const dir = await tempFolder('kettu-bot-storage-')
+    save(dir, 'external~muse-0123456789ab', { provider: 'muse', receiveOff: true })
+    const store = openStorage(dir)
+    const [stored] = await store.loadAllBots()
+    expect(stored!.bot.external).toEqual({ provider: 'muse', receiveOff: true })
+    const job = { id: 'ho-1', title: 'Hotel', sessionId: 's', at: 1 }
+    const chats = stored!.bot.chats!.map((one) =>
+      one.external ? { ...one, external: { ...one.external, job } } : one,
+    )
+    await store.saveBotConfig({ ...stored!.bot, chats })
+    const [again] = await openStorage(dir).loadAllBots()
+    expect(again!.bot.chats!.flatMap((one) => one.external ?? [])).toEqual([{ id: 'talk-1', job }])
+  })
+
+  it('is not read without its account, nor another Bot with one', async () => {
+    const dir = await tempFolder('kettu-bot-storage-')
+    save(dir, 'external~muse-0123456789ab')
+    expect(await openStorage(dir).loadAllBots()).toEqual([])
+    const other = await tempFolder('kettu-bot-storage-')
+    save(other, 'claude-code', { provider: 'muse' })
+    const [stored] = await openStorage(other).loadAllBots()
+    expect(stored!.bot.external).toBeUndefined()
+  })
+})
+
 describe('requests saved before the database', () => {
   it('move over and their file goes', async () => {
     const dir = await tempFolder('kettu-bot-storage-')
@@ -238,6 +272,33 @@ describe('requests saved before the database', () => {
     const page = await again.requests.requestPage(BOT, null, 100)
     expect(page!.requests.every((item) => item.prompt === prompt)).toBe(true)
     expect((await again.records.allRequests(BOT))!).toHaveLength(700)
+  })
+})
+
+describe("a Bot's own skills and servers", () => {
+  const pdf: BotToolItem = { kind: 'skill', id: 'a/b:pdf', name: 'pdf', source: 'catalog' }
+  const patch = (dir: string, over: object): void => {
+    const saved = JSON.parse(readFileSync(botFile(dir), 'utf8')) as object
+    writeFileSync(botFile(dir), JSON.stringify({ ...saved, ...over }))
+  }
+  const read = async (dir: string) => (await openStorage(dir).loadAllBots())[0]!.bot
+
+  it('are none for a Bot saved before them, whose older lists stay unread', async () => {
+    const dir = await tempFolder('kettu-bot-storage-')
+    writeOlderBot(dir, [])
+    patch(dir, { skills: ['pdf'], mcp: { mode: 'only', servers: ['exa'] } })
+    const bot = await read(dir)
+    expect(bot.id).toBe(BOT)
+    expect([bot.ownTools, bot.installedTools]).toEqual([undefined, undefined])
+  })
+
+  it('are kept, without the entries that do not read or what an entry may not hold', async () => {
+    const dir = await tempFolder('kettu-bot-storage-')
+    writeOlderBot(dir, [])
+    const later = { kind: 'later', id: 'x', name: 'x', source: 'catalog' }
+    patch(dir, { ownTools: [{ ...pdf, token: 'secret' }, later], installedTools: false })
+    const bot = await read(dir)
+    expect([bot.ownTools, bot.installedTools]).toEqual([[pdf], false])
   })
 })
 
@@ -341,5 +402,72 @@ describe('Bot files that do not read whole', () => {
     expect(readFileSync(requestsFile(dir), 'utf8')).not.toContain('broken')
     expect(copiesOf(dir, requestsFile(dir))).toEqual([before])
     expect(store.unreadable[0].notices()).toMatchObject([{ kind: 'botRequests', entries: 1 }])
+  })
+})
+
+describe('BotStorage.saveAvatar MIME sniffing', () => {
+  const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00])
+  const JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46])
+  const WEBP_BYTES = Buffer.from([
+    0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+  ])
+
+  it('stores bytes under their sniffed image extension when declared MIME mismatches', async () => {
+    const dir = await tempFolder('kettu-bot-avatar-sniff-')
+    const store = openStorage(dir)
+
+    // Safari fallback: PNG bytes declared as image/webp must be stored as .png.
+    const pngFile = await store.saveAvatar(BOT, 'image/webp', PNG_BYTES.toString('base64'))
+    expect(pngFile).toMatch(/^avatar\.[0-9a-f]{12}\.png$/)
+    expect(await store.readAvatarDataUrl(BOT, pngFile)).toBe(
+      `data:image/png;base64,${PNG_BYTES.toString('base64')}`,
+    )
+
+    // JPEG bytes declared as image/webp must be stored as .jpg.
+    const jpegFile = await store.saveAvatar(BOT, 'image/webp', JPEG_BYTES.toString('base64'))
+    expect(jpegFile).toMatch(/^avatar\.[0-9a-f]{12}\.jpg$/)
+    expect(await store.readAvatarDataUrl(BOT, jpegFile)).toBe(
+      `data:image/jpeg;base64,${JPEG_BYTES.toString('base64')}`,
+    )
+
+    // Matching WebP bytes stay .webp.
+    const webpFile = await store.saveAvatar(BOT, 'image/webp', WEBP_BYTES.toString('base64'))
+    expect(webpFile).toMatch(/^avatar\.[0-9a-f]{12}\.webp$/)
+    expect(await store.readAvatarDataUrl(BOT, webpFile)).toBe(
+      `data:image/webp;base64,${WEBP_BYTES.toString('base64')}`,
+    )
+  })
+
+  it('rejects bytes whose header is not an allowed avatar image format', async () => {
+    const dir = await tempFolder('kettu-bot-avatar-reject-')
+    const store = openStorage(dir)
+    const badPayloads = [
+      Buffer.from('GIF89a\x01\x00\x01\x00', 'latin1'),
+      Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>', 'utf8'),
+      Buffer.from('plain text payload', 'utf8'),
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0b]),
+      Buffer.from([0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45]),
+    ]
+
+    for (const payload of badPayloads) {
+      await expect(store.saveAvatar(BOT, 'image/png', payload.toString('base64'))).rejects.toThrow(
+        /Unsupported avatar image format/,
+      )
+    }
+  })
+
+  it('leaves previously stored legacy misnamed files untouched on disk', async () => {
+    const dir = await tempFolder('kettu-bot-avatar-legacy-')
+    const store = openStorage(dir)
+    const botDir = store.botDir(BOT)
+    mkdirSync(botDir, { recursive: true })
+    const legacyFile = 'avatar.deadbeef1234.webp'
+    writeFileSync(path.join(botDir, legacyFile), PNG_BYTES)
+
+    // Reading an older file keeps working without mutating it on disk.
+    expect(await store.readAvatarDataUrl(BOT, legacyFile)).toBe(
+      `data:image/webp;base64,${PNG_BYTES.toString('base64')}`,
+    )
+    expect(readFileSync(path.join(botDir, legacyFile))).toEqual(PNG_BYTES)
   })
 })

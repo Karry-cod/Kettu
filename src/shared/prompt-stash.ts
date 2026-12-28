@@ -18,6 +18,12 @@ import {
   type BrowserElementAnnotation,
 } from './browser'
 import {
+  findHostMentionTokens,
+  isHostMentionRef,
+  referencedHostMentions,
+  type HostMentionRef,
+} from './host-mentions'
+import {
   findModelMentionTokens,
   formatModelMentionLabel,
   isModelMentionRef,
@@ -100,6 +106,20 @@ export interface DraftQuote {
   end?: number
   /** 1-based conversation turn number of the source reply, when known. */
   turnNumber?: number
+  /** The session `entryId` is in, when it is not the one the draft is for. */
+  sessionId?: string
+  /** Set on what was brought over from a side chat. */
+  side?: SideQuote
+}
+
+/** What a quote brought over from a side chat is. */
+export interface SideQuote {
+  /** The side chat, and the name it had. */
+  sessionId: string
+  name: string
+  what: 'passage' | 'answer' | 'summary' | 'whole'
+  /** The summary of a whole one, or the whole of a summary: what the chip can be switched to. */
+  other?: string
 }
 
 /** File location metadata when a composer comment comes from the Files pane's inline review. */
@@ -140,6 +160,7 @@ export interface StashedPrompt {
   quotes: DraftQuote[]
   sessionMentions: SessionMentionRef[]
   modelMentions?: ModelMentionRef[]
+  hostMentions?: HostMentionRef[]
   artifacts: AttachedArtifact[]
   browserAnnotations: BrowserElementAnnotation[]
   comments?: DraftComment[]
@@ -156,6 +177,7 @@ export interface StashedPromptInput {
   quotes: readonly DraftQuote[]
   sessionMentions?: readonly SessionMentionRef[]
   modelMentions?: readonly ModelMentionRef[]
+  hostMentions?: readonly HostMentionRef[]
   artifacts: readonly AttachedArtifact[]
   browserAnnotations: readonly BrowserElementAnnotation[]
   comments?: readonly DraftComment[]
@@ -215,6 +237,48 @@ export function isPluginMentionRef(value: unknown): value is PluginMentionRef {
   )
 }
 
+const SIDE_QUOTES: ReadonlySet<unknown> = new Set(['passage', 'answer', 'summary', 'whole'])
+
+function isSideQuote(value: unknown): value is SideQuote {
+  return (
+    isRecord(value) &&
+    typeof value.sessionId === 'string' &&
+    typeof value.name === 'string' &&
+    SIDE_QUOTES.has(value.what) &&
+    (value.other === undefined || typeof value.other === 'string')
+  )
+}
+
+/** What a quote knows of where it comes from, without its id and its text. */
+export function quoteSource(
+  quote: Omit<DraftQuote, 'id' | 'text'>,
+): Omit<DraftQuote, 'id' | 'text'> {
+  const { entryId, start, end, turnNumber, sessionId, side } = quote
+  return {
+    ...(entryId !== undefined ? { entryId } : {}),
+    ...(start !== undefined ? { start } : {}),
+    ...(end !== undefined ? { end } : {}),
+    ...(turnNumber !== undefined ? { turnNumber } : {}),
+    ...(sessionId !== undefined ? { sessionId } : {}),
+    ...(side !== undefined ? { side: { ...side } } : {}),
+  }
+}
+
+/** Whether two quotes hold the same text of the same place. */
+export function sameQuote(a: DraftQuote, b: DraftQuote): boolean {
+  return (
+    a.text === b.text &&
+    a.entryId === b.entryId &&
+    a.start === b.start &&
+    a.end === b.end &&
+    a.turnNumber === b.turnNumber &&
+    a.sessionId === b.sessionId &&
+    a.side?.sessionId === b.side?.sessionId &&
+    a.side?.name === b.side?.name &&
+    a.side?.what === b.side?.what
+  )
+}
+
 export function isDraftQuote(value: unknown): value is DraftQuote {
   return (
     isRecord(value) &&
@@ -229,7 +293,9 @@ export function isDraftQuote(value: unknown): value is DraftQuote {
     (value.turnNumber === undefined ||
       (typeof value.turnNumber === 'number' &&
         Number.isInteger(value.turnNumber) &&
-        value.turnNumber >= 1))
+        value.turnNumber >= 1)) &&
+    (value.sessionId === undefined || typeof value.sessionId === 'string') &&
+    (value.side === undefined || isSideQuote(value.side))
   )
 }
 
@@ -449,6 +515,7 @@ export function normalizeStashedPromptInput(
   const quotes = referencedDraftQuotes(text, input.quotes)
   const sessionMentions = referencedDraftSessionMentions(text, input.sessionMentions ?? [])
   const modelMentions = referencedModelMentions(text, input.modelMentions ?? [])
+  const hostMentions = referencedHostMentions(text, input.hostMentions ?? [])
   const artifacts = dedupeArtifacts(input.artifacts)
   const browserAnnotations = dedupeBrowserAnnotations(input.browserAnnotations)
   const comments = dedupeComments(input.comments ?? [])
@@ -461,6 +528,7 @@ export function normalizeStashedPromptInput(
     quotes,
     sessionMentions,
     ...(modelMentions.length > 0 ? { modelMentions } : {}),
+    ...(hostMentions.length > 0 ? { hostMentions } : {}),
     artifacts,
     browserAnnotations,
     ...(comments.length > 0 ? { comments } : {}),
@@ -504,6 +572,10 @@ function parseEntry(value: unknown): StashedPrompt | null {
     ? value.modelMentions.filter(isModelMentionRef)
     : []
   const modelMentions = referencedModelMentions(text, rawModelMentions)
+  const rawHostMentions = Array.isArray(value.hostMentions)
+    ? value.hostMentions.filter(isHostMentionRef)
+    : []
+  const hostMentions = referencedHostMentions(text, rawHostMentions)
   const artifacts = Array.isArray(value.artifacts)
     ? dedupeArtifacts(value.artifacts.filter(isAttachedArtifact))
     : []
@@ -529,6 +601,7 @@ function parseEntry(value: unknown): StashedPrompt | null {
     quotes,
     sessionMentions,
     ...(modelMentions.length > 0 ? { modelMentions } : {}),
+    ...(hostMentions.length > 0 ? { hostMentions } : {}),
     artifacts,
     browserAnnotations,
     ...(comments.length > 0 ? { comments } : {}),
@@ -618,21 +691,23 @@ export function resolveRestoredComments(
   return dedupeComments(entry.comments)
 }
 
-/** Produces a single-line compact preview with inline quote and session tokens expanded. */
+/** Produces a single-line compact preview with inline quote, session, model, and computer tokens expanded. */
 export function formatStashedPromptPreview(
   entry: Pick<StashedPrompt, 'text' | 'quotes'> & {
     sessionMentions?: readonly SessionMentionRef[]
     modelMentions?: readonly ModelMentionRef[]
+    hostMentions?: readonly HostMentionRef[]
   },
 ): string {
   return formatStashedPromptFullText(entry).replace(/\s+/g, ' ').trim()
 }
 
-/** Produces multi-line readable preview text with inline quote, session, and model tokens expanded. */
+/** Produces multi-line readable preview text with inline quote, session, model, and computer tokens expanded. */
 export function formatStashedPromptFullText(
   entry: Pick<StashedPrompt, 'text' | 'quotes'> & {
     sessionMentions?: readonly SessionMentionRef[]
     modelMentions?: readonly ModelMentionRef[]
+    hostMentions?: readonly HostMentionRef[]
   },
 ): string {
   const raw = entry.text
@@ -679,6 +754,18 @@ export function formatStashedPromptFullText(
     }
   }
 
+  const hostRefs = entry.hostMentions ?? []
+  if (hostRefs.length > 0 && raw.includes('[[host:')) {
+    const hostsById = new Map(hostRefs.map((ref) => [ref.id, ref]))
+    for (const token of findHostMentionTokens(raw, (id) => hostsById.get(id) ?? null)) {
+      replacements.push({
+        from: token.from,
+        to: token.to,
+        replacement: `@${token.label}`,
+      })
+    }
+  }
+
   if (replacements.length === 0) return raw
   replacements.sort((a, b) => a.from - b.from)
 
@@ -699,6 +786,7 @@ export function countStashedMentions(
   entry: Pick<StashedPrompt, 'text' | 'mentions'> & {
     sessionMentions?: readonly SessionMentionRef[]
     modelMentions?: readonly ModelMentionRef[]
+    hostMentions?: readonly HostMentionRef[]
   },
 ): number {
   const words = new Set<string>()
@@ -712,7 +800,8 @@ export function countStashedMentions(
   }
   const sessions = referencedSessionMentions(entry.text, entry.sessionMentions ?? [])
   const models = referencedModelMentions(entry.text, entry.modelMentions ?? [])
-  return words.size + sessions.length + models.length
+  const hosts = referencedHostMentions(entry.text, entry.hostMentions ?? [])
+  return words.size + sessions.length + models.length + hosts.length
 }
 
 /**

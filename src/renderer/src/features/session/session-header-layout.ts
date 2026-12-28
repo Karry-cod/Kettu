@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import {
   subscribeTopBarOuterMetrics,
   TOP_BAR_CHROME_GAP,
+  TOP_BAR_DRAG_ROOM,
   type TopBarOuterMetrics,
 } from '@renderer/features/shell/top-bar-layout'
 
@@ -9,7 +10,8 @@ import {
 export type HeaderTier = 'wide' | 'mid' | 'narrow' | 'xs'
 
 /** Stable slot identifiers for the optional context chips in `SessionHeader`. */
-export type HeaderChipId = 'swarm' | 'family' | 'branch' | 'workspace' | 'pr' | 'plan' | 'viewers'
+export type HeaderChipId =
+  'swarm' | 'goal' | 'family' | 'branch' | 'workspace' | 'pr' | 'plan' | 'viewers'
 
 /** Layout metadata for a single active context chip in the session top bar. */
 export interface HeaderChipDescriptor {
@@ -49,13 +51,16 @@ export const HEADER_CHIP_PRIORITY = {
   swarmNeeds: 8,
   familyAlert: 10,
   swarmActive: 12,
+  goalActive: 14,
   workspaceWarn: 15,
   familyActive: 20,
   planActive: 25,
+  goalPaused: 27,
   workspace: 30,
   pr: 35,
   swarmQuiet: 36,
   planEnded: 38,
+  goalComplete: 39,
   familyQuiet: 40,
   branch: 45,
   viewers: 50,
@@ -130,7 +135,15 @@ export function computeTopBarContentWidth(metrics: TopBarOuterMetrics): number {
     (cornerSpace > 0 ? TOP_BAR_CHROME_GAP : 0) + (toolsWidth > 0 ? TOP_BAR_CHROME_GAP : 0)
   return Math.max(
     0,
-    Math.floor(metrics.outerWidth - padLeft - padRight - cornerSpace - toolsWidth - chromeGap),
+    Math.floor(
+      metrics.outerWidth -
+        padLeft -
+        padRight -
+        cornerSpace -
+        toolsWidth -
+        chromeGap -
+        TOP_BAR_DRAG_ROOM,
+    ),
   )
 }
 

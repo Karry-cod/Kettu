@@ -2,16 +2,19 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
+  type ReactNode,
 } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ATTACHMENT_LIMIT } from '@shared/attachments'
 import { resolveComposerPasteAction } from '@shared/composer-attachments'
 import { SESSION_MENTION_LIMIT, type SessionMentionRef } from '@shared/bot-session-mentions'
 import type { BrowserElementAnnotation } from '@shared/browser'
+import type { HostMentionRef } from '@shared/host-mentions'
 import type { ModelMentionRef } from '@shared/model-mentions'
 import type { PendingSend } from '@shared/pending-send'
 import type { PluginMentionRef } from '@shared/plugin-refs'
@@ -61,7 +64,7 @@ import {
 } from './delegation'
 import {
   attachBrowserPage,
-  attachFiles,
+  attachDroppedFiles,
   attachImages,
   attachPastedFiles,
   attachPastedText,
@@ -72,7 +75,7 @@ import {
   pasteAsText,
   pickAttachments,
 } from './attachments'
-import { showsDraft, watchDraftSend } from './draft-send'
+import { pendingSendStateOf, showsDraft, watchDraftSend, type PendingSendState } from './draft-send'
 import {
   clearDraft,
   flushDraft,
@@ -95,6 +98,12 @@ import {
 } from './draft-quotes'
 import type { ComposerEditorHandle } from './editor'
 import { mapCaretOffset, normalizeLineBreaks } from './editor-selection'
+import {
+  draftHostMentions,
+  hydrateDraftHostMentions,
+  restoreDraftHostMentions,
+  setDraftHostMentions,
+} from './host-mentions'
 import {
   draftModelMentions,
   hydrateDraftModelMentions,
@@ -130,6 +139,7 @@ export interface Taken {
   quotes: readonly DraftQuote[]
   sessionMentions: readonly SessionMentionRef[]
   modelMentions: readonly ModelMentionRef[]
+  hostMentions: readonly HostMentionRef[]
   artifacts: readonly AttachedArtifact[]
   browserAnnotations: readonly BrowserElementAnnotation[]
   delegateTarget: DelegateTarget | null
@@ -181,6 +191,28 @@ export function useBoxText<T>(
   const { source } = box
   const read = () => select(source.text, source.caret)
   return useSyncExternalStore(source.subscribe, read, read)
+}
+
+/**
+ * Draws what depends on the box's text. A composer reads the text through this where it is used:
+ * between an empty box and its first character only these small parts render, not the composer.
+ */
+export function BoxReads<T>({
+  box,
+  read,
+  children,
+}: {
+  box: { source: BoxText }
+  read: (text: string) => T
+  children: (value: T) => ReactNode
+}): ReactNode {
+  return children(useBoxText(box, read))
+}
+
+/** A box's text, and whether the box holds something to stash with it. */
+export interface StashDraft {
+  source: BoxText
+  holds: (text: string) => boolean
 }
 
 /**
@@ -254,14 +286,24 @@ export function usePromptBox({
     hydrateDraftQuotes(draft)
     hydrateDraftSessionMentions(draft)
     hydrateDraftModelMentions(draft)
+    hydrateDraftHostMentions(draft)
     hydrateDraftArtifactAttachments(draft)
     hydrateDraftBrowserAnnotations(draft)
     hydrateDraftDelegateTarget(draft)
     return new BoxText(readDraft(draft))
   })
   const unsureText = t('prompt.sendUnsure')
+  const unconfirmedText = t('prompt.sendUnconfirmed')
+  const pendingSendError = useCallback(
+    (state: PendingSendState) =>
+      state === 'checking' ? unsureText : state === 'unconfirmed' ? unconfirmedText : null,
+    [unsureText, unconfirmedText],
+  )
+  const [pendingSendState, setPendingSendState] = useState<PendingSendState>(() =>
+    pendingSendStateOf(draft),
+  )
   const [error, setError] = useState<string | null>(() =>
-    readPendingSend(draft)?.unsure ? unsureText : null,
+    pendingSendError(pendingSendStateOf(draft)),
   )
   // Each Mod+Shift+A for this composer asks the plus menu to open once more.
   const [addRequest, setAddRequest] = useState(0)
@@ -274,6 +316,7 @@ export function usePromptBox({
   const editor = useRef<ComposerEditorHandle>(null)
   const {
     position: historyPosition,
+    isBrowsing: isBrowsingHistory,
     move: moveHistory,
     cancel: cancelHistory,
     close: closeHistory,
@@ -305,22 +348,26 @@ export function usePromptBox({
   const activeDraft = useRef(draft)
   useEffect(() => {
     if (activeDraft.current === draft) return
-    flushDraft(activeDraft.current)
+    const previous = activeDraft.current
+    flushDraft(previous)
     activeDraft.current = draft
     hydrateDraftMentions(draft)
     hydrateDraftQuotes(draft)
     hydrateDraftSessionMentions(draft)
     hydrateDraftModelMentions(draft)
+    hydrateDraftHostMentions(draft)
     hydrateDraftArtifactAttachments(draft)
     hydrateDraftBrowserAnnotations(draft)
     hydrateDraftDelegateTarget(draft)
     closeHistory()
     const next = readDraft(draft)
     const current = editor.current?.text() ?? source.text
-    // 同输入框切换发送目标并原地迁移草稿时，文本已一致则保留编辑器选区与撤销栈，避免闪烁。
-    if (next !== current) {
+    // A draft carried along to the new target left the old one, so the box goes on with its caret
+    // and undo history. Any other draft starts anew, even one with the same text.
+    const carried = next === current && readDraft(previous) !== current
+    if (!carried) {
       source.set(next, null)
-      editor.current?.setText(next)
+      editor.current?.openDraft(next)
     } else if (source.text !== next) {
       source.set(next, source.caret)
     }
@@ -328,9 +375,70 @@ export function usePromptBox({
     setDelegatePickerOpen(false)
     setRemoteFolderPickerOpen(false)
     setRemoteFilePickerOpen(false)
-    setError(readPendingSend(draft)?.unsure ? unsureText : null)
-  }, [draft, source, closeHistory, unsureText])
+    const nextPendingState = pendingSendStateOf(draft)
+    setPendingSendState(nextPendingState)
+    setError(pendingSendError(nextPendingState))
+  }, [draft, source, closeHistory, pendingSendError])
   useEffect(() => showsDraft(draft, () => editor.current?.text() ?? source.text), [draft, source])
+  // Sync external draft mutations (e.g. failed send restore) when a kept composer becomes visible
+  // again from an Activity slot, without clobbering restored input-history browsing.
+  const needsRevealSync = useRef(false)
+  const syncDraftOnReveal = useEffectEvent(() => {
+    if (activeDraft.current !== draft) return
+    hydrateDraftMentions(draft)
+    hydrateDraftQuotes(draft)
+    hydrateDraftSessionMentions(draft)
+    hydrateDraftModelMentions(draft)
+    hydrateDraftHostMentions(draft)
+    hydrateDraftArtifactAttachments(draft)
+    hydrateDraftBrowserAnnotations(draft)
+    hydrateDraftDelegateTarget(draft)
+    if (isBrowsingHistory()) return
+    const stored = readDraft(draft)
+    const current = editor.current?.text() ?? source.text
+    if (stored !== current) {
+      source.set(stored, null)
+      editor.current?.openDraft(stored)
+    } else if (source.text !== stored) {
+      source.set(stored, null)
+    }
+  })
+  useLayoutEffect(() => {
+    if (needsRevealSync.current) {
+      needsRevealSync.current = false
+      syncDraftOnReveal()
+    }
+    return () => {
+      needsRevealSync.current = true
+    }
+  }, [])
+  const needsPendingSync = useRef(false)
+  const pendingStateRef = useRef(pendingSendState)
+  useEffect(() => {
+    pendingStateRef.current = pendingSendState
+  }, [pendingSendState])
+  const syncPendingSendOnReveal = useEffectEvent(() => {
+    const nextPendingState = pendingSendStateOf(draft)
+    if (pendingStateRef.current === nextPendingState) return
+    setPendingSendState(nextPendingState)
+    setError((prevError) => {
+      if (nextPendingState !== null) return pendingSendError(nextPendingState)
+      return prevError === unsureText || prevError === unconfirmedText ? null : prevError
+    })
+  })
+  useEffect(() => {
+    let cancelled = false
+    if (needsPendingSync.current) {
+      needsPendingSync.current = false
+      queueMicrotask(() => {
+        if (!cancelled) syncPendingSendOnReveal()
+      })
+    }
+    return () => {
+      cancelled = true
+      needsPendingSync.current = true
+    }
+  }, [])
   // A send that got no answer, from before the app restarted or the session was left, too.
   useEffect(() => watchDraftSend(draft, hostId), [draft, hostId])
 
@@ -407,7 +515,7 @@ export function usePromptBox({
       setError(t('common:errors.hostOffline'))
       return
     }
-    if (isWeb && useWebHostStore.getState().info?.fileAttachments === false) {
+    if (hostId === null && isWeb && useWebHostStore.getState().info?.fileAttachments === false) {
       const label = useWebHostStore.getState().host?.name?.trim()
       setError(
         label
@@ -497,8 +605,13 @@ export function usePromptBox({
         return
       }
       onActivity?.()
-      attachFiles(draft, event.files, hostId).then(limitError, (e: unknown) =>
-        setError(errorMessage(e)),
+      const items = event.items ?? event.files.map((file) => ({ file, folder: false }))
+      attachDroppedFiles(draft, items, hostId).then(
+        ({ left, rejectedFolders }) => {
+          if (rejectedFolders > 0) setError(t('attachments.folderWeb'))
+          else limitError(left)
+        },
+        (e: unknown) => setError(errorMessage(e)),
       )
     }
   })
@@ -695,7 +808,15 @@ export function usePromptBox({
           if (event.focus) editor.current?.focus()
         }
         if (event.kind === 'send-arrived' && event.draft === draft) {
+          setPendingSendState(null)
           setError(null)
+        }
+        if (event.kind === 'send-state' && event.draft === draft) {
+          setPendingSendState(event.state)
+          setError((prev) => {
+            if (event.state !== null) return pendingSendError(event.state)
+            return prev === unsureText || prev === unconfirmedText ? null : prev
+          })
         }
         if (
           event.kind === 'insert-into-composer' &&
@@ -752,6 +873,9 @@ export function usePromptBox({
       insertSessionMentions,
       addCommand,
       addMention,
+      pendingSendError,
+      unsureText,
+      unconfirmedText,
     ],
   )
 
@@ -783,6 +907,7 @@ export function usePromptBox({
     const quotes = draftQuotes(draft)
     const sessionMentions = draftSessionMentions(draft)
     const modelMentions = draftModelMentions(draft)
+    const hostMentions = draftHostMentions(draft)
     const attachedArtifacts = draftArtifactAttachments(draft)
     const annotations = draftBrowserAnnotations(draft)
     const delegate = draftDelegateTarget(draft)
@@ -798,10 +923,12 @@ export function usePromptBox({
     setDraftQuotes(draft, [])
     setDraftSessionMentions(draft, [])
     setDraftModelMentions(draft, [])
+    setDraftHostMentions(draft, [])
     setDraftArtifactAttachments(draft, [])
     setDraftBrowserAnnotations(draft, [])
     setDraftDelegateTarget(draft, null)
     clearDraft(draft)
+    setPendingSendState(null)
     setError(null)
     return {
       prompt,
@@ -810,6 +937,7 @@ export function usePromptBox({
       quotes,
       sessionMentions,
       modelMentions,
+      hostMentions,
       artifacts: attachedArtifacts,
       browserAnnotations: annotations,
       delegateTarget: delegate,
@@ -825,6 +953,7 @@ export function usePromptBox({
       quotes,
       sessionMentions,
       modelMentions,
+      hostMentions,
       artifacts: attachedArtifacts,
       browserAnnotations: annotations,
       delegateTarget: delegate,
@@ -834,6 +963,7 @@ export function usePromptBox({
         restoreDraftQuotes(draft, quotes)
         restoreDraftSessionMentions(draft, sessionMentions)
         restoreDraftModelMentions(draft, modelMentions)
+        restoreDraftHostMentions(draft, hostMentions)
         putBackDraft(draft, prompt, held)
         restoreDraftMentions(draft, mentions)
         restoreDraftArtifactAttachments(draft, attachedArtifacts)
@@ -988,6 +1118,7 @@ export function usePromptBox({
       openRemoteFilePicker,
       error,
       setError,
+      pendingSendState,
       update,
       take,
       restore,
@@ -1037,6 +1168,7 @@ export function usePromptBox({
       remoteFilePickerMounted,
       openRemoteFilePicker,
       error,
+      pendingSendState,
       update,
       take,
       restore,

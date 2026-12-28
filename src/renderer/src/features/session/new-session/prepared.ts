@@ -2,11 +2,17 @@
 // while the screen shows, so its menu shows what the agent reports for it. See prepared sessions in
 // the session model.
 
+import { useEffect, useRef } from 'react'
 import type { SessionSummary } from '@shared/agent-host'
+import { providerEffortOptionId } from '@shared/agent-providers'
+import { harnessOf } from '@shared/agents'
 import { CODEX_COLLABORATION_OPTION_ID } from '@shared/permission-modes'
 import { peerSpeedOptionIds } from '@shared/speed-option'
+import type { SshConnectionFailure, SshConnectionProblem } from '@shared/remote/hosts'
 import { isConfigValue, type AgentId, type ConfigOption } from '@shared/thread'
-import { errorMessage, host, hostAt } from '@renderer/lib/host'
+import { sshFailureText } from '@renderer/features/settings/host-text'
+import { errorCode, errorMessage, host, hostAt } from '@renderer/lib/host'
+import { i18n } from '@renderer/lib/i18n'
 import {
   agentKey,
   clearModePick,
@@ -21,6 +27,8 @@ import {
   type PreparedState,
 } from '@renderer/stores/agent-options'
 import { agentsOn, useAgentsStore } from '@renderer/stores/agents'
+import { pendingHostWake, useHostsStore, wakeOnDemandHost } from '@renderer/stores/hosts'
+import { useViewStore } from '@renderer/stores/view'
 import { carryEffortPicks, carrySpeedPicks } from './start-options'
 
 export interface PrepareTarget {
@@ -28,6 +36,8 @@ export interface PrepareTarget {
   hostId: string | null
   agentId: AgentId
   projectPath: string | null // null: No project
+  /** The project `projectPath` was chosen in, when it is an extra folder of it. */
+  projectOwner?: string | null
   parentId: string | null
 }
 
@@ -68,6 +78,8 @@ const queuedValues = new Map<
 >()
 // Draft-only option values (such as custom-provider thinking levels) kept out of native prepared RPCs.
 const draftOnlyOptions = new Map<string, string | boolean>()
+// Programmatic/role-driven option values that must send `remember: false` when flushed to prepared.
+const nonRememberedOptions = new Map<string, string | boolean>()
 // Option ids explicitly set by the user on the current draft per agentKey, so discarding or
 // recreating a prepared session keeps user choices without turning untouched defaults into picks.
 const touchedDraftOptions = new Map<string, Set<string>>()
@@ -85,7 +97,7 @@ const setKey = (hostId: string | null, agentId: AgentId, optionId: string): stri
   `${agentKey(hostId, agentId)}\0${optionId}`
 
 const keyOf = (t: PrepareTarget): string =>
-  JSON.stringify([t.hostId, t.agentId, t.projectPath, t.parentId])
+  JSON.stringify([t.hostId, t.agentId, t.projectPath, t.projectOwner ?? null, t.parentId])
 
 function clearRefused(hostId: string | null, agentId: AgentId): void {
   const prefix = `${agentKey(hostId, agentId)}\0`
@@ -244,7 +256,9 @@ function flushPicks(
     if (queued && queued.sessionId === sessionId && queued.gen === gen && queued.value === value) {
       continue
     }
-    sendOption(hostId, agentId, optionId, value)
+    const key = setKey(hostId, agentId, optionId)
+    const remember = nonRememberedOptions.get(key) === value ? false : undefined
+    sendOption(hostId, agentId, optionId, value, remember)
   }
 }
 
@@ -267,6 +281,52 @@ export function prepareFor(next: PrepareTarget | null): void {
   void prepare(next)
 }
 
+/** Keeps the prepared session at what New session shows, paused while Settings covers it. */
+export function usePrepareFor(next: PrepareTarget | null): void {
+  const settingsOpen = useViewStore((s) => s.settings.open)
+  const key = next && keyOf(next)
+  const latest = useRef(next)
+  useEffect(() => {
+    latest.current = next
+  })
+  useEffect(() => {
+    if (settingsOpen) return
+    prepareFor(latest.current)
+  }, [key, settingsOpen])
+}
+
+const SSH_MANAGE_REASON_TO_PROBLEM: Record<string, SshConnectionProblem> = {
+  ssh_missing: 'missing',
+  ssh_unreachable: 'unreachable',
+  ssh_auth: 'auth',
+  ssh_host_unknown: 'host_unknown',
+  ssh_host_changed: 'host_changed',
+  ssh_forwarding: 'forwarding',
+  ssh_not_running: 'refused',
+  ssh_failed: 'failed',
+}
+
+function sshFailureFromWakeResult(result: unknown): SshConnectionFailure | null {
+  if (typeof result !== 'object' || result === null) return null
+  const { ok, reason, detail } = result as { ok?: unknown; reason?: unknown; detail?: unknown }
+  if (ok !== false || typeof reason !== 'string') return null
+  const problem = SSH_MANAGE_REASON_TO_PROBLEM[reason]
+  if (!problem) return null
+  const trimmed = typeof detail === 'string' ? detail.trim() : ''
+  return { problem, ...(trimmed ? { detail: trimmed } : {}) }
+}
+
+function hostSshFailureMessage(hostId: string | null, wakeResult?: unknown): string | null {
+  const wakeHost = hostId
+    ? useHostsStore.getState().status?.hosts?.find((entry) => entry.id === hostId)
+    : undefined
+  const failure =
+    (wakeHost?.connection.state === 'offline' ? wakeHost.connection.sshFailure : undefined) ??
+    sshFailureFromWakeResult(wakeResult)
+  if (!failure) return null
+  return sshFailureText(i18n.getFixedT(null, 'settings'), failure)
+}
+
 /** Opens or reuses the prepared session; with `replace`, a new one in place of the one held. */
 export async function prepare(t: PrepareTarget, replace = false): Promise<void> {
   const key = keyOf(t)
@@ -282,6 +342,17 @@ export async function prepare(t: PrepareTarget, replace = false): Promise<void> 
     opening: true,
     error: null,
   })
+  const wake = pendingHostWake(t.hostId)
+  if (wake) {
+    const wakeResult = await wake
+    const afterWake = useAgentOptionsStore.getState().prepared
+    if (token !== prepareToken || afterWake?.key !== key) return
+    const sshError = hostSshFailureMessage(t.hostId, wakeResult)
+    if (sshError) {
+      setPrepared({ ...afterWake, opening: false, error: sshError })
+      return
+    }
+  }
   const picks = filterPreparedPicks(
     t.hostId,
     t.agentId,
@@ -291,6 +362,7 @@ export async function prepare(t: PrepareTarget, replace = false): Promise<void> 
     const prepareParams = {
       agentId: t.agentId,
       projectPath: t.projectPath,
+      ...(t.projectOwner ? { projectOwner: t.projectOwner } : {}),
       ...(t.parentId ? { parentId: t.parentId } : {}),
       ...(picks && Object.keys(picks).length > 0 ? { options: picks } : {}),
       ...(replace ? { replace: true } : {}),
@@ -324,7 +396,8 @@ export async function prepare(t: PrepareTarget, replace = false): Promise<void> 
   } catch (error) {
     const now = useAgentOptionsStore.getState().prepared
     if (token !== prepareToken || now?.key !== key) return
-    setPrepared({ ...now, opening: false, error: errorMessage(error) })
+    const sshError = errorCode(error) === 'host_offline' ? hostSshFailureMessage(t.hostId) : null
+    setPrepared({ ...now, opening: false, error: sshError ?? errorMessage(error) })
   }
 }
 
@@ -468,7 +541,7 @@ export function preparedRemoved(sessionId: string): boolean {
   prepareToken += 1
   keepDraftOptions(current)
   setPrepared(null)
-  if (shown && target && !idle) void prepare(target)
+  if (shown && target && !idle && !useViewStore.getState().settings.open) void prepare(target)
   return true
 }
 
@@ -478,6 +551,11 @@ export interface SetOptionOptions {
    * dispatching `sessions.setConfigOption` to the native prepared session. Defaults to true.
    */
   sendToPrepared?: boolean
+  /**
+   * When false, marks the change as programmatic (such as applying a role's suggestions) so it
+   * does not overwrite the user's remembered option preferences on the host.
+   */
+  remember?: boolean
 }
 
 export interface SettleOptionsParams {
@@ -503,8 +581,63 @@ export function dropPick(hostId: string | null, agentId: AgentId, optionId: stri
   if (value === undefined) return
   unmarkTouchedOption(hostId, agentId, optionId)
   draftOnlyOptions.delete(setKey(hostId, agentId, optionId))
+  nonRememberedOptions.delete(setKey(hostId, agentId, optionId))
   cancelQueuedOption(hostId, agentId, optionId)
   settlePick(hostId, agentId, optionId, value)
+}
+
+/**
+ * Drops stale draft `thought_level` picks for `(hostId, agentId)` when switching to another model
+ * or provider so an earlier model's effort does not override the next model's preference or default.
+ */
+export function dropEffortPicks(
+  hostId: string | null,
+  agentId: AgentId,
+  keepIds?: ReadonlySet<string>,
+): void {
+  const state = useAgentOptionsStore.getState()
+  const entry = optionsOn(state, hostId)[agentId]
+  const preparedConfigList = preparedFor(state, hostId, agentId)?.summary?.prepared?.config
+  const ids = new Set<string>()
+  const providerEffortId = providerEffortOptionId(harnessOf(agentId))
+  if (providerEffortId) ids.add(providerEffortId)
+  for (const option of [
+    ...(preparedConfigList ?? []),
+    ...(entry?.config ?? []),
+    ...Object.values(entry?.levels ?? {}),
+  ]) {
+    if (option.category === 'thought_level') ids.add(option.id)
+  }
+  for (const id of ids) {
+    if (keepIds?.has(id)) continue
+    dropPick(hostId, agentId, id)
+    clearOptionRefused(hostId, agentId, id)
+  }
+}
+
+/**
+ * Drops stale effort picks on provider/model selection:
+ * - Switching to another custom provider model always clears prior effort picks.
+ * - Switching to an official model clears them when the host tracks per-model `rememberedEfforts`,
+ *   but preserves them for legacy hosts (`rememberedEfforts === undefined`) so `setOption` carries
+ *   the picked effort across via `carryEffortPicks`.
+ */
+export function dropEffortPicksForSelection(params: {
+  hostId: string | null
+  agentId: AgentId
+  selectingProvider: boolean
+  sameProviderModel: boolean
+  keepIds?: ReadonlySet<string>
+}): void {
+  const { hostId, agentId, selectingProvider, sameProviderModel, keepIds } = params
+  if (selectingProvider) {
+    if (sameProviderModel) return
+    dropEffortPicks(hostId, agentId, keepIds)
+    return
+  }
+  const entry = optionsOn(useAgentOptionsStore.getState(), hostId)[agentId]
+  if (entry?.rememberedEfforts === undefined) return
+  dropEffortPicks(hostId, agentId, keepIds)
 }
 
 /**
@@ -519,14 +652,17 @@ export function setOption(
   value: string | boolean,
   options?: SetOptionOptions,
 ): void {
+  const optKey = setKey(hostId, agentId, optionId)
+  if (options?.remember === false) nonRememberedOptions.set(optKey, value)
+  else nonRememberedOptions.delete(optKey)
   if (options?.sendToPrepared === false) {
-    draftOnlyOptions.set(setKey(hostId, agentId, optionId), value)
+    draftOnlyOptions.set(optKey, value)
     markTouchedOption(hostId, agentId, optionId)
     cancelQueuedOption(hostId, agentId, optionId)
     pickOption(hostId, agentId, optionId, value)
     return
   }
-  draftOnlyOptions.delete(setKey(hostId, agentId, optionId))
+  draftOnlyOptions.delete(optKey)
   markTouchedOption(hostId, agentId, optionId)
   const state = useAgentOptionsStore.getState()
   const before = picksOf(state, hostId, agentId) ?? {}
@@ -534,15 +670,22 @@ export function setOption(
   const config = preparedFor(state, hostId, agentId)?.summary?.prepared?.config ?? entry?.config
   const isModel = config?.some((o) => o.id === optionId && o.category === 'model')
   pickOption(hostId, agentId, optionId, value)
-  sendOption(hostId, agentId, optionId, value)
+  sendOption(hostId, agentId, optionId, value, options?.remember)
   if (!config || !isModel || typeof value !== 'string') return
-  const after = carrySpeedPicks(
-    config,
-    entry?.speeds,
-    carryEffortPicks(config, entry?.levels ?? {}, before, value, entry?.noLevels),
-    value,
-    entry?.noSpeeds,
-  )
+  const effortAdjusted =
+    entry?.rememberedEfforts !== undefined
+      ? (() => {
+          const thoughtIds = new Set(
+            [...config, ...Object.values(entry.levels ?? {})]
+              .filter((o) => o.category === 'thought_level')
+              .map((o) => o.id),
+          )
+          const next = { ...before }
+          for (const id of thoughtIds) delete next[id]
+          return next
+        })()
+      : carryEffortPicks(config, entry?.levels ?? {}, before, value, entry?.noLevels)
+  const after = carrySpeedPicks(config, entry?.speeds, effortAdjusted, value, entry?.noSpeeds)
   const keys = new Set([...Object.keys(before), ...Object.keys(after)])
   for (const id of keys) {
     const prev = before[id]
@@ -557,6 +700,7 @@ export function setOption(
     if (carried === undefined) {
       if (prev !== undefined) {
         unmarkTouchedOption(hostId, agentId, id)
+        nonRememberedOptions.delete(setKey(hostId, agentId, id))
         cancelQueuedOption(hostId, agentId, id)
         settlePick(hostId, agentId, id, prev)
       }
@@ -573,6 +717,7 @@ function sendOption(
   agentId: AgentId,
   optionId: string,
   value: string | boolean,
+  remember?: boolean,
 ): void {
   const { prepared } = useAgentOptionsStore.getState()
   const summary = prepared?.summary
@@ -609,7 +754,12 @@ function sendOption(
     }
     if (latestSet.get(key) !== seq) return
     try {
-      await host('sessions.setConfigOption', { sessionId, optionId, value })
+      await host('sessions.setConfigOption', {
+        sessionId,
+        optionId,
+        value,
+        ...(remember === false ? { remember: false } : {}),
+      })
       if (gen === preparedGen && latestSet.get(key) === seq) refused.delete(key)
     } catch (error: unknown) {
       const message = errorMessage(error)
@@ -751,12 +901,14 @@ export function hostRestarted(hostId: string | null = null): void {
   keepDraftOptions(useAgentOptionsStore.getState().prepared)
   setPrepared(null)
   discarded.clear()
-  if (shown && target && !idle) void prepare(target)
+  if (shown && target && !idle && !useViewStore.getState().settings.open) void prepare(target)
 }
 
-/** Tries the failed prepare again. */
+/** Tries the failed prepare again, waking an on-demand host when needed. */
 export function retryPrepare(): void {
-  if (target) void prepare(target, true)
+  if (!target) return
+  wakeOnDemandHost(target.hostId)
+  void prepare(target, true)
 }
 
 /**
@@ -775,6 +927,10 @@ export function refreshPreparedForAgent(hostId: string | null, agentId: AgentId)
   const current = useAgentOptionsStore.getState().prepared
   if (!shown || !target || !current?.summary) return
   if (target.hostId !== hostId || target.agentId !== agentId) return
+  if (useViewStore.getState().settings.open) {
+    discardPrepared()
+    return
+  }
   keepDraftOptions(current)
   void prepare(target, true)
 }

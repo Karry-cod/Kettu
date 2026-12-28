@@ -1,11 +1,13 @@
 import { useMemo, type ReactNode } from 'react'
 import {
+  BotIcon,
   ComputerPhoneSyncIcon,
   ComputerTerminal01Icon,
   Cursor01Icon,
   Globe02Icon,
   HardDriveIcon,
   LayoutLeftIcon,
+  Shield01Icon,
   SquareLock02Icon,
   WorkflowSquare03Icon,
 } from '@hugeicons/core-free-icons'
@@ -13,17 +15,20 @@ import { useTranslation } from 'react-i18next'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { useCloudOff } from '@renderer/lib/cloud'
 import { useHostContext } from '@renderer/lib/host-features'
-import { isMac, isWeb } from '@renderer/lib/platform'
+import { useHostPlatform } from '@renderer/lib/host-platform'
+import { isWeb } from '@renderer/lib/platform'
 import { useSettingsStore } from '@renderer/stores/settings'
 import { openSettingsItem, type SettingsSection } from '@renderer/stores/view'
 import { useWebHostStore } from '@renderer/stores/web-host'
+import type { Platform } from '@shared/platform'
 import type { SettingId } from '@shared/settings-catalog'
 import { useAdvancedSection } from './advanced-section'
 import { useComputerUseSection } from './computer-section'
 import { useDevicesSection } from './devices-section'
 import { useMemorySection } from './memory-section'
 import { useMigrationSection } from './migration-section'
-import { entryText, type GroupDef, type RowDef, type SectionDef } from './model'
+import { HOST_SECTIONS } from './host-sections'
+import { entryText, systemHas, type GroupDef, type RowDef, type SectionDef } from './model'
 import { useProjectConfigSection } from './project-config-section'
 import { useProvidersSection } from './providers/providers-section'
 import { useRolesSection } from './roles/roles-section'
@@ -194,7 +199,6 @@ export function useClientParts() {
   const cloudOff = useCloudOff()
   const webHasConfigSync = useWebHostStore((s) => s.info?.configSync !== false)
   const general = useGeneralSection()
-  const conversation = useConversationSection()
   const appearance = useAppearanceSection()
   const notifications = useNotificationsSection()
   const shortcuts = useShortcutsSection()
@@ -211,7 +215,6 @@ export function useClientParts() {
       cloudOff,
       showSync,
       general,
-      conversation,
       appearance,
       notifications,
       shortcuts,
@@ -227,7 +230,6 @@ export function useClientParts() {
       cloudOff,
       showSync,
       general,
-      conversation,
       appearance,
       notifications,
       shortcuts,
@@ -245,6 +247,24 @@ export function useClientParts() {
 export type ClientParts = ReturnType<typeof useClientParts>
 
 /**
+ * The clusters without the rows the set computer's system lacks, by the catalog's rule: for a
+ * host's section the host's system, and this computer's for everything else.
+ */
+function onTheirSystems(clusters: SectionDef[][], host: Platform): SectionDef[][] {
+  return clusters.map((cluster) =>
+    cluster.map((section) => {
+      const ofHost = HOST_SECTIONS.has(section.id)
+      const rows = section.rows.filter((row) =>
+        ofHost && !row.here && !row.ofWindow
+          ? systemHas(row.setting, host)
+          : systemHas(row.setting),
+      )
+      return rows.length === section.rows.length ? section : { ...section, rows }
+    }),
+  )
+}
+
+/**
  * Settings' sections, in clusters: this client's, the host's, then Updates & About. Each section
  * gathers the parts that set one thing, so the rows of a former section keep their own hooks. Read
  * under the host the picker chose, as the host's parts are.
@@ -256,7 +276,6 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
     cloudOff,
     showSync,
     general,
-    conversation,
     appearance,
     notifications,
     shortcuts,
@@ -268,6 +287,7 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
     updates,
     about,
   } = client
+  const conversation = useConversationSection()
   const remote = useRemoteSection()
   const agents = useAgentsSection()
   const roles = useRolesSection()
@@ -290,7 +310,8 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
     (s) => Object.keys(s.settings.thread.alwaysOpenIn).length,
   )
 
-  return useMemo(() => {
+  const hostSystem = useHostPlatform()
+  const clusters = useMemo(() => {
     const group = (
       id: string,
       label: string,
@@ -314,7 +335,7 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
         ...under(
           // Keeps the note on what remote access and the tray icon rule out.
           {
-            ...general.rows.find((r) => r.id === (isMac ? 'background' : 'close-window'))?.group,
+            ...general.rows.find((r) => r.id === 'close-window')?.group,
             id: 'window',
             label: t('general.groups.window'),
           },
@@ -372,7 +393,12 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
               ...take(general, ['send-key', 'running-send']),
               ...take(conversation, ['restore-prompt-on-cancel', 'restore-attachments-on-cancel']),
               ...take(general, ['new-session-list']),
-              ...take(conversation, ['indicators', 'prompt-suggestions']),
+              ...take(conversation, [
+                'indicators',
+                'model-line',
+                'model-line-source',
+                'prompt-suggestions',
+              ]),
             ])
           : []),
         ...under(display, [
@@ -383,8 +409,9 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
             'auto-expand-depth',
             'auto-collapse-after-turn',
             'outline-summaries',
-            'web-link-previews',
           ]),
+          ...take(conversation, ['reply-cards']),
+          ...take(general, ['web-link-previews']),
           ...take(appearance, ['conversation-width', 'code-block-wrap', 'code-block-expand']),
         ]),
         ...take(conversation, [
@@ -455,7 +482,6 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
     )
 
     const defaultGroup = group('sessions', t('agents.groups.default'))
-    const limits = group('limits', t('agents.groups.limits'))
     const started = agents.rows.find((r) => r.id === 'started-working')?.group
     const agentListRows = agents.rows.filter((r) => r.group?.id === 'agents')
     const startedRows = agents.rows.filter((r) => r.id.startsWith('started-'))
@@ -471,30 +497,37 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
       },
       [
         ...agentListRows,
-        ...under(defaultGroup, take(agents, ['default-agent', 'light-model'])),
+        ...under(
+          defaultGroup,
+          take(agents, ['default-agent', 'light-model', 'tool-loop-abort-cap']),
+        ),
         ...startedRows,
         ...(started ? under(started, take(conversation, ['auto-archive-finished-sessions'])) : []),
-        ...under(limits, [
-          ...take(agents, ['continue-after-limit']),
-          ...take(conversation, ['auto-switch-account-on-limit']),
-        ]),
         ...idleRows,
         ...userCommandsRows,
       ],
       [agents],
     )
 
-    const botsRows = agents.rows.filter((r) => r.id.startsWith('bots-'))
-    const botsGroup = botsRows[0]?.group ?? group('bots', t('agents.bots.group'))
     const workflowsPage: SectionDef = {
       id: 'workflows',
       title: t('sections.workflows'),
       description: t('pages.workflows', onHost),
       icon: WorkflowSquare03Icon,
+      rows: agents.rows.filter((r) => r.id.startsWith('workflow-')),
+    }
+
+    const botsRows = agents.rows.filter((r) => r.id.startsWith('bots-'))
+    const botsWorkGroup =
+      botsRows.find((r) => r.group?.id === 'work')?.group ?? group('work', t('bots.groups.work'))
+    const botsPage: SectionDef = {
+      id: 'bots',
+      title: t('sections.bots'),
+      description: t('pages.bots', onHost),
+      icon: BotIcon,
       rows: [
-        ...agents.rows.filter((r) => r.id.startsWith('workflow-')),
         ...botsRows,
-        ...under(botsGroup, take(conversation, ['auto-archive-finished-bot-work'])),
+        ...under(botsWorkGroup, take(conversation, ['auto-archive-finished-bot-work'])),
       ],
     }
 
@@ -511,7 +544,10 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
           group('git', t('git.groups.gitAndGithub'), { description: git.description }),
           take(git, ['git', 'gh', 'fetch', 'autofix-max-failures']),
         ),
-        ...under(worktrees, take(git, ['new-session-workspace', 'worktree-root'])),
+        ...under(
+          worktrees,
+          take(git, ['new-session-workspace', 'worktree-root', 'bots-on-current-branch']),
+        ),
         ...headed(terminal.rows, 'terminal', terminal.title),
       ],
       [git, terminal],
@@ -525,6 +561,18 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
       description: t('permissions.alwaysAllow.apps.description'),
       icon: Cursor01Icon,
       rows: allowedAppsRows,
+    }
+
+    const blockedAppsRows = computerUse.rows.filter((row) => row.group?.id === 'blocked-apps')
+    const blockedAppsCount = blockedAppsRows.filter((row) =>
+      row.id.startsWith('blocked-app-'),
+    ).length
+    const blockedAppsPage: SectionDef = {
+      id: 'blocked-apps' as SectionDef['id'],
+      title: t('computer.groups.blockedApps'),
+      description: t('computer.blockedApps.pageDescription'),
+      icon: Shield01Icon,
+      rows: blockedAppsRows,
     }
 
     const browserAllowedSiteRows = browser.rows.filter(
@@ -621,11 +669,50 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
       ),
     })
 
-    const computerUseMainRows = computerUse.rows.filter(
+    const computerUseBaseRows = computerUse.rows.filter(
       (row) =>
         row.group?.id !== 'allowed-apps' &&
+        row.group?.id !== 'blocked-apps' &&
         !(systemPermissions && (row.id === 'accessibility' || row.id === 'screen-recording')),
     )
+    const computerUseGroup = computerUseBaseRows.find(
+      (row) => row.group?.id === 'computer-use',
+    )?.group
+    const blockedAppsNavRow: RowDef[] =
+      blockedAppsRows.length > 0 && computerUseGroup
+        ? [
+            {
+              id: 'blocked-apps',
+              setting: 'computer-use.blocked-apps',
+              group: computerUseGroup,
+              layout: 'custom',
+              item: {
+                name: blockedAppsPage.title,
+                description: blockedAppsPage.description,
+              },
+              open: () => openSettingsItem('permissions', blockedAppsPage.id),
+              render: () => (
+                <ItemRow
+                  item="blocked-apps"
+                  label={blockedAppsPage.title}
+                  tile={<Icon icon={blockedAppsPage.icon} size={18} />}
+                  name={blockedAppsPage.title}
+                  right={
+                    <span className="k-always-allow-count k-num">
+                      {blockedAppsCount > 0 ? blockedAppsCount : t('permissions.alwaysAllow.none')}
+                    </span>
+                  }
+                  onOpen={() => openSettingsItem('permissions', blockedAppsPage.id)}
+                >
+                  {blockedAppsPage.description && (
+                    <ItemLine wrap>{blockedAppsPage.description}</ItemLine>
+                  )}
+                </ItemRow>
+              ),
+            },
+          ]
+        : []
+    const computerUseMainRows = [...computerUseBaseRows, ...blockedAppsNavRow]
 
     const permissionsPage = joined(
       {
@@ -693,6 +780,7 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
         ...here(pageRows('permissions', allowedSitesPage)),
         ...here(pageRows('permissions', allowedDevicesPage)),
         ...pageRows('permissions', allowedAppsPage),
+        ...pageRows('permissions', blockedAppsPage),
         ...pageRows('permissions', artifactConsentsPage),
         ...pageRows('permissions', projectConfigPage),
       ],
@@ -701,6 +789,7 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
         allowedSitesPage,
         allowedDevicesPage,
         allowedAppsPage,
+        blockedAppsPage,
         artifactConsentsPage,
         projectConfigPage,
       ],
@@ -736,7 +825,10 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
         ...pageRows('storage', archived),
         ...under(sessionsGroup, take(advanced, ['scratch-root', 'scratch-session-subdirs'])),
         ...under(importGroup, without(migration, ['migration-cache'])),
-        ...under(usageGroup, take(usage, ['from-computer', 'token-unit', 'sidebar'])),
+        ...under(
+          usageGroup,
+          take(usage, ['from-computer', 'token-unit', 'turn-display', 'sidebar']),
+        ),
         ...usage.rows.filter((r) => r.id.startsWith('logs-')),
         // The space Kettu takes heads itself; the data folder and migrator cache sit under it.
         ...take(advanced, ['storage']),
@@ -794,6 +886,7 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
         providers,
         memory,
         workflowsPage,
+        botsPage,
         devtoolsPage,
         artifactsPage,
         remotePage,
@@ -841,4 +934,5 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
     advanced,
     rememberedSiteCount,
   ])
+  return useMemo(() => onTheirSystems(clusters, hostSystem), [clusters, hostSystem])
 }

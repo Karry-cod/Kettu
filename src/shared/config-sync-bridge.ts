@@ -84,6 +84,9 @@ export type SyncUnavailableScope =
   | 'secrets.ownRelay'
   | 'secrets.cloudflare'
   | 'hostsNetwork.hostAliases'
+  | 'commandsRoles.commands'
+  | 'commandsRoles.roles'
+  | 'workflows'
 
 /** 自建纯文本 Skill 目录中的单个文件读取输入。 */
 export interface HostSyncCustomSkillFile {
@@ -163,6 +166,9 @@ export interface HostSyncBotPersonaItem {
   notify?: Bot['notify']
   collab?: Bot['collab']
   showWorkInProjects?: Bot['showWorkInProjects']
+  ownTools?: Bot['ownTools']
+  /** False while the switch is off, true while on; an older Kettu sends neither this nor a list. */
+  installedTools?: boolean
   syncMode?: BotSyncMode
   homeHostId?: string | null
   homeHostName?: string | null

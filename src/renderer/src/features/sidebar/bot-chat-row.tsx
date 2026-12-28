@@ -29,6 +29,7 @@ import { botChatStatus, hasSessionIndicator } from './row-status'
 import { SessionIndicator } from './session-indicator'
 import { SubagentBadge } from './subagent-badge'
 import { useBadgeSubagents, waitsOf } from './use-badge-subagents'
+import { useSessionPrefetch } from './use-hover-prefetch'
 import { TreeLine } from './tree-line'
 
 const noop = () => {}
@@ -55,6 +56,7 @@ export const BotSubChatRow = memo(function BotSubChatRow({
   treeLeft,
   openChatCount,
   away,
+  external,
   selected,
   isWaiting,
   isWorking,
@@ -79,9 +81,11 @@ export const BotSubChatRow = memo(function BotSubChatRow({
   treeLeft: string
   openChatCount: number
   away: boolean
+  /** For an external Bot, whether this is its account's main conversation. */
+  external?: 'main' | 'other'
   selected: boolean
   isWaiting: boolean
-  /** A message is on its way, or work asked for in this chat goes on. */
+  /** A message is on its way in this chat. */
   isWorking: boolean
   isUnread: boolean
   at: number
@@ -100,6 +104,7 @@ export const BotSubChatRow = memo(function BotSubChatRow({
   const [moreMounted, setMoreMounted] = useState(false)
   const sessionIds = useMemo(() => (chat.sessionId ? [chat.sessionId] : []), [chat.sessionId])
   const subagents = useBadgeSubagents(sessionIds, away)
+  const sessionPrefetch = useSessionPrefetch(chat.sessionId ?? null, !away && !selected)
   const draftId = botChatDraftId(botId, chat)
   const hasDraft = useDraftedSelector((ids) => !selected && ids.has(draftId), false)
   const status = botChatStatus(summary, {
@@ -117,6 +122,7 @@ export const BotSubChatRow = memo(function BotSubChatRow({
         isDefault={isDefault}
         openChatCount={openChatCount}
         away={away}
+        external={external}
         onRename={() => onRename(chat)}
         onSetDefault={() => onSetDefault(chat)}
         onArchive={() => onArchive(chat)}
@@ -133,9 +139,13 @@ export const BotSubChatRow = memo(function BotSubChatRow({
       tabIndex={-1}
       title={title}
       aria-current={selected ? 'page' : undefined}
+      onPointerEnter={sessionPrefetch.onPointerEnter}
+      onPointerLeave={sessionPrefetch.onPointerLeave}
+      onPointerDown={sessionPrefetch.onPointerDown}
       onClick={(event) => {
         // The click that ends a drag, which the list has dealt with.
         if (event.defaultPrevented) return
+        sessionPrefetch.cancel()
         useBotsStore.getState().showChat(botId, chat.id)
         openBot(botId)
       }}

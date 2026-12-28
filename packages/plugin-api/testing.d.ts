@@ -226,7 +226,7 @@ export interface PluginHarnessOptions {
   credentials?: Record<string, Record<string, string>>
   /** Initial persisted plugin storage entries. */
   storage?: Record<string, unknown>
-  /** Initial UI locale returned by `app.locale` (default `"en"`). */
+  /** The computer's language, returned by `app.locale` (default `"en"`). */
   locale?: PluginLocale
   /** Initial color mode returned by `app.colorMode` (default `"light"`). */
   colorMode?: 'light' | 'dark' | null
@@ -452,6 +452,13 @@ export interface PluginTestHarness {
     | { kind: 'view'; view: string; params: Record<string, string>; clicked: boolean }
     | { kind: 'session'; id: string }
     | { kind: 'artifact'; id: string }
+    | {
+        kind: 'compose'
+        text?: string
+        project?: string | null
+        workflowId?: string
+        focus: boolean
+      }
     | { kind: 'url'; url: string }
     | { kind: 'file'; project: string; path: string }
   >

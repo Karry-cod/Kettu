@@ -1,7 +1,7 @@
-// A library server's tools that changed since the user accepted them: the tag on its row, the
-// line on its Tools tab and the window that says what changed in each and accepts them.
+// A library server's tools that changed since the user accepted them: the tag on its row and the
+// window that says what changed in each and accepts them.
 
-import { ArrowRight01Icon, Tick02Icon } from '@hugeicons/core-free-icons'
+import { ArrowRight01Icon, PlugSocketIcon, Tick02Icon } from '@hugeicons/core-free-icons'
 import {
   Fragment,
   useEffect,
@@ -30,20 +30,20 @@ import {
   type ToolParam,
 } from '@shared/mcp-tool-notes'
 import { Icon } from '@renderer/components/affect/app-shell'
-import { Dialog } from '@renderer/components/ui/dialog'
 import { Skeleton } from '@renderer/components/ui/skeleton'
-import { SetButton } from '@renderer/features/settings/controls'
-import {
-  SettingsDialogBody,
-  SettingsDialogContent,
-  SettingsDialogFooter,
-  SettingsDialogHeader,
-} from '@renderer/features/settings/settings-dialog'
-import { monthDay } from '@renderer/lib/format'
 import { errorMessage } from '@renderer/lib/host'
 import { rowGlide } from '@renderer/lib/row-glide'
-import { useHostScope } from '@renderer/stores/host-scope'
+import { HostScopeContext, scopeOfHost, useHostScope } from '@renderer/stores/host-scope'
 import { useMcpToolChanges } from './hooks'
+import {
+  GlyphTile,
+  MarketDialog,
+  MarketDialogBody,
+  MarketDialogError,
+  MarketDialogFoot,
+  MarketDialogHead,
+} from './market-dialog'
+import { MarketButton } from './market-ui'
 import './mcp-tool-changes.css'
 
 const glideTools = rowGlide('.k-mcp-change__row')
@@ -59,51 +59,37 @@ export function McpToolChangesTag({ changes }: { changes: McpToolChanges }) {
   )
 }
 
-/** The Tools tab's line about the changes, with the button that opens them. */
-export function McpToolChangesBanner({
-  changes,
-  review,
-}: {
-  changes: McpToolChanges
-  review(): void
-}) {
-  const { t } = useTranslation('marketplace')
-  const count = changedCount(changes)
-  const key =
-    changes.guard === 'hold'
-      ? 'mcp.page.heldBanner'
-      : changes.guard === 'note'
-        ? 'mcp.page.noteBanner'
-        : 'mcp.page.byAgentBanner'
-  return (
-    <div className="k-mcp-held" role="status">
-      <span>{t(key, { count, date: monthDay(changes.since) })}</span>
-      <SetButton size="sm" variant="secondary" onClick={review}>
-        {t('mcp.page.reviewChanges')}
-      </SetButton>
-    </div>
-  )
-}
-
 export function McpToolChangesDialog({
   server,
   changes,
+  hostId,
   open,
   onOpenChange,
 }: {
   server: Pick<MarketServer, 'id' | 'title'>
   changes: McpToolChanges | null
+  /** Explicit host owning `server` when opened outside a `HostScopeContext` (e.g. a session popover). */
+  hostId?: string | null
   open: boolean
   onOpenChange(open: boolean): void
 }) {
+  const contextScope = useHostScope()
+  const scope =
+    !open || hostId === undefined || hostId === contextScope.hostId
+      ? contextScope
+      : scopeOfHost(hostId)
   return (
-    <Dialog protected surface="install" open={open} onOpenChange={onOpenChange}>
-      <SettingsDialogContent className="k-mcp-changes-dialog sm:max-w-160">
-        {open && (
-          <ChangesForm server={server} changes={changes} onDone={() => onOpenChange(false)} />
-        )}
-      </SettingsDialogContent>
-    </Dialog>
+    <HostScopeContext.Provider value={scope}>
+      <MarketDialog
+        surface="install"
+        width="broad"
+        className="k-mcp-changes-dialog"
+        open={open}
+        onOpenChange={onOpenChange}
+      >
+        <ChangesForm server={server} changes={changes} onDone={() => onOpenChange(false)} />
+      </MarketDialog>
+    </HostScopeContext.Provider>
   )
 }
 
@@ -170,14 +156,15 @@ function ChangesForm({
   // With the last tool accepted the server has no changes any more, and so no guard to name.
   const [firstGuard] = useState(changes?.guard ?? 'hold')
   const guard = changes?.guard ?? firstGuard
+  const serverId = changes?.serverId || server.id
   // The session's popover opens the window with the changes as they were then; the host tells of
   // every later one, and of a tool that changes once more while it waits.
-  const told = useMcpToolChanges(server.id)
+  const told = useMcpToolChanges(serverId)
   const [reads, readAgain] = useReducer((count: number) => count + 1, 0)
   const revision = JSON.stringify([changes, told, reads])
   useEffect(() => {
     let live = true
-    request('market.mcpToolDiff', { serverId: server.id })
+    request('market.mcpToolDiff', { serverId })
       .then((found) => {
         if (!live) return
         setReadError(null)
@@ -187,7 +174,7 @@ function ChangesForm({
     return () => {
       live = false
     }
-  }, [request, server.id, revision])
+  }, [request, serverId, revision])
 
   const groups = GROUPS.map((kind) => ({
     kind,
@@ -203,7 +190,7 @@ function ChangesForm({
     setError(null)
     try {
       await request('market.acceptMcpTools', {
-        serverId: server.id,
+        serverId,
         names,
         ...(shown.length > 0 ? { shown } : {}),
       })
@@ -228,20 +215,22 @@ function ChangesForm({
 
   return (
     <>
-      <SettingsDialogHeader
+      <MarketDialogHead
+        tile={<GlyphTile icon={PlugSocketIcon} />}
         title={
           shown
             ? t('mcp.changes.titleCount', { name: server.title, count: listed.length })
             : t('mcp.changes.title', { name: server.title })
         }
-      >
-        {shown
-          ? t(`mcp.changes.guard.${guard}`, { tally })
-          : !readError && !tools && t('mcp.changes.loading')}
-      </SettingsDialogHeader>
-      <SettingsDialogBody className="k-mcp-changes">
+        line={
+          shown
+            ? t(`mcp.changes.guard.${guard}`, { tally })
+            : !readError && !tools && t('mcp.changes.loading')
+        }
+      />
+      <MarketDialogBody>
         {readError ? (
-          <p className="k-mcp-warning">{t('mcp.changes.readFailed', { error: readError })}</p>
+          <MarketDialogError>{t('mcp.changes.readFailed', { error: readError })}</MarketDialogError>
         ) : !tools ? (
           <div aria-busy="true" className="k-mcp-changes__loading">
             {['w-2/5', 'w-3/5', 'w-1/3', 'w-1/2'].map((width) => (
@@ -281,23 +270,14 @@ function ChangesForm({
             ))}
           </div>
         )}
-      </SettingsDialogBody>
-      {error && (
-        <p className="k-mcp-warning k-mcp-changes__error" role="alert">
-          {error}
-        </p>
-      )}
-      <SettingsDialogFooter>
-        {!finished && (
-          <SetButton size="md" variant="ghost" onClick={onDone}>
-            {t('mcp.changes.later')}
-          </SetButton>
-        )}
-        <SetButton
-          size="md"
-          variant="primary"
-          loading={acceptingAll}
-          disabled={!finished && (!shown || busy.size > 0) && !acceptingAll}
+        <MarketDialogError>{error}</MarketDialogError>
+      </MarketDialogBody>
+      <MarketDialogFoot>
+        {!finished && <MarketButton onClick={onDone}>{t('mcp.changes.later')}</MarketButton>}
+        <MarketButton
+          look="main"
+          busy={acceptingAll}
+          disabled={!finished && (!shown || busy.size > 0)}
           onClick={finished ? onDone : () => void acceptAll()}
         >
           {finished
@@ -305,8 +285,8 @@ function ChangesForm({
             : left.length < listed.length
               ? t('mcp.changes.acceptRest', { count: left.length })
               : t('mcp.changes.acceptAll')}
-        </SetButton>
-      </SettingsDialogFooter>
+        </MarketButton>
+      </MarketDialogFoot>
     </>
   )
 }
@@ -374,10 +354,8 @@ function ToolChange({
               {t('mcp.changes.accepted')}
             </span>
           ) : (
-            <SetButton
-              size="sm"
-              variant="secondary"
-              loading={busy}
+            <MarketButton
+              busy={busy}
               aria-label={t('mcp.changes.acceptOne', { name: diff.name })}
               onClick={(event) => {
                 const button = event.currentTarget
@@ -389,7 +367,7 @@ function ToolChange({
               }}
             >
               {t('mcp.changes.accept')}
-            </SetButton>
+            </MarketButton>
           )}
         </div>
       </div>

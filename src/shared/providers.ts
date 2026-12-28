@@ -26,16 +26,18 @@ export type ProviderCatalogGroup = 'partner' | 'common' | 'coding_plan' | 'more'
 
 export type ProviderKind = 'preset' | 'custom' | 'local' | 'plugin'
 
-export type ModelReasoningLevel = 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
-
-export const MODEL_REASONING_LEVELS: readonly ModelReasoningLevel[] = [
+export const MODEL_REASONING_LEVELS = [
   'none',
   'low',
   'medium',
   'high',
   'xhigh',
   'max',
-]
+  'ultra',
+  'persistent',
+] as const
+
+export type ModelReasoningLevel = (typeof MODEL_REASONING_LEVELS)[number]
 
 /** Price per million tokens in the provider's own currency without conversion. */
 export interface ModelPrice {
@@ -49,6 +51,20 @@ export interface ModelPrice {
   cacheRead?: number
   /** Cache write tokens per 1M tokens when priced separately. */
   cacheWrite?: number
+}
+
+/**
+ * What the company that makes a model says about it. The provider's own prices and limits may
+ * differ, so it is only shown, as a reference: nothing is counted or launched with it.
+ */
+export interface ModelMakerFacts {
+  /** The maker's list price. */
+  price?: ModelPrice
+  maxOutputTokens?: number
+  reasoning?: boolean
+  reasoningLevels?: readonly ModelReasoningLevel[]
+  /** Whether the model reads images. */
+  images?: boolean
 }
 
 export type ProviderModelSource = 'preset' | 'synced' | 'custom'
@@ -72,6 +88,8 @@ export interface ProviderModel {
   contextWindow: number | null
   /** True when `contextWindow` comes from public model data, not from the provider or the user. */
   contextFilled?: boolean
+  /** Codex runs the model with a window of its own instead. Sent by the host and never stored. */
+  codexKeepsWindow?: true
   /** Maximum output tokens when known. */
   maxOutputTokens?: number | null
   /** Whether this model supports reasoning / extended thinking. */
@@ -103,6 +121,8 @@ export interface ProviderModel {
   onlyTicked?: boolean
   /** The fields the user edited, kept by the host. Read it through `modelEdits`. */
   edits?: ModelEdits
+  /** Sent by the host from public model data and never stored; absent for a model it does not know. */
+  makerFacts?: ModelMakerFacts
   /** What the provider last said about the edited fields, kept by the host. */
   reported?: Partial<
     Pick<ProviderModel, 'name' | 'contextWindow' | 'price' | 'reasoning' | 'reasoningLevels'>
@@ -187,6 +207,7 @@ export type ProviderConnectionState =
 export type ProviderErrorKind =
   | 'auth_invalid'
   | 'auth_forbidden'
+  | 'region_blocked' // the server refuses where the request comes from, whatever the key
   | 'insufficient_balance'
   | 'rate_limited'
   | 'invalid_address'
@@ -250,6 +271,26 @@ export interface ProviderPresetRoute {
   endpoints: ProviderEndpoints
 }
 
+/** A figure of a partner's strip, such as "97%" above "Uptime". */
+export interface ProviderPresetBannerFact {
+  value: string
+  label: string
+  zhLabel?: string
+}
+
+/** The strip across the partner cards that a partner can have in place of a card of its own. */
+export interface ProviderPresetBanner {
+  text: string
+  zhText?: string
+  /** A second, quieter line. */
+  note?: string
+  zhNote?: string
+  /** What the ticket at the end says, for example a discount. */
+  offer?: string
+  zhOffer?: string
+  facts?: readonly ProviderPresetBannerFact[]
+}
+
 export interface ProviderPreset {
   id: string
   name: string
@@ -267,6 +308,8 @@ export interface ProviderPreset {
   /** Short one-line description (shown on partner cards or catalog hints). */
   description?: string
   zhDescription?: string
+  /** Shown in place of the partner card; the card's own fields stay for clients that do not know it. */
+  banner?: ProviderPresetBanner
   /** Optional tooltip hint explaining the preset's API domain (shown beside the address). */
   endpointHint?: string
   zhEndpointHint?: string
@@ -487,6 +530,7 @@ export interface ProviderDiscoveredModel {
   protocols?: readonly ProviderProtocol[]
   /** What the provider charges, when its listing says so. */
   price?: ModelPrice
+  makerFacts?: ModelMakerFacts
 }
 
 export type ProviderTestOutcome =
@@ -779,14 +823,7 @@ export function isProviderAuthKind(value: unknown): value is ProviderAuthKind {
 }
 
 export function isModelReasoningLevel(value: unknown): value is ModelReasoningLevel {
-  return (
-    value === 'none' ||
-    value === 'low' ||
-    value === 'medium' ||
-    value === 'high' ||
-    value === 'xhigh' ||
-    value === 'max'
-  )
+  return (MODEL_REASONING_LEVELS as readonly unknown[]).includes(value)
 }
 
 const IPV4_LOOPBACK = /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/

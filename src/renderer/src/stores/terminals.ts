@@ -275,7 +275,13 @@ function upsert(info: TerminalInfo, announceArrival = true): void {
   if (info.owner && info.commandHeld && before && !before.commandHeld) {
     agentTerminalArrived(panel, info.id, info.owner)
   }
-  replyRunInfo(info.id, info.busy, info.exitCode, info.commandHeld === true)
+  replyRunInfo(
+    info.id,
+    info.busy,
+    info.exitCode,
+    info.commandHeld === true,
+    info.commandCompleted === true,
+  )
   const signIn = signIns.get(info.id)
   if (signIn) {
     if (info.busy) {
@@ -580,9 +586,23 @@ export function initTerminals(): void {
 
 /**
  * Lists a project's terminals, for example after a reload of the window. False when the list
- * fails, which the side panel that asked, if any, shows.
+ * fails, which the side panel that asked, if any, shows. When `onlyIfRunning` is set, skips
+ * querying this computer's terminal host if it has not started yet so opening non-terminal panels
+ * never spawns `terminal-host`.
  */
-export async function loadTerminals(projectPath: string, panel?: string): Promise<boolean> {
+export async function loadTerminals(
+  projectPath: string,
+  panel?: string,
+  options?: { onlyIfRunning?: boolean },
+): Promise<boolean> {
+  if (
+    options?.onlyIfRunning &&
+    hostOfPath(projectPath) === null &&
+    typeof window.kettu?.terminals?.running === 'function' &&
+    !(await window.kettu.terminals.running())
+  ) {
+    return true
+  }
   try {
     const list = await terminals('terminals.list', { projectPath })
     if (!Array.isArray(list)) return false
@@ -707,9 +727,11 @@ export async function assignTerminals(projectPath: string, sessionId: string): P
   }
 }
 
-/** Whether closing `t` would stop a command that is still running. */
-export function isRunningTerminal(t: Pick<TerminalState, 'busy' | 'exitCode' | 'stale'>): boolean {
-  return !t.stale && t.busy && t.exitCode === null
+/** Whether closing `t` would stop a command that is still running or not yet confirmed idle. */
+export function isRunningTerminal(
+  t: Pick<TerminalState, 'busy' | 'commandPending' | 'exitCode' | 'stale'>,
+): boolean {
+  return !t.stale && (t.busy || t.commandPending === true) && t.exitCode === null
 }
 
 /** The terminals of these sessions with a command running, as their store last heard. */
@@ -931,6 +953,7 @@ function markStale(test: (id: string) => boolean): void {
           ...t,
           stale: true,
           busy: false,
+          commandPending: undefined,
           waiting: null,
           waitingSource: null,
           control: IDLE_CONTROL,

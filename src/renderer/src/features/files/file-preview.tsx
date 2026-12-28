@@ -51,6 +51,7 @@ import { compareVersions } from '@shared/market-publish'
 import { TEXT_ENCODING_NAMES } from '@shared/text-encoding'
 import {
   DOCX_TYPE,
+  isTooLargeToShow,
   MEDIA_DOCUMENT_NAME,
   mediaGrantVersion,
   OFFICE_PREVIEW_LIMIT,
@@ -75,6 +76,7 @@ import {
   PaneIcon,
   PanelButton,
 } from '@renderer/features/shell/panel-button'
+import { openComputerSettings } from '@renderer/features/settings/host-sections'
 import { createShellResizeDeferrer } from '@renderer/features/shell/shell-resize'
 import { usePreviewChoice } from '@renderer/features/slots/preview-choice'
 import { FileSlot, PreviewChoiceMenu } from '@renderer/features/slots/preview-slot'
@@ -85,11 +87,12 @@ import {
   downloadProjectFile,
   transferHostIdOf,
 } from '@renderer/stores/transfers'
-import { openSettings, openSettingsItem, panelSession } from '@renderer/stores/view'
+import { panelSession } from '@renderer/stores/view'
 import { useWebHostStore } from '@renderer/stores/web-host'
 import { bytes, clock } from '@renderer/lib/format'
 import { errorMessage } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
+import { i18n } from '@renderer/lib/i18n'
 import { fileManagerName, formatShortcut, isMod, isWeb } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import { playerFailure } from '@renderer/features/session/media/failure'
@@ -144,7 +147,8 @@ import { isHtmlFile, previewHtml, useHtmlPreview } from './html-preview'
 import { EncodingPassedOver, EncodingSubmenu } from './encoding-menu'
 import { fileQuote, linesPassage, selectedPassage, type FilePassage } from './file-quote'
 import { mentionPaths, quoteInComposer, useComposerTarget } from './mention-lines'
-import { sendFileSelectionNote, useNoteSendAvailability } from './file-note-send'
+import type { PassageAt } from './passage-actions'
+import { askAboutPassage, usePassageComment } from './passage-send'
 import { resolveFilePath } from './file-location'
 import { rootFileDisplayPath } from './multi-root'
 import { copyPaths } from './operations'
@@ -161,6 +165,9 @@ const SheetStage = lazyPart(() => import('./sheet-viewer'))
 const PptxStage = lazyPart(() => import('./pptx-viewer'))
 const MarkdownReader = lazyPart(() => import('./markdown-reader'))
 const SelectionActions = lazyPart(() => import('./selection-actions'))
+const PassageActions = lazyPart(() =>
+  import('./passage-actions').then((module) => ({ default: module.PassageActions })),
+)
 
 /** The picture's controls and zoom, which its stage hands up to the header. */
 export interface Picture {
@@ -262,9 +269,10 @@ export function FilePreview({
     at: AnchorBox
   } | null>(null)
   const activeDraftPop = draftPop?.tabId === file.path ? draftPop : null
+  const floatingChatOpen = floatingChat.active && !!floatingChat.sessionId
+  const send = usePassageSend(projectPath, panel, file)
   const isCodeSelectionTrackable =
-    floatingChat.active &&
-    !!floatingChat.sessionId &&
+    (floatingChatOpen || send.actions.canComment || send.actions.agent !== null) &&
     !file.agent &&
     file.content?.kind === 'text' &&
     !rendered(file, source) &&
@@ -272,10 +280,19 @@ export function FilePreview({
   const [codeToolbar, setCodeToolbar] = useState<{
     passage: FilePassage
     rect: AnchorRect
+    place: { at: PassageAt; width: number }
   } | null>(null)
   const activeCodeToolbar = isCodeSelectionTrackable ? codeToolbar : null
 
-  // Track text selections in the code editor during fullscreen preview to float Ask Agent / Quote.
+  // While a comment on code is written its words keep their place.
+  const writingCode = useRef(false)
+  const closeCodeToolbar = () => {
+    writingCode.current = false
+    setCodeToolbar(null)
+  }
+
+  // Track text selections in the code editor to float Comment and Ask beside them, or the floating
+  // chat's own actions during fullscreen preview.
   useEffect(() => {
     if (!isCodeSelectionTrackable) return
     const container = root.current
@@ -284,6 +301,7 @@ export function FilePreview({
     let dragging = false
 
     const read = () => {
+      if (writingCode.current) return
       if (dragging || document.activeElement?.closest('.cm-panel')) {
         setCodeToolbar(null)
         return
@@ -294,7 +312,7 @@ export function FilePreview({
         return
       }
       const rect = measureCodeSelectionRect(container)
-      setCodeToolbar(rect ? { passage, rect } : null)
+      setCodeToolbar(rect ? { passage, rect, place: placeIn(bodyRef.current, rect) } : null)
     }
 
     const schedule = () => {
@@ -304,7 +322,11 @@ export function FilePreview({
 
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target instanceof Node ? event.target : null
-      if (target instanceof HTMLElement && target.closest('[data-preview-selection-toolbar]')) {
+      if (writingCode.current) return
+      if (
+        target instanceof Element &&
+        target.closest('[data-preview-selection-toolbar], .ads-selbar')
+      ) {
         return
       }
       if (target && bodyRef.current?.contains(target)) {
@@ -321,6 +343,7 @@ export function FilePreview({
 
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return
+      if (writingCode.current) return
       setCodeToolbar((current) => {
         if (!current) return null
         event.preventDefault()
@@ -329,7 +352,7 @@ export function FilePreview({
     }
 
     const onSelectionChange = () => {
-      if (dragging) return
+      if (dragging || writingCode.current) return
       const passage = passageIn(container, projectPath, file, source)
       if (!passage) setCodeToolbar(null)
     }
@@ -757,7 +780,23 @@ export function FilePreview({
             }
           />
         )}
-        {activeCodeToolbar && (
+        {activeCodeToolbar && !floatingChatOpen && (
+          <PartBoundary>
+            <PassageActions
+              key={`${activeCodeToolbar.passage.lines?.join('-')}:${activeCodeToolbar.passage.text}`}
+              {...send.actions}
+              passage={activeCodeToolbar.passage}
+              {...activeCodeToolbar.place}
+              onAsk={(passage) => {
+                closeCodeToolbar()
+                send.actions.onAsk(passage)
+              }}
+              onWriting={() => (writingCode.current = true)}
+              onClose={closeCodeToolbar}
+            />
+          </PartBoundary>
+        )}
+        {activeCodeToolbar && floatingChatOpen && (
           <PreviewSelectionToolbar
             rect={activeCodeToolbar.rect}
             containerRef={bodyRef}
@@ -795,6 +834,9 @@ export function FilePreview({
   )
 }
 
+/** The height a comment's card takes, with the gap over it. */
+const COMMENT_CARD_ROOM = 150
+
 /** The file as the bar and a quote name it: under its folder's name when outside the project. */
 function displayPathOf(projectPath: string, file: OpenFile): string {
   if (file.agent) return file.relativePath ?? file.path
@@ -827,6 +869,15 @@ function passageIn(
   if (read) return read
   const text = selection.toString().trim()
   return text ? { lines: null, text } : null
+}
+
+/** Where selected code lies in the file's body, with room under it for the comment's card. */
+function placeIn(body: HTMLElement | null, rect: AnchorRect): { at: PassageAt; width: number } {
+  const box = body?.getBoundingClientRect() ?? { left: 0, top: 0, width: 0, height: 0 }
+  const y = rect.top - box.top
+  const height = Math.max(0, Math.min(rect.bottom - rect.top, box.height - y - COMMENT_CARD_ROOM))
+  const at = { x: rect.left - box.left, y, width: rect.right - rect.left, height, range: null }
+  return { at, width: box.width }
 }
 
 /** Measures the viewport rect of the active CodeMirror selection clamped to its scroll viewport. */
@@ -1071,8 +1122,13 @@ function NextStep({
 function openOutside(open: (path: string) => Promise<void>, projectPath: string, path: string) {
   const resolved = resolveFilePath(projectPath, path).absolutePath ?? path
   const target = toLocalDesktopPath(resolved, projectPath)
-  if (!target) return
-  open(target).catch((failure: unknown) => toast(errorMessage(failure)))
+  if (!target) {
+    toast(i18n.t('files:preview.openFailed'), undefined, { tone: 'warning' })
+    return
+  }
+  open(target).catch((failure: unknown) =>
+    toast(errorMessage(failure), undefined, { tone: 'warning' }),
+  )
 }
 
 /** Downloads a resolved open-file target using its workspace root and relative (or agent) path. */
@@ -1304,13 +1360,7 @@ function BinaryFile({
         title={t('preview.oldHostTitle', { name: host.name })}
         description={t('preview.oldHostDescription', { version: host.version })}
       >
-        <button
-          type="button"
-          className="kp-btn"
-          onClick={() =>
-            hostId === null ? openSettings('hosts') : openSettingsItem('hosts', hostId)
-          }
-        >
+        <button type="button" className="kp-btn" onClick={() => openComputerSettings(hostId)}>
           {t('preview.oldHostOpen', { name: host.name })}
         </button>
       </Notice>
@@ -1374,8 +1424,15 @@ function FileReader({
   const { root: fileRoot, path: relPath } = resolveOpenFileTarget(projectPath, file)
   // The agent's own folder is read without media, so its images stay text.
   const preview = useMemo(
-    () => (file.agent ? null : { projectPath: fileRoot, path: relPath }),
-    [file.agent, fileRoot, relPath],
+    () =>
+      file.agent
+        ? null
+        : {
+            projectPath: fileRoot,
+            path: relPath,
+            ...(file.sessionId && { sessionId: file.sessionId }),
+          },
+    [file.agent, file.sessionId, fileRoot, relPath],
   )
   const send = usePassageSend(projectPath, panel, file)
   const handleOpenFileLink = useCallback(
@@ -1444,7 +1501,7 @@ function usePassageSend(projectPath: string, panel: string, file: OpenFile) {
   const sessionId = panelSession(panel)
   const composerTarget = useComposerTarget(panel)
   const floatingChat = usePreviewFloatingChat()
-  const availability = useNoteSendAvailability(sessionId)
+  const comment = usePassageComment(sessionId, path)
   const summary = useSessionsStore((s) => (sessionId ? s.byId[sessionId] : undefined))
   const agent = useMemo(() => {
     if (!summary || (!composerTarget && !floatingChat.active) || file.agent) return null
@@ -1461,21 +1518,11 @@ function usePassageSend(projectPath: string, panel: string, file: OpenFile) {
     actions: {
       path,
       agent,
-      canComment: availability.canSend && !file.agent,
-      queued: availability.canSend && availability.mode === 'queue',
+      canComment: comment.canComment && !file.agent,
+      queued: comment.queued,
       onSelect: (passage: FilePassage | null) =>
         passage ? readerPassages.set(key, passage) : readerPassages.delete(key),
-      onComment: async (passage: FilePassage, note: string) => {
-        if (!sessionId) throw new Error(t('note.disabled.noSession'))
-        const result = await sendFileSelectionNote({
-          sessionId,
-          path,
-          passage,
-          note,
-          optimistic: availability.canSend && availability.mode === 'send',
-        })
-        if (result.outcome === 'queued') toast(t('note.queuedToast'))
-      },
+      onComment: comment.onComment,
       onAsk: (passage: FilePassage) => {
         if (floatingChat.active && floatingChat.sessionId) {
           const { limitReached } = addPreviewChatContext(
@@ -1494,9 +1541,7 @@ function usePassageSend(projectPath: string, panel: string, file: OpenFile) {
           return
         }
         if (!composerTarget) return
-        const missed = quoteInComposer(composerTarget, fileQuote(path, passage))
-        if (missed === 'no-composer') toast(t('tree.noComposer'))
-        else if (missed === 'full') toast(t('composer:attachments.limit'))
+        askAboutPassage(composerTarget, path, passage)
       },
     },
   }
@@ -1555,7 +1600,7 @@ function FileDocument({
       />
     )
   }
-  const tooLarge = grant.tooLarge || (kind !== 'pdf' && grant.size > OFFICE_PREVIEW_LIMIT)
+  const tooLarge = isTooLargeToShow(grant)
   if (tooLarge || failure) {
     const [title, text] = tooLarge
       ? tooLargeText(t, kind, grant.size)
@@ -1761,6 +1806,7 @@ function FileMedia({
           <video
             src={grant.url}
             controls
+            playsInline
             preload="metadata"
             aria-label={name}
             onLoadedMetadata={(event) => {
@@ -1904,7 +1950,7 @@ export function Notice({
   children,
 }: {
   title: string
-  description: string
+  description?: string
   /** Its next step, a button. */
   children?: ReactNode
 }) {

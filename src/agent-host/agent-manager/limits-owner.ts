@@ -4,6 +4,8 @@
 
 import { createHash } from 'node:crypto'
 import type { AgentSessionHooks } from './deps'
+import { busySessionCount } from './hidden-activity'
+import { RenewalDueError } from '../vendor-usage/stored-sign-in'
 import type { Slot } from './slot'
 
 /** How many reads one refresh makes at most when the account keeps changing under them. */
@@ -48,6 +50,7 @@ function dropReadings(slot: Slot): void {
   slot.limitsReadAt = 0
   slot.limitsError = null
   slot.limitsErrorAction = null
+  slot.limitsAwaitRun = false
   slot.resets = null
   slot.resetsError = null
   slot.resetsReadAt = 0
@@ -127,7 +130,7 @@ export function runsOnOldAccount(slot: Slot): boolean {
  * so with one the process counts as the old account's until it is replaced.
  */
 export function processMoved(slot: Slot, hooks: AgentSessionHooks): void {
-  if ((hooks.busySessions ?? hooks.liveSessions)(slot.id) === 0) slot.runEpoch = slot.accountEpoch
+  if (busySessionCount(slot, hooks) === 0) slot.runEpoch = slot.accountEpoch
 }
 
 /** Whether to say that the limits of the account just switched to are being read. */
@@ -140,4 +143,15 @@ export function limitsPending(slot: Slot): boolean {
     slot.agyLimitsReason === null &&
     slot.signIn === 'signed-in'
   )
+}
+
+/**
+ * Whether a read ended only because the harness's own token is due for renewal. That is no
+ * failure: what was read before stays, with its time, until the harness runs and renews it.
+ */
+export function awaitsRun(slot: Slot, error: unknown, now: number): boolean {
+  if (!(error instanceof RenewalDueError)) return false
+  slot.limitsReadAt = now
+  slot.limitsAwaitRun = true
+  return true
 }

@@ -10,7 +10,7 @@ import type { AgentId, HarnessId, StopReason, TokenTotals } from './thread'
 import { cutText } from './whole-text'
 
 /** Every harness Kettu supports can run routines. */
-export const ROUTINE_HARNESSES: readonly HarnessId[] = HARNESS_IDS
+export const ROUTINE_HARNESSES: readonly HarnessId[] = HARNESS_IDS.filter((id) => id !== 'external')
 
 /** Whether an agent's harness can execute routines. */
 export function canRunRoutines(agentId: AgentId): boolean {
@@ -38,6 +38,7 @@ const SCOPE_ASKING_MODES: Partial<
 > = {
   'claude-code': { read: 'default', edit: 'default', commands: 'default' },
   codex: { read: 'read-only', edit: 'workspace-write', commands: 'workspace-write' },
+  codebuddy: { read: 'default', edit: 'default', commands: 'default' },
   antigravity: { read: 'default', edit: 'default', commands: 'default' },
   grok: { read: 'default', edit: 'default', commands: 'default' },
   pi: { read: 'default', edit: 'default', commands: 'default' },
@@ -46,6 +47,8 @@ const SCOPE_ASKING_MODES: Partial<
   opencode: { read: 'plan', edit: 'build', commands: 'build' },
   zcode: { read: 'plan', edit: 'edit', commands: 'build' },
   trae: { read: 'plan', edit: 'default', commands: 'default' },
+  doubao: { read: 'plan', edit: 'default', commands: 'default' },
+  'gitlab-duo': { read: 'plan', edit: 'build', commands: 'build' },
   // Its other mode asks too, so more than reading keeps the one the user chose.
   cline: { read: 'plan' },
   'fake-agent': { read: 'ask', edit: 'ask', commands: 'ask' },

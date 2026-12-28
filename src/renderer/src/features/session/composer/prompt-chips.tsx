@@ -14,7 +14,9 @@ import { isSkillCommand, isStackableCommand, type SlashCommand } from '@shared/t
 import { emitAppEvent } from '@renderer/app/events'
 import { HostPopoverTopLayer } from '@renderer/components/ui/top-layer'
 import { foldersOf } from '@renderer/features/session/composer/mentions'
+import { pickSide } from '@renderer/features/side-window/side-actions'
 import { usePane } from '@renderer/features/split/pane-context'
+import { sessionKeyForHost } from '@renderer/lib/host'
 import { onHost } from '@renderer/lib/host-paths'
 import { formatShortcut, isMod, isWeb } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
@@ -54,10 +56,12 @@ import { ChipPreview } from './chip-preview'
 import { removeAttachment } from './attachments'
 import { ChipView } from './chip-view'
 import { isSurfaceMention, mentionResolver, type BotMentionRef, type Chip } from './chips'
-import { draftQuotes, useDraftQuotes } from './draft-quotes'
+import { draftQuotes, switchSideQuote, useDraftQuotes } from './draft-quotes'
 import { useMentionSurfaces } from './mention-surfaces'
+import { draftHostMentions, useDraftHostMentions } from './host-mentions'
 import { draftModelMentions, useDraftModelMentions } from './model-mentions'
 import { useDraftMentions } from './plugin-mentions'
+import { sessionMentionHost } from './session-mentions'
 import { draftSessionMentions, useDraftSessionMentions } from './session-mentions'
 import type { ComposerEditorHandle } from './editor'
 import type { ChipHooks } from './editor-chips'
@@ -208,6 +212,7 @@ export function usePromptChips({
   const quotes = useDraftQuotes(draft)
   const sessionMentions = useDraftSessionMentions(draft)
   const modelMentions = useDraftModelMentions(draft)
+  const hostMentions = useDraftHostMentions(draft)
   // Narrow bot subscription to mention metadata so bot status/activity updates keep `chipContext` stable.
   const botsMetaKey = useBotsStore((s) => {
     let key = ''
@@ -250,6 +255,13 @@ export function usePromptChips({
       draftModelMentions(draft).find((item) => item.id === id) ??
       null,
     [draft, modelMentions],
+  )
+  const resolveHost = useMemo(
+    () => (id: string) =>
+      hostMentions.find((item) => item.id === id) ??
+      draftHostMentions(draft).find((item) => item.id === id) ??
+      null,
+    [draft, hostMentions],
   )
   const exclusiveNames = useMemo(
     () => commands.filter((c) => !isSkillCommand(c)).map((c) => c.name),
@@ -320,17 +332,22 @@ export function usePromptChips({
   const links = useLinkOpener(panelBrowserSession(panel))
   const open = (chip: Chip, meta?: { element: HTMLElement; part?: string }) => {
     setHover(null)
-    if (chip.kind === 'command' || chip.kind === 'skill') return
+    if (chip.kind === 'command' || chip.kind === 'skill' || chip.kind === 'host') return
     if (chip.kind === 'model') {
       if (meta?.element) onOpenModelChip?.(chip.model, meta.element, meta.part)
       return
     }
     if (chip.kind === 'quote') {
-      if (sessionId && chip.quote.entryId) {
+      const { side } = chip.quote
+      // A side chat's quote opens it again, and a quote in one shows where the main chat says it.
+      const of = chip.quote.sessionId ?? sessionId
+      if (side) {
+        if (sessionId) pickSide(sessionId, side.sessionId)
+      } else if (of && chip.quote.entryId) {
         emitAppEvent({
           kind: 'reveal-passage',
-          sessionId,
-          paneId,
+          sessionId: of,
+          paneId: of === sessionId ? paneId : null,
           entryId: chip.quote.entryId,
           start: chip.quote.start ?? 0,
           end: chip.quote.end ?? 0,
@@ -340,10 +357,12 @@ export function usePromptChips({
       return
     }
     if (chip.kind === 'session') {
-      const summary = useSessionsStore.getState().byId[chip.session.sessionId]
-      const targetPath =
-        summary?.projectPath ?? onHost(chip.session.clientHostId ?? null, chip.session.projectPath)
-      openSession(chip.session.sessionId, targetPath)
+      const targetHost = sessionMentionHost(chip.session)
+      const targetId =
+        sessionKeyForHost(chip.session.sessionId, targetHost) ?? chip.session.sessionId
+      const summary = useSessionsStore.getState().byId[targetId]
+      const targetPath = summary?.projectPath ?? onHost(targetHost, chip.session.projectPath)
+      openSession(targetId, targetPath)
       return
     }
     if (chip.kind === 'bot') {
@@ -413,6 +432,7 @@ export function usePromptChips({
       resolveQuote,
       resolveSession,
       resolveModel,
+      resolveHost,
       githubRepo,
       githubRepos,
       onHover: (chip, element) => handlers.current.onHover(chip, element),
@@ -432,6 +452,7 @@ export function usePromptChips({
       resolveQuote,
       resolveSession,
       resolveModel,
+      resolveHost,
       githubRepo,
       githubRepos,
       pasted,
@@ -547,6 +568,10 @@ export function usePromptChips({
                     hostId={hostId}
                     inSession={!!panelBrowserSession(panel) && !isWeb}
                     onOpen={() => open(hover.chip)}
+                    onSwitch={(id) => {
+                      setHover(null)
+                      switchSideQuote(draft, id)
+                    }}
                   />
                 )}
               </Popover.Popup>

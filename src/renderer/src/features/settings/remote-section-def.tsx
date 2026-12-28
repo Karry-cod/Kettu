@@ -2,7 +2,7 @@ import { useEffect } from 'react'
 import { Wifi01Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { useHostContext, useHostHas } from '@renderer/lib/host-features'
-import { isHosted, isMac, isWeb, isWindows } from '@renderer/lib/platform'
+import { isHosted, isWeb } from '@renderer/lib/platform'
 import { shouldShowSyncRelayPushRow, useConfigSyncStore } from '@renderer/stores/config-sync'
 import { useRemoteDesktopRows } from '@renderer/features/remote-desktop/settings-rows'
 import { useHostScope } from '@renderer/stores/host-scope'
@@ -14,7 +14,7 @@ import {
 } from '@renderer/stores/remote-data-services'
 import { openSettingsItem, useViewStore } from '@renderer/stores/view'
 import { useWebHostStore } from '@renderer/stores/web-host'
-import type { GroupDef, RowDef, SectionDef } from './model'
+import { systemHas, type GroupDef, type RowDef, type SectionDef } from './model'
 import { DevicePage } from './remote-device'
 import { DirectPortField, FoundAddresses, ListenPlaces, OwnAddresses } from './remote-direct'
 import {
@@ -98,7 +98,9 @@ export function useRemoteSection(): SectionDef {
   const cloudOff = useCloudOffHere()
   const isLocalDesktop = !isWeb && hostId === null
   const active = useViewStore((s) => s.settings.open && s.settings.section === 'remote')
-  const remoteDesktopRows = useRemoteDesktopRows(isLocalDesktop && (isMac || isWindows))
+  const remoteDesktopRows = useRemoteDesktopRows(
+    isLocalDesktop && systemHas('remote.remote-desktop'),
+  )
   useEffect(() => {
     if (!active || !isLocalDesktop) return
     void loadHosts()
@@ -121,7 +123,7 @@ export function useRemoteSection(): SectionDef {
     enabled && discoverableReadOnly && hostKindKnown ? (
       <GroupNote>
         {t(
-          isWeb && isDaemon
+          isWeb && hostId === null && isDaemon
             ? hostName
               ? 'remote.cliGuide.discoverableWeb'
               : 'remote.cliGuide.discoverableWebGeneric'
@@ -242,6 +244,7 @@ export function useRemoteSection(): SectionDef {
             item: {
               name: t('remote.relay.overrides.name'),
               description: t('remote.relay.overrides.dialogDescription'),
+              keywords: t('remote.relay.overrides.keywords'),
             },
             group: relayGroup,
             here: true,

@@ -441,7 +441,9 @@
   min-width: 0;
   height: calc(28px * var(--ui-scale));
 }
-.kp-head__main > * {
+/* In the title row the tabs take a press, and what is between and after them drags the window. */
+.kp-head:not(.app-region-drag) .kp-head__main > *,
+.kp-head__main :is(.kp-stab, .kp-stab-place) {
   -webkit-app-region: no-drag;
 }
 .kp-head__tools {
@@ -836,7 +838,7 @@
 }
 /* Reserve the full right-side close slot on all closable and editing tabs so short names never
    collide with the close button and switching tabs never shifts text horizontally. */
-.kp-stab:is(:has(.kp-stab__x), [data-editing]) .kp-stab__btn {
+.kp-stab:is([data-closable], [data-editing]) .kp-stab__btn {
   padding: 0 24px 0 9px;
 }
 .kp-stab__btn:focus-visible,
@@ -897,6 +899,13 @@
   font-variant-numeric: tabular-nums;
   color: var(--attention);
 }
+.kp-stab__agent {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+}
 .kp-stab__dot,
 .kp-stab__badge {
   flex: none;
@@ -936,15 +945,14 @@
   align-items: center;
   padding: 0 8px 0 31px;
 }
+/* No height here, or a zoom makes Chromium drop the line height that the name has too. */
 .kp-stab__rename input {
   flex: 1;
   min-width: 0;
-  height: var(--tab-height);
   border: 0;
   outline: 0;
   background: none;
   font: inherit;
-  line-height: var(--tab-height);
   color: var(--text-primary);
 }
 
@@ -976,12 +984,12 @@
   width: 11px;
   height: 11px;
 }
-.kp-stab[data-selected]:not([data-editing], [data-dragging]):not(:has(.kp-stab__dot)) .kp-stab__x {
+.kp-stab[data-selected]:not([data-editing], [data-dragging], [data-has-dot]) .kp-stab__x {
   opacity: 0.54;
   visibility: visible;
   pointer-events: auto;
 }
-.kp-stab:is(:hover, :has(:focus-visible)):not([data-editing], [data-dragging]) .kp-stab__x {
+.kp-stab:is(:hover, [data-focus-visible-within]):not([data-editing], [data-dragging]) .kp-stab__x {
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
@@ -992,7 +1000,7 @@
     color var(--duration-xs) ease;
 }
 /* Status dots share the right-side close slot at rest and cross-fade out when close appears. */
-.kp-stab:has(.kp-stab__x) .kp-stab__dot {
+.kp-stab[data-closable] :is(.kp-stab__dot, .kp-stab__agent) {
   position: absolute;
   top: 50%;
   right: 10px;
@@ -1002,8 +1010,11 @@
     opacity var(--stab-out) var(--ease-out-quint),
     transform var(--stab-out) var(--ease-out-quint);
 }
-.kp-stab:has(.kp-stab__x):is(:hover, :has(:focus-visible)):not([data-editing], [data-dragging])
-  .kp-stab__dot {
+.kp-stab[data-closable] .kp-stab__agent {
+  right: 6px;
+}
+.kp-stab[data-closable]:is(:hover, [data-focus-visible-within]):not([data-editing], [data-dragging])
+  :is(.kp-stab__dot, .kp-stab__agent) {
   opacity: 0;
   transform: translateY(-50%) scale(0.5);
   transition:

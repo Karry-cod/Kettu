@@ -1,14 +1,9 @@
 // Read-only access to Codex rollouts, plain (`.jsonl`) or compressed by Codex (`.jsonl.zst`).
 // A compressed one is inflated in memory as it is read, never onto the disk.
 
-import { open, stat } from 'node:fs/promises'
+import { stat } from 'node:fs/promises'
 import { MAX_INFLATED, zstdSource } from '../usage/lines'
-import {
-  MAX_REPLICA_FILE_BYTES,
-  readBoundedHeadTail,
-  readTextBounded,
-  type HeadTailSlice,
-} from './bounded-io'
+import { openRegularFileReadOnly, readBoundedHeadTail, type HeadTailSlice } from './bounded-io'
 
 const ZSTD_MAGIC = 0xfd2fb528
 /** Skippable frames have any of the 16 magics that start with these 28 bits. */
@@ -32,9 +27,11 @@ interface FrameWalk {
 
 /** Steps through the block headers of a zstd file, which needs no inflating. */
 async function walkFrames(file: string, limit: number): Promise<FrameWalk> {
-  const handle = await open(file, 'r')
+  const opened = await openRegularFileReadOnly(file)
+  if (!opened) return { complete: false, mostBytes: 0 }
+  const { handle, stat: info } = opened
   try {
-    const { size } = await handle.stat()
+    const { size } = info
     let buffer: Buffer = Buffer.alloc(0)
     let bufferAt = 0
     const bytes = async (position: number, length: number): Promise<Buffer | null> => {
@@ -119,8 +116,11 @@ export async function readRolloutHead(
   headBytes: number,
 ): Promise<HeadTailSlice | null> {
   if (!isCompressedRollout(file)) return readBoundedHeadTail(file, headBytes, 0)
+  const opened = await openRegularFileReadOnly(file)
+  if (!opened) return null
+  const { size, mtimeMs, birthtimeMs } = opened.stat
+  await opened.handle.close().catch(() => {})
   try {
-    const { size, mtimeMs, birthtimeMs } = await stat(file)
     const bytes = await zstdSource(file).read(0, headBytes + 1)
     const whole = bytes.length <= headBytes
     const head = bytes.subarray(0, headBytes).toString('utf8')
@@ -162,19 +162,6 @@ export async function readRolloutHeadTail(
     return { ...slice, tail: end.subarray(Math.max(0, end.length - tailBytes)).toString('utf8') }
   } catch {
     return slice
-  }
-}
-
-/** The first `maxBytes` of a rollout as text; null when it cannot be read that far. */
-export async function readRolloutText(
-  file: string,
-  maxBytes = MAX_REPLICA_FILE_BYTES,
-): Promise<string | null> {
-  if (!isCompressedRollout(file)) return readTextBounded(file, maxBytes)
-  try {
-    return (await zstdSource(file).read(0, maxBytes)).toString('utf8')
-  } catch {
-    return null
   }
 }
 

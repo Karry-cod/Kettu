@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { DashboardSquare01Icon, Layers01Icon, UnfoldMoreIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import { workspaceFilterOf } from '@shared/host-workspaces'
+import { resolveWorkspaceMemberSummary, workspaceFilterOf } from '@shared/host-workspaces'
 import { Popover, PopoverContent, PopoverTrigger } from '@renderer/components/ui/popover'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { connectionText, routeName } from '@renderer/features/settings/host-text'
@@ -13,10 +13,10 @@ import {
   waitingElsewhere,
   type HostActivity,
 } from '@renderer/features/sidebar/host-activity'
-import { useThisDeviceText } from '@renderer/features/sidebar/this-device'
 import { HostStateText } from '@renderer/features/sidebar/host-groups'
+import { HostRoute } from '@renderer/features/sidebar/host-where'
 import { attachGlideFill, supportsFineHover } from '@renderer/lib/glide-fill'
-import { hostPlatform, isMod, isWeb } from '@renderer/lib/platform'
+import { hostPlatform, isMod } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import { switchHost } from '@renderer/stores/host-switch'
 import { shownHosts, useHostsStore, useOtherHosts, type OtherHost } from '@renderer/stores/hosts'
@@ -43,7 +43,7 @@ function choose(choice: string | null, hosts: readonly OtherHost[]): void {
  */
 export function HostFootBar() {
   const hosts = useOtherHosts()
-  if (isWeb || hosts.length === 0) return null
+  if (hosts.length === 0) return null
   return <FootBar hosts={hosts} />
 }
 
@@ -52,7 +52,6 @@ function FootBar({ hosts }: { hosts: OtherHost[] }) {
   const filter = useViewStore((s) => s.hostFilter)
   const workspaces = useSettingsStore((s) => s.settings.hostWorkspaces)
   const selfName = useThisComputerName()
-  const thisDevice = useThisDeviceText()
   const [open, setOpen] = useState(false)
   const trigger = useRef<HTMLButtonElement>(null)
   const activity = useHostActivity()
@@ -74,15 +73,13 @@ function FootBar({ hosts }: { hosts: OtherHost[] }) {
 
   const onlyOne = shownHosts(hosts, filter, [], workspaces).length === 1
 
-  const status = state.selectedWorkspace
-    ? t('hostBar.count', { count: state.workspaceMemberNames.length })
-    : state.isAllSelected
-      ? t('hostBar.count', { count: hosts.length + 1 })
-      : state.isOnlineSelected
-        ? null
-        : state.selectedRemote
-          ? null
-          : thisDevice
+  const status = state.selectedWorkspace ? (
+    t('hostBar.count', { count: state.workspaceMemberNames.length })
+  ) : state.isAllSelected ? (
+    t('hostBar.count', { count: hosts.length + 1 })
+  ) : state.isOnlineSelected ? null : state.selectedRemote ? null : (
+    <HostRoute hostId={null} />
+  )
   const label = aggregate
     ? t('hostBar.labelAll', { name: state.name })
     : t('hostBar.labelOne', { name: state.name })
@@ -212,7 +209,6 @@ function HostMenu({
   const { t } = useTranslation('sidebar')
   const { t: ts } = useTranslation('settings')
   const selfName = useThisComputerName()
-  const thisDevice = useThisDeviceText()
   const workspaces = useSettingsStore((s) => s.settings.hostWorkspaces)
   const relayNodes = useHostsStore((s) => s.status?.relayNodes ?? null)
   const now = useNow()
@@ -273,7 +269,7 @@ function HostMenu({
           key="self"
           icon={<HostIcon platform={hostPlatform()} className="size-3.5 shrink-0" />}
           name={selfName}
-          end={acts(null) ?? thisDevice}
+          end={acts(null) ?? <HostRoute hostId={null} />}
           checked={entry.checked}
           onSelect={pick(THIS_COMPUTER)}
         />,
@@ -316,16 +312,28 @@ function HostMenu({
           </span>,
         )
       }
+      const memberSummary = resolveWorkspaceMemberSummary(entry.memberNames, memberSep)
+      const endText =
+        memberSummary.kind === 'empty'
+          ? t('account.workspaceEmptyMembers')
+          : memberSummary.kind === 'names'
+            ? memberSummary.text
+            : t('hostBar.count', { count: memberSummary.count })
+      const tooltip =
+        entry.memberNames.length > 0
+          ? t('account.workspaceTooltip', {
+              label: entry.workspace.name,
+              names: entry.memberNames.join(memberSep),
+            })
+          : entry.workspace.name
       rows.push(
         <MenuRow
           key={`ws-${entry.workspace.id}`}
           icon={<Glyph icon={DashboardSquare01Icon} size={15} />}
           name={entry.workspace.name}
-          end={
-            entry.memberNames.length > 0
-              ? entry.memberNames.join(memberSep)
-              : t('account.workspaceEmptyMembers')
-          }
+          end={endText}
+          title={tooltip}
+          truncateEnd
           checked={entry.checked}
           disabled={entry.disabled}
           onSelect={pick(workspaceFilterOf(entry.workspace.id))}
@@ -351,6 +359,8 @@ function MenuRow({
   icon,
   name,
   end,
+  title,
+  truncateEnd = false,
   checked,
   away = false,
   faint = false,
@@ -360,6 +370,8 @@ function MenuRow({
   icon: ReactNode
   name: string
   end?: ReactNode
+  title?: string
+  truncateEnd?: boolean
   checked?: boolean
   away?: boolean
   faint?: boolean
@@ -372,6 +384,7 @@ function MenuRow({
       role={checked === undefined ? 'menuitem' : 'menuitemradio'}
       aria-checked={checked}
       disabled={disabled}
+      title={title}
       data-away={away || undefined}
       data-faint={faint || undefined}
       className="kettu-host-menu__item"
@@ -381,7 +394,17 @@ function MenuRow({
         {icon}
       </span>
       <span className="kettu-host-menu__name">{name}</span>
-      {end && <span className="kettu-host-menu__end">{end}</span>}
+      {end && (
+        <span
+          className={
+            truncateEnd
+              ? 'kettu-host-menu__end kettu-host-menu__end--truncate'
+              : 'kettu-host-menu__end'
+          }
+        >
+          {end}
+        </span>
+      )}
     </button>
   )
 }

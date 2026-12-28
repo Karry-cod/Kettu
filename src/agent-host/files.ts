@@ -787,16 +787,19 @@ export async function writeHandleInPlace(
 }
 
 /** Writes `bytes` to a new file at `at`, which fails when anything is there, a link included. */
-async function writeNew(at: string, bytes: Uint8Array): Promise<void> {
+async function writeNew(at: string, bytes: Uint8Array): Promise<{ mtime: number; size: number }> {
   const handle = await open(at, 'wx', 0o666)
+  let info: Stats
   try {
     await handle.writeFile(bytes)
+    info = await handle.stat()
   } catch (error) {
     await handle.close().catch(() => {})
     await unlink(at).catch(() => {})
     throw error
   }
   await handle.close()
+  return { mtime: info.mtimeMs, size: info.size }
 }
 
 /** Parses `git grep -z -n` output: `path NUL line NUL text LF`, in that order. */
@@ -884,7 +887,7 @@ const isTaken = (error: unknown): boolean =>
 export type UploadSource = { bytes: ArrayBuffer } | { path: string }
 
 /** Makes a new entry at a path where nothing may be, and leaves nothing there when it fails. */
-type MakeAt = (at: string) => Promise<void>
+type MakeAt<T = void> = (at: string) => Promise<T>
 
 type PreparedScanFile =
   | { kind: 'skip' }
@@ -1833,7 +1836,7 @@ export class FilesService {
           const currentInfo = await this.entryStat(real, source)
           const there = await lstat(destination).catch((error: unknown) => {
             if (isGone(error)) return null
-            throw error
+            throw this.nameTooLongError(error)
           })
           // Only a change of case finds the entry itself there; another name of a hard link does not.
           const itself =
@@ -1848,7 +1851,7 @@ export class FilesService {
       )
     } catch (error) {
       await this.removeEmptyFolders(created)
-      throw error
+      throw this.nameTooLongError(error)
     }
   }
 
@@ -2005,7 +2008,7 @@ export class FilesService {
               const done = moved[i]!
               await rename(done.to, done.from).catch(() => {})
             }
-            throw error
+            throw this.nameTooLongError(error)
           }
           return moved.map((m) => m.target)
         },
@@ -2138,7 +2141,8 @@ export class FilesService {
     const name = nameOf(relative)
     if ('bytes' in source) {
       const bytes = new Uint8Array(source.bytes)
-      return this.putFile(parent, name, relative, replace, (at) => writeNew(at, bytes))
+      await this.putFile(parent, name, relative, replace, (at) => writeNew(at, bytes))
+      return
     }
     const from = source.path
     const info = await stat(from).catch((error: unknown) => {
@@ -2191,7 +2195,7 @@ export class FilesService {
    * folders in the project; `replace` puts it in place of a file there, else that is `conflict`.
    * When `expectedStamp` is given, replacement proceeds only if the existing file still matches
    * that modified time and size immediately before renaming over it; otherwise it throws
-   * `conflict` and leaves the existing file untouched.
+   * `conflict` and leaves the existing file untouched. Returns the stamp of the written file.
    */
   async save(
     root: string,
@@ -2199,7 +2203,7 @@ export class FilesService {
     bytes: Uint8Array,
     replace: boolean,
     expectedStamp?: { mtime: number; size: number },
-  ): Promise<void> {
+  ): Promise<{ mtime: number; size: number }> {
     const relative = this.editable(relativePath)
     const parent = await this.makeFolders(root, folderOf(relative))
     return this.putFile(
@@ -2226,14 +2230,14 @@ export class FilesService {
    * made beside it under a name of its own and renamed over what is there, so a link there is
    * replaced itself.
    */
-  private async putFile(
+  private async putFile<T>(
     parent: string,
     name: string,
     relative: string,
     replace: boolean,
-    make: MakeAt,
+    make: MakeAt<T>,
     checkExpected?: () => Promise<boolean>,
-  ): Promise<void> {
+  ): Promise<T> {
     const target = this.paths.join(parent, name)
     if (!checkExpected) {
       try {
@@ -2251,7 +2255,7 @@ export class FilesService {
       throw new HostError('conflict', `${relative} changed outside Kettu since it was opened`)
     }
     const temp = this.paths.join(parent, `.kettu-${randomBytes(6).toString('hex')}.tmp`)
-    await make(temp)
+    const result = await make(temp)
     try {
       if (checkExpected && !(await checkExpected())) {
         throw new HostError('conflict', `${relative} changed outside Kettu since it was opened`)
@@ -2261,6 +2265,7 @@ export class FilesService {
       await rm(temp, { force: true }).catch(() => {})
       throw error
     }
+    return result
   }
 
   /**
@@ -2883,7 +2888,7 @@ export class FilesService {
         resolved = await realpath(next)
       } catch (error) {
         if (isGone(error)) return
-        throw error
+        throw this.nameTooLongError(error)
       }
       if (!this.within(top, resolved)) {
         throw invalidParams(t('files.outsideProject', { path: relative }))
@@ -2972,7 +2977,7 @@ export class FilesService {
       return { dir: real, created }
     } catch (error) {
       await this.removeEmptyFolders(created)
-      throw error
+      throw this.nameTooLongError(error)
     }
   }
 
@@ -3015,6 +3020,13 @@ export class FilesService {
   private taken(error: unknown, relative: string): Error {
     if ((error as NodeJS.ErrnoException | undefined)?.code === 'EEXIST') {
       return new HostError('conflict', t('files.alreadyExists', { path: relative }))
+    }
+    return this.nameTooLongError(error)
+  }
+
+  private nameTooLongError(error: unknown): Error {
+    if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENAMETOOLONG') {
+      return invalidParams(t('files.nameTooLong'), { reason: 'name_too_long' })
     }
     return error instanceof Error ? error : new Error(String(error))
   }
@@ -3158,6 +3170,6 @@ export class FilesService {
     if (code === 'EISDIR') {
       return invalidParams(t('files.notFile', { path: subject }), { reason: 'is_directory' })
     }
-    return error instanceof Error ? error : new Error(String(error))
+    return this.nameTooLongError(error)
   }
 }

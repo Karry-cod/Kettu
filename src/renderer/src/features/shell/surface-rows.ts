@@ -1,14 +1,11 @@
 import type { IconSvgElement } from '@hugeicons/react'
 import {
   BrowserIcon,
-  BubbleChatQuestionIcon,
   ComputerIcon,
   ComputerPhoneSyncIcon,
   ComputerTerminal01Icon,
   DashboardSquare02Icon,
-  Folder01Icon,
   GitBranchIcon,
-  GitForkIcon,
   ShapesIcon,
   StackStarIcon,
 } from '@hugeicons/core-free-icons'
@@ -18,6 +15,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { botWorkVisibility } from '@shared/bots'
 import { isSummaryBotWorkReadOnly, useBotsStore } from '@renderer/stores/bots'
 import { KIND_ICON } from '@renderer/features/artifacts/kinds'
+import { FILES_ICON } from '@renderer/features/files/files-icon'
 import { languageText } from '@renderer/features/plugin-views/plugin-text'
 import { artifactKind } from '@renderer/features/artifacts/model'
 import { threadArtifacts, type BoardArtifact } from '@renderer/features/board/board-model'
@@ -38,7 +36,6 @@ import { useDevicesStore } from '@renderer/stores/devices'
 import { useTerminalAllowed } from '@renderer/stores/hosts'
 import { usePluginSurfaces, type PluginSurface } from '@renderer/stores/plugin-surfaces'
 import { hostOfSession, useSessionsStore } from '@renderer/stores/sessions'
-import { openSideChat } from '@renderer/stores/side-chat'
 import { createTerminal } from '@renderer/stores/terminals'
 import { useThreadsStore } from '@renderer/stores/threads'
 import {
@@ -68,7 +65,6 @@ export type SurfaceRowId =
   | 'board'
   | 'swarm'
   | 'artifacts'
-  | 'sideChat'
   | 'requests'
   | 'computer'
 
@@ -77,20 +73,18 @@ export const SURFACE_ICON: Record<SurfaceRowId | SingleTab, IconSvgElement> = {
   terminal: ComputerTerminal01Icon,
   browser: BrowserIcon,
   devices: ComputerPhoneSyncIcon,
-  files: Folder01Icon,
+  files: FILES_ICON,
   git: GitBranchIcon,
-  gitGraph: GitForkIcon,
   board: DashboardSquare02Icon,
   swarm: SWARM_ICON,
   artifacts: StackStarIcon,
-  sideChat: BubbleChatQuestionIcon,
   requests: REQUESTS_ICON,
   computer: ComputerIcon,
 }
 
 /**
  * The rows in the order the list shows them: the kinds a session opens several of, then the ones
- * it has one of. The side chat has a shortcut of its own instead of a letter.
+ * it has one of.
  */
 const ROWS: { id: SurfaceRowId; key: string | null; group: 0 | 1 }[] = [
   { id: 'terminal', key: 'T', group: 0 },
@@ -101,7 +95,6 @@ const ROWS: { id: SurfaceRowId; key: string | null; group: 0 | 1 }[] = [
   { id: 'board', key: 'B', group: 1 },
   { id: 'swarm', key: null, group: 1 },
   { id: 'artifacts', key: 'A', group: 1 },
-  { id: 'sideChat', key: null, group: 1 },
   { id: 'requests', key: 'R', group: 1 },
   { id: 'computer', key: 'C', group: 1 },
 ]
@@ -123,6 +116,17 @@ const OFF_TEXT = {
 } as const
 type OffReason = keyof typeof OFF_TEXT
 
+/** The same reasons in the few words a card has room for; the others are short as they are. */
+const OFF_SHORT = {
+  noProject: 'surfaces.cards.off.noProject',
+  firstMessage: 'surfaces.cards.off.firstMessage',
+  noDevices: 'surfaces.cards.off.noDevices',
+  otherHost: 'surfaces.cards.off.otherHost',
+} as const
+
+const offShortKey = (reason: OffReason) =>
+  reason in OFF_SHORT ? OFF_SHORT[reason as keyof typeof OFF_SHORT] : OFF_TEXT[reason]
+
 export interface SurfaceRow {
   id: SurfaceRowId
   icon: IconSvgElement
@@ -136,6 +140,8 @@ export interface SurfaceRow {
   open: boolean
   /** Why the row does not apply now; it is dimmed and cannot be picked. */
   off: string | null
+  /** The same in fewer words, for a card. */
+  offShort: string | null
   /** An agent uses it at this moment. */
   live: boolean
 }
@@ -219,28 +225,23 @@ export function useSurfaceRows(panel: string, projectPath: string | null): Surfa
     board: sessionId || hasProject ? null : 'noProject',
     swarm: null,
     artifacts: null,
-    sideChat: sessionId ? null : 'firstMessage',
     requests: !sessionId ? 'firstMessage' : readsModelRequests(agentId) ? null : 'noRequests',
     computer: computer ? null : isWeb ? 'webComputer' : 'computer',
   }
-  const sideChatShortcut = useFormattedShortcut('sideChat')
   const swarmShortcut = useFormattedShortcut('toggleSwarm')
   return ROWS.filter(
     (row) =>
       (row.id !== 'swarm' || swarm.hasSwarm) &&
-      (!subagent || (row.id !== 'board' && row.id !== 'sideChat')) &&
-      (!botWork ||
-        (row.id !== 'terminal' &&
-          row.id !== 'browser' &&
-          row.id !== 'devices' &&
-          row.id !== 'sideChat')) &&
+      (!subagent || row.id !== 'board') &&
+      (!botWork || (row.id !== 'terminal' && row.id !== 'browser' && row.id !== 'devices')) &&
       !(boardFloating && row.id === 'board'),
   ).map((row) => ({
     ...row,
     icon: SURFACE_ICON[row.id],
     label: t(`surfaces.list.${row.id}`),
-    shortcut: row.id === 'sideChat' ? sideChatShortcut : row.id === 'swarm' ? swarmShortcut : null,
+    shortcut: row.id === 'swarm' ? swarmShortcut : null,
     off: reasons[row.id] ? t(OFF_TEXT[reasons[row.id]!]) : null,
+    offShort: reasons[row.id] ? t(offShortKey(reasons[row.id]!)) : null,
     live: (row.id === 'computer' && computer) || (row.id === 'swarm' && swarmActive),
     open: !!tabs?.some((tab) => tab === row.id),
   }))
@@ -306,6 +307,10 @@ export interface PluginPaneChoice {
   /** A tab of the panel already shows it, which picking the row selects. */
   open: boolean
 }
+
+/** Names a pane among all plugins' panes, as a theme's layout does. */
+export const pluginPaneKey = (pane: PluginPaneChoice): string =>
+  `${pane.plugin.pluginId}/${pane.viewId}`
 
 /**
  * The panes of the plugins that are on, on the host the panel's session runs on: only the views a
@@ -375,8 +380,6 @@ export function startSurface(panel: string, projectPath: string | null, id: Surf
     void window.kettu.browser
       .newTab(browserSessionId)
       .catch((error: unknown) => console.error('Could not open a tab', error))
-  } else if (id === 'sideChat') {
-    if (sessionId && !botWork) openSideChat(sessionId)
   } else if (id === 'devices' || id === 'requests' || id === 'computer' || id === 'swarm') {
     if (sessionId) toggleSidePane(panel, id, true)
   } else if (id === 'board') {

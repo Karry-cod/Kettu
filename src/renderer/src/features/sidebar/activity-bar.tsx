@@ -1,3 +1,5 @@
+import { lazySoon } from '@renderer/components/lazy-part'
+import { PartBoundary } from '@renderer/components/part-boundary'
 import {
   Fragment,
   useCallback,
@@ -53,12 +55,13 @@ import {
   ContextMenuTrigger,
 } from '@renderer/components/ui/context-menu'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
-import { AccountMenu } from '@renderer/features/account/account-menu'
 import { LockButton } from '@renderer/features/account/lock-button'
 import { identityOf } from '@renderer/features/account/model'
 import { PlanRing } from '@renderer/features/account/plan-ring'
 import { RemoteButton } from '@renderer/features/account/remote-button'
 import { useSettingsAttention, useThisComputerName } from '@renderer/features/account/use-account'
+import { HostNoticeBarMark } from '@renderer/features/shell/host-notice-corner'
+import { useHasSessionDraft } from '@renderer/features/session/composer/drafts'
 import { Glyph, MenuGlyph } from '@renderer/features/shell/glyph'
 import { useNarrowWindow } from '@renderer/features/shell/narrow'
 import type { SidebarPageEntry } from '@renderer/features/slots/sidebar-slot'
@@ -67,7 +70,7 @@ import type { ThemedPart } from '@renderer/features/theme-components/active'
 import { drawnKey, useThemeComponent } from '@renderer/features/theme-components/hooks'
 import { ThemedControl } from '@renderer/features/theme-components/themed-control'
 import { useCloudOff } from '@renderer/lib/cloud'
-import { formatShortcut, isHosted, isWeb } from '@renderer/lib/platform'
+import { isHosted, isWeb } from '@renderer/lib/platform'
 import { useAriaShortcut, useFormattedShortcut } from '@renderer/lib/shortcuts'
 import { barTipOffset } from '@renderer/lib/ui-scale'
 import { useAccountStore } from '@renderer/stores/account'
@@ -84,6 +87,7 @@ import {
   setSidebarPanelOpen,
   useViewStore,
 } from '@renderer/stores/view'
+import { barItems, useBarTabStop } from './bar-tab-stop'
 import { InsecureMark } from './insecure-card'
 import { HiddenPagesMenu } from './nav-menu'
 import { useSidebarNavModel, type SidebarNavModel } from './sidebar-nav'
@@ -96,6 +100,12 @@ import {
   togglePageVisibility,
 } from './sidebar-pages'
 import { SortableGroup, SortableList } from './sortable-list'
+
+const AccountMenu = lazySoon(() =>
+  import('@renderer/features/account/account-menu').then((module) => ({
+    default: module.AccountMenu,
+  })),
+)
 
 const MASK = '\u2022'.repeat(8)
 
@@ -130,7 +140,6 @@ function useActivityDrawing() {
       <ThemedControl
         of={themed}
         control={button}
-        keep="app-region-no-drag"
         data={{
           ...data,
           detail: data.detail ?? undefined,
@@ -178,7 +187,9 @@ function usePageSignalDetail(
     case 'overview':
       return nav.overviewWaiting > 0
         ? t('activityBar.signals.overviewWaiting', { count: nav.overviewWaiting })
-        : null
+        : nav.overviewUnread > 0
+          ? t('activityBar.signals.overviewUnread', { count: nav.overviewUnread })
+          : null
     case 'routines': {
       const sig = nav.routineSignal
       if (sig?.kind === 'waiting' && sig.count > 0) {
@@ -237,7 +248,8 @@ function ActivityPageButton({
 }) {
   const { t } = useTranslation('sidebar')
   const [menuOpen, setMenuOpen] = useState(false)
-  const { key, label } = page
+  const { key } = page
+  const label = page.title ?? page.label
   const detail = usePageSignalDetail(page, nav, usageDetail)
   const ariaLabel = detail ? `${label} \u00b7 ${detail}` : label
   const ranked = resolveActivityPageSignal(key, signalsInput)
@@ -295,10 +307,12 @@ function ActivityPageButton({
                 closeOnClick={false}
                 onClick={() => togglePageVisibility(candidate.key)}
               >
-                <span aria-hidden className="kettu-ab-menu-chk">
-                  {shown && <Glyph icon={Tick02Icon} size={14} />}
-                </span>
-                <span>{candidate.label}</span>
+                <span>{candidate.title ?? candidate.label}</span>
+                {shown && (
+                  <span aria-hidden className="kettu-ab-menu-chk">
+                    <Glyph icon={Tick02Icon} size={14} />
+                  </span>
+                )}
               </ContextMenuItem>
             )
           })}
@@ -313,10 +327,12 @@ function ActivityPageButton({
 function ActivityNewSessionButton({ nav, tabIndex }: { nav: SidebarNavModel; tabIndex: number }) {
   const { t } = useTranslation('sidebar')
   const [menuOpen, setMenuOpen] = useState(false)
-  const shortcut = formatShortcut('Mod+N')
-  const title = nav.hasNewSessionDraft ? t('activityBar.resumeDraft') : nav.labels.newSession
-  const ariaLabel = `${title} ${shortcut}`
-  const badge = resolveNewSessionBadge(nav.hasNewSessionDraft)
+  const shortcut = useFormattedShortcut('newSession')
+  const ariaShortcut = useAriaShortcut('newSession')
+  const hasDraft = useHasSessionDraft(nav.newSessionDraftKey)
+  const title = hasDraft ? t('activityBar.resumeDraft') : nav.labels.newSession
+  const ariaLabel = shortcut ? `${title} ${shortcut}` : title
+  const badge = resolveNewSessionBadge(hasDraft)
   const isCurrent = nav.active === 'newSession'
   const draw = useActivityDrawing()
 
@@ -328,6 +344,7 @@ function ActivityNewSessionButton({ nav, tabIndex }: { nav: SidebarNavModel; tab
       data-page="new"
       tabIndex={tabIndex}
       aria-label={ariaLabel}
+      aria-keyshortcuts={ariaShortcut || undefined}
       aria-current={isCurrent ? 'page' : undefined}
       data-open={menuOpen ? '' : undefined}
       onClick={() => newSession()}
@@ -347,7 +364,7 @@ function ActivityNewSessionButton({ nav, tabIndex }: { nav: SidebarNavModel; tab
         <TooltipTrigger delay={500} render={<ContextMenuTrigger render={button} />} />
         <TooltipContent side="right" sideOffset={barTipOffset} className="kettu-ab-tip">
           <span>{title}</span>
-          <kbd className="font-sans opacity-60">{shortcut}</kbd>
+          {shortcut && <kbd className="font-sans opacity-60">{shortcut}</kbd>}
         </TooltipContent>
       </Tooltip>
       <ContextMenuContent align="start" alignOffset={-4} side="right" sideOffset={8}>
@@ -708,7 +725,11 @@ function ActivityAccountButton({ tabIndex }: { tabIndex: number }) {
         side="right"
         className="ui-as-user-pop kettu-ab-pop kettu-ab-account-pop"
       >
-        {open && <AccountMenu identity={identity} close={close} />}
+        {open && (
+          <PartBoundary>
+            <AccountMenu identity={identity} close={close} />
+          </PartBoundary>
+        )}
       </Popover>
     </span>
   )
@@ -777,12 +798,14 @@ export function ActivityBar() {
   const nav = useSidebarNavModel()
   const usageDetail = useUsageTooltipText()
   const barRef = useRef<HTMLElement>(null)
-  const [focusedItem, setFocusedItem] = useState<string>('newSession')
+  // One roving Tab stop across all buttons in the bar.
+  const tabStop = useBarTabStop(barRef, 'newSession')
   const [dragPreview, setDragPreview] = useState<{ from: number; to: number } | null>(null)
 
   const signalsInput = useMemo<ActivityPageSignalsInput>(
     () => ({
       overviewWaiting: nav.overviewWaiting,
+      overviewUnread: nav.overviewUnread,
       routineSignal: nav.routineSignal,
       routineRunningCount: nav.routineRunningCount,
       marketplaceSignal: nav.marketplaceSignal,
@@ -791,6 +814,7 @@ export function ActivityBar() {
     }),
     [
       nav.overviewWaiting,
+      nav.overviewUnread,
       nav.routineSignal,
       nav.routineRunningCount,
       nav.marketplaceSignal,
@@ -826,7 +850,7 @@ export function ActivityBar() {
     ) {
       return
     }
-    const items = Array.from(barRef.current?.querySelectorAll<HTMLElement>('[data-ab-item]') ?? [])
+    const items = barRef.current ? barItems(barRef.current) : []
     if (items.length === 0) return
     const at = items.indexOf(document.activeElement as HTMLElement)
     let next = at
@@ -837,29 +861,8 @@ export function ActivityBar() {
     const target = items[next]
     if (!target) return
     event.preventDefault()
-    const key = target.dataset.abItem
-    if (key) setFocusedItem(key)
     target.focus()
   }
-
-  // Keep a single roving Tab stop across all buttons in the bar.
-  const tabStop = useMemo(() => {
-    const valid = new Set<string>([
-      'newSession',
-      'sessions',
-      ...visibleKeys,
-      ...(nav.hiddenPages.length > 0 ? ['more'] : []),
-      'insecure',
-      'lockWeb',
-      'planRing',
-      'remoteAccess',
-      'account',
-      'settings',
-    ])
-    if (valid.has(focusedItem)) return focusedItem
-    if (nav.active && valid.has(nav.active)) return nav.active
-    return 'newSession'
-  }, [focusedItem, nav.active, nav.hiddenPages.length, visibleKeys])
 
   const tabIndexOf = (id: string) => (tabStop === id ? 0 : -1)
   const isDragging = dragPreview !== null
@@ -871,11 +874,6 @@ export function ActivityBar() {
       className="kettu-ab-bar"
       aria-label={t('activityBar.navLabel')}
       onKeyDown={handleKeyDown}
-      onFocus={(event) => {
-        const key = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-ab-item]')
-          ?.dataset.abItem
-        if (key) setFocusedItem(key)
-      }}
     >
       <div className="kettu-ab-bar__top">
         <ActivityNewSessionButton nav={nav} tabIndex={tabIndexOf('newSession')} />
@@ -929,6 +927,7 @@ export function ActivityBar() {
       </div>
 
       <div className="kettu-ab-bar__foot">
+        <HostNoticeBarMark tabIndex={tabIndexOf('hostNotice')} />
         <InsecureMark placement="activity-bar" tabIndex={tabIndexOf('insecure')} />
         <LockButton placement="activity-bar" tabIndex={tabIndexOf('lockWeb')} />
         <PlanRing placement="activity-bar" tabIndex={tabIndexOf('planRing')} />

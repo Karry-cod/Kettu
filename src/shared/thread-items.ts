@@ -201,14 +201,33 @@ function collapseCompletedTurns(
       continue
     }
 
-    let firstFinalAnswer = turnEnd
-    for (let i = lastWork + 1; i < turnEnd; i++) {
-      if (signature[i] === 'a') {
-        firstFinalAnswer = i
-        break
-      }
+    // A steered message ('s') starts a sub-segment within the completed turn so a reply already
+    // finished before it is not folded into the steps of what followed.
+    const subStarts = [turnStart]
+    for (let i = turnStart + 1; i < turnEnd; i++) {
+      if (signature[i] === 's') subStarts.push(i)
     }
-    const hasFinalAnswer = firstFinalAnswer < turnEnd
+    const segments = subStarts.map((segStart, n) => {
+      const segEnd = subStarts[n + 1] ?? turnEnd
+      let segLastWork = -1
+      for (let i = segStart; i < segEnd; i++) {
+        if (isWork(signature[i])) segLastWork = i
+      }
+      let segFirstAnswer = segEnd
+      for (let i = Math.max(segStart, segLastWork + 1); i < segEnd; i++) {
+        if (signature[i] === 'a') {
+          segFirstAnswer = i
+          break
+        }
+      }
+      return {
+        start: segStart,
+        end: segEnd,
+        lastWork: segLastWork,
+        firstAnswer: segFirstAnswer,
+      }
+    })
+    const hasFinalAnswer = segments.some((seg) => seg.firstAnswer < seg.end)
 
     const turnOut: Item[] = []
     let buffer: RangedItem[] = []
@@ -227,16 +246,21 @@ function collapseCompletedTurns(
       buffer = []
     }
 
+    let segIndex = 0
     for (const rangedItem of turnItems) {
       const { item, start } = rangedItem
+      while (segIndex + 1 < segments.length && start >= segments[segIndex + 1]!.start) {
+        segIndex++
+      }
+      const seg = segments[segIndex]!
       const collapsible =
         // An SSH command that did not succeed stays in sight.
         (item.type === 'run' && item.signature !== 'K') ||
         (item.type === 'entry' &&
           (item.char === 'r' ||
             item.char === 'p' ||
-            (item.char === 'i' && start < firstFinalAnswer) ||
-            (item.char === 'a' && hasFinalAnswer && start < lastWork)))
+            (item.char === 'i' && start < seg.firstAnswer) ||
+            (item.char === 'a' && hasFinalAnswer && start < seg.lastWork)))
       if (collapsible) {
         buffer.push(rangedItem)
       } else {
@@ -434,10 +458,12 @@ export function replyKeys(items: Item[]): (string | null)[] {
 }
 
 /**
- * One footer per turn with a message, a turn running from a user message to the next. It takes
- * the place of the turn's end marker, or closes a turn from history that has none; the turn still
- * running gets its footer when it ends. Its messages are the answer, those after the turn's last
- * work, or all of them when the turn ended on work.
+ * One footer per round with a message, grouped within each user turn. It takes the place of the
+ * round's end marker, or closes a round from history that has none; the round still running gets
+ * its footer when it ends. Its messages are the answer, those after the round's last work, or all
+ * of them when the round ended on work. Tools across continuation rounds of the same user turn
+ * (such as after background work ends or a mid-turn turn_end) accumulate onto the turn's latest
+ * completed reply footer so the changes card stays at the bottom without duplicating earlier ones.
  */
 function replyFooters(
   order: string[],
@@ -448,11 +474,16 @@ function replyFooters(
   const replacing = new Map<number, Item>()
   const after = new Map<number, Item>()
   const skipped = new Set<number>()
+  let turnToolIds: string[] = []
+  let lastTurnFooter: Extract<Item, { type: 'reply' }> | null = null
   for (const [start, end] of turnsOf(signature)) {
+    if (signature[start] === 'u') {
+      turnToolIds = []
+      lastTurnFooter = null
+    }
     const latest = isTailSegment && end === signature.length
     const messageIds: string[] = []
     const answerIds: string[] = []
-    const toolIds: string[] = []
     let endAt = -1
     let lastWork = -1
     for (let i = start; i < end; i++) if (isWork(signature[i])) lastWork = i
@@ -466,17 +497,19 @@ function replyFooters(
         // endings while leaving abnormal stop markers (cancelled, token limit, refusal) visible.
         if (endAt === -1) endAt = i
         else if (char === 'e') skipped.add(i)
-      } else if (isTool(char)) toolIds.push(order[i]!)
+      } else if (isTool(char)) turnToolIds.push(order[i]!)
     }
     if (messageIds.length === 0 || (latest && live && endAt === -1)) continue
-    const footer: Item = {
+    if (lastTurnFooter !== null) lastTurnFooter.toolIds = []
+    const footer: Extract<Item, { type: 'reply' }> = {
       key: `reply:${order[start]}`,
       type: 'reply',
       agentIds: answerIds.length > 0 ? answerIds : messageIds,
       endId: endAt === -1 ? null : order[endAt]!,
       latest,
-      toolIds,
+      toolIds: [...turnToolIds],
     }
+    lastTurnFooter = footer
     if (endAt === -1) after.set(end - 1, footer)
     else replacing.set(endAt, footer)
   }

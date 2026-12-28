@@ -7,6 +7,7 @@ import { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef } from '
 import { ArrowTurnBackwardIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { ATTACHMENT_LIMIT } from '@shared/attachments'
+import { referencedHostMentions } from '@shared/host-mentions'
 import { referencedModelMentions } from '@shared/model-mentions'
 import { referencedDraftSessionMentions } from '@shared/prompt-stash'
 import { emitAppEvent, onAppEvent } from '@renderer/app/events'
@@ -53,10 +54,11 @@ import { draftBrowserAnnotations, setDraftBrowserAnnotations } from './browser-a
 import { draftDelegateTarget, setDraftDelegateTarget } from './delegation'
 import { draftQuotes, referencedDraftQuotes, setDraftQuotes } from './draft-quotes'
 import { flushDraft, hasMessage } from './drafts'
+import { draftHostMentions, setDraftHostMentions } from './host-mentions'
 import { draftModelMentions, setDraftModelMentions } from './model-mentions'
 import { draftMentions, setDraftMentions } from './plugin-mentions'
 import { draftSessionMentions, setDraftSessionMentions } from './session-mentions'
-import { useBoxText, type PromptBoxState } from './use-prompt-box'
+import type { PromptBoxState, StashDraft } from './use-prompt-box'
 
 const STASH_UNDO_WINDOW_MS = 6_000
 
@@ -229,9 +231,11 @@ export function restoreStashedPromptInScope(scopeKey: string, entryId: string): 
 export interface PromptStashController {
   scopeKey: string
   items: readonly StashedPrompt[]
-  canStash: boolean
+  /** What the box holds, for the parts that show whether there is something to stash. */
+  draft: StashDraft
   disabled: boolean
   stashCurrent: () => boolean
+  toggleTray: () => void
   restoreEntry: (id: string) => void
   removeEntry: (id: string) => void
   clearAll: () => void
@@ -260,10 +264,15 @@ export function usePromptStash({
   )
   const effectiveDisabled = disabled || box.disabled
   const comments = useReplyComments(box.draft)
-  const canStash =
-    useBoxText(box, (text) =>
-      hasMessage(text, box.attachments, box.artifacts, box.browserAnnotations),
-    ) || comments.length > 0
+  const { source, attachments, artifacts, browserAnnotations } = box
+  const commented = comments.length > 0
+  const draft = useMemo<StashDraft>(
+    () => ({
+      source,
+      holds: (text) => commented || hasMessage(text, attachments, artifacts, browserAnnotations),
+    }),
+    [source, commented, attachments, artifacts, browserAnnotations],
+  )
 
   const pane = usePane()
   const paneFocused = pane?.focused ?? true
@@ -314,6 +323,7 @@ export function usePromptStash({
     const quotes = referencedDraftQuotes(text, draftQuotes(box.draft))
     const sessionMentions = referencedDraftSessionMentions(text, draftSessionMentions(box.draft))
     const modelMentions = referencedModelMentions(text, draftModelMentions(box.draft))
+    const hostMentions = referencedHostMentions(text, draftHostMentions(box.draft))
     const artifacts = draftArtifactAttachments(box.draft)
     const browserAnnotations = draftBrowserAnnotations(box.draft)
     const comments = commentsOf(box.draft)
@@ -326,6 +336,7 @@ export function usePromptStash({
       quotes,
       sessionMentions,
       modelMentions,
+      hostMentions,
       artifacts,
       browserAnnotations,
       comments,
@@ -370,6 +381,7 @@ export function usePromptStash({
       setDraftMentions(box.draft, restored.mentions)
       setDraftSessionMentions(box.draft, restored.sessionMentions)
       setDraftModelMentions(box.draft, restored.modelMentions ?? [])
+      setDraftHostMentions(box.draft, restored.hostMentions ?? [])
       setDraftArtifactAttachments(box.draft, restored.artifacts)
       setDraftBrowserAnnotations(box.draft, restored.browserAnnotations)
       setReplyComments(box.draft, resolveRestoredComments(restored, scopeKey))
@@ -431,6 +443,9 @@ export function usePromptStash({
   const openTray = useCallback(() => {
     emitAppEvent({ kind: 'stash-tray', scopeKey, paneId, action: 'open' })
   }, [paneId, scopeKey])
+  const toggleTray = useCallback(() => {
+    emitAppEvent({ kind: 'stash-tray', scopeKey, paneId, action: 'toggle' })
+  }, [paneId, scopeKey])
 
   useEffect(() => {
     mountedScopeHandles.set(handleKey, {
@@ -461,9 +476,9 @@ export function usePromptStash({
 
   // Single dual-purpose Alt+Shift+S:
   // - non-empty composer -> stash draft, clear, focus;
-  // - empty composer with >=1 scoped stashed item -> toggle ONLY this composer's stash tray.
+  // - empty composer -> toggle ONLY this composer's stash tray (including empty state).
   const onShortcut = useEffectEvent(() => {
-    if (!focusedRef.current || effectiveDisabled) return
+    if (!focusedRef.current) return
     const text = box.editor.current?.text() ?? box.source.text
     const hasCurrent =
       hasMessage(
@@ -473,12 +488,11 @@ export function usePromptStash({
         draftBrowserAnnotations(box.draft),
       ) || commentsOf(box.draft).length > 0
     if (hasCurrent) {
-      stashCurrent()
+      if (!effectiveDisabled) stashCurrent()
       return
     }
-    if (stashedPromptsForScope(scopeKey).length > 0) {
-      emitAppEvent({ kind: 'stash-tray', scopeKey, paneId, action: 'toggle' })
-    }
+    if (effectiveDisabled && stashedPromptsForScope(scopeKey).length === 0) return
+    emitAppEvent({ kind: 'stash-tray', scopeKey, paneId, action: 'toggle' })
   })
 
   useEffect(
@@ -492,9 +506,10 @@ export function usePromptStash({
   return {
     scopeKey,
     items,
-    canStash,
+    draft,
     disabled: effectiveDisabled,
     stashCurrent,
+    toggleTray,
     restoreEntry,
     removeEntry,
     clearAll,

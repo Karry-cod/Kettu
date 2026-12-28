@@ -23,6 +23,7 @@ import {
   type SessionSetup,
   type SessionTarget,
   type SignInClient,
+  type UpstreamSync,
 } from './connection'
 import type { ConfigOption } from '@shared/thread'
 import type { ProviderDaemon } from './providers/hermes-gateway'
@@ -497,11 +498,11 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
     return opened
   }
 
-  private async finishSession(
+  private async finishSession<T>(
     sessionId: string,
-    run: (connection: C) => Promise<void>,
+    run: (connection: C) => Promise<T>,
     options?: { fallbackClosedOwnToHeld?: boolean },
-  ): Promise<void> {
+  ): Promise<T> {
     const connection = this.of(sessionId)
     this.on.delete(sessionId)
     this.leaving.delete(sessionId)
@@ -523,7 +524,7 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
     )
   }
 
-  deleteSession(sessionId: string): Promise<void> {
+  deleteSession(sessionId: string): Promise<UpstreamSync> {
     return this.finishSession(sessionId, (connection) => connection.deleteSession(sessionId), {
       fallbackClosedOwnToHeld: true,
     })
@@ -625,6 +626,16 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
     options?: PromptOptions,
   ): Promise<'injected' | 'promptRequired'> {
     return this.of(sessionId).steer(sessionId, prompt, options)
+  }
+
+  promoteSteer(
+    sessionId: string,
+    messageRef: string,
+  ): Promise<{ interrupted: boolean; ref?: string }> {
+    const conn = this.of(sessionId)
+    return conn.promoteSteer
+      ? conn.promoteSteer(sessionId, messageRef)
+      : Promise.resolve({ interrupted: false })
   }
 
   cancel(sessionId: string): Promise<void> {

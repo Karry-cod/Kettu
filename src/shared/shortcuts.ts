@@ -3,9 +3,9 @@
 import type { RunningSend } from './settings'
 
 /** 快捷键在设置页与快捷键清单中的分组名称。 */
-export type ShortcutGroupName = 'general' | 'sessions' | 'composer' | 'terminal'
+export type ShortcutGroupName = 'general' | 'sessions' | 'composer' | 'terminal' | 'git'
 
-/** 开放给用户自定义的 16 项核心快捷键标识。 */
+/** 开放给用户自定义的核心快捷键标识。 */
 export const CUSTOMIZABLE_SHORTCUT_IDS = [
   'newSession',
   'newSessionNoProject',
@@ -23,12 +23,19 @@ export const CUSTOMIZABLE_SHORTCUT_IDS = [
   'focusComposer',
   'sideChat',
   'toggleTerminal',
+  'gitCommit',
+  'gitCommitAndPush',
+  'gitNextChange',
+  'gitPreviousChange',
 ] as const
 
 export type CustomizableShortcutId = (typeof CUSTOMIZABLE_SHORTCUT_IDS)[number]
 
 /** 用户持久化的快捷键覆写表：仅存储偏离默认值的绑定。 */
 export type CustomShortcutOverrides = Partial<Record<CustomizableShortcutId, string>>
+
+/** Restricts a customizable shortcut to a specific focused region instead of global dispatch. */
+export type ShortcutFocusScope = 'git-pane' | 'diff'
 
 /** 单项可自定义快捷键的注册元信息。 */
 export interface CustomizableShortcutDef {
@@ -38,11 +45,13 @@ export interface CustomizableShortcutDef {
   defaultKeys: string
   /** 是否仅在桌面端有效（Web 客户端不展示、不参与冲突检测）。 */
   desktopOnly?: boolean
-  /** 是否在 macOS 原生应用菜单中存在对应菜单项。 */
+  /** 是否在 macOS 原生应用菜单中存在对应菜单项（true 时默认注册原生加速器）。 */
   macMenu?: boolean
+  /** Focus region that owns this shortcut; never registered globally on macOS menus. */
+  focusScope?: ShortcutFocusScope
 }
 
-/** 全部 16 项核心可自定义快捷键定义，按设置页展示顺序排列。 */
+/** 全部可自定义快捷键定义，按设置页展示顺序排列。 */
 export const CUSTOMIZABLE_SHORTCUTS: readonly CustomizableShortcutDef[] = [
   { id: 'newSession', group: 'general', defaultKeys: 'Mod+N', macMenu: true },
   { id: 'newSessionNoProject', group: 'general', defaultKeys: 'Mod+Shift+N', macMenu: true },
@@ -66,6 +75,15 @@ export const CUSTOMIZABLE_SHORTCUTS: readonly CustomizableShortcutDef[] = [
   { id: 'focusComposer', group: 'composer', defaultKeys: 'Mod+L' },
   { id: 'sideChat', group: 'composer', defaultKeys: 'Mod+J' },
   { id: 'toggleTerminal', group: 'terminal', defaultKeys: 'Ctrl+`' },
+  { id: 'gitCommit', group: 'git', defaultKeys: 'Mod+Enter', focusScope: 'git-pane' },
+  {
+    id: 'gitCommitAndPush',
+    group: 'git',
+    defaultKeys: 'Mod+Shift+Enter',
+    focusScope: 'git-pane',
+  },
+  { id: 'gitNextChange', group: 'git', defaultKeys: 'F7', focusScope: 'diff' },
+  { id: 'gitPreviousChange', group: 'git', defaultKeys: 'Shift+F7', focusScope: 'diff' },
 ] as const
 
 const CUSTOMIZABLE_SET: ReadonlySet<string> = new Set(CUSTOMIZABLE_SHORTCUT_IDS)
@@ -396,6 +414,132 @@ export function validateGlobalShortcut(raw: unknown, platform?: string): Shortcu
     return { ok: false, reason: 'reserved-system' }
   }
   return { ok: true, normalized, parsed }
+}
+
+/** Built-in modes for stopping a running session via keyboard shortcut. */
+export const STOP_SESSION_PRESETS = ['esc', 'double-esc', 'off'] as const
+export type StopSessionPreset = (typeof STOP_SESSION_PRESETS)[number]
+
+/**
+ * Keyboard trigger for stopping a running session:
+ * - `'esc'`: single press of Esc (default)
+ * - `'double-esc'`: press Esc twice quickly
+ * - `'off'`: disabled (stop via button only)
+ * - canonical custom shortcut string (e.g. `'Mod+.'`, `'Ctrl+Shift+X'`, `'F8'`)
+ */
+export type StopSessionShortcut = StopSessionPreset | (string & {})
+
+export type StopSessionMode = StopSessionPreset | 'custom'
+
+export const DEFAULT_STOP_SESSION_SHORTCUT: StopSessionShortcut = 'esc'
+
+/** Maximum interval between two Esc presses in `'double-esc'` mode. */
+export const DOUBLE_ESC_WINDOW_MS = 800
+
+export function isStopSessionPreset(value: unknown): value is StopSessionPreset {
+  return value === 'esc' || value === 'double-esc' || value === 'off'
+}
+
+export type StopSessionValidationResult =
+  { ok: true; normalized: StopSessionShortcut } | { ok: false; reason: ShortcutValidationReason }
+
+/** Validates a candidate `shortcuts.stopSession` value (`'esc'`, `'double-esc'`, `'off'`, or a custom shortcut). */
+export function validateStopSessionShortcut(
+  raw: unknown,
+  platform?: string,
+): StopSessionValidationResult {
+  if (isStopSessionPreset(raw)) return { ok: true, normalized: raw }
+  const checked = validateCustomShortcut(raw, platform)
+  return checked.ok ? { ok: true, normalized: checked.normalized } : checked
+}
+
+/** Whether a value is a valid persisted `shortcuts.stopSession` setting. */
+export function isValidStopSessionShortcut(value: unknown): value is StopSessionShortcut {
+  return validateStopSessionShortcut(value).ok
+}
+
+/** Normalizes a persisted `shortcuts.stopSession` value; invalid values fall back to `'esc'`. */
+export function sanitizeStopSessionShortcut(raw: unknown): StopSessionShortcut {
+  const checked = validateStopSessionShortcut(raw)
+  return checked.ok ? checked.normalized : DEFAULT_STOP_SESSION_SHORTCUT
+}
+
+/** Classifies a `shortcuts.stopSession` value into its UI mode. */
+export function stopSessionMode(value: StopSessionShortcut | undefined): StopSessionMode {
+  const normalized = sanitizeStopSessionShortcut(value)
+  return isStopSessionPreset(normalized) ? normalized : 'custom'
+}
+
+/** Returns the normalized custom binding when `stopSession` is rebound, or null for preset modes. */
+export function customStopSessionBinding(value: StopSessionShortcut | undefined): string | null {
+  const normalized = sanitizeStopSessionShortcut(value)
+  return isStopSessionPreset(normalized) ? null : normalized
+}
+
+/** Whether a keyboard event is a plain unmodified Escape press. */
+export function isPlainEscapeEvent(event: ShortcutKeyEventLike): boolean {
+  return (
+    (event.code === 'Escape' || event.key === 'Escape') &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.altKey &&
+    !event.shiftKey
+  )
+}
+
+export type StopSessionKeyOutcome = 'none' | 'arm' | 'stop'
+
+/** Pure per-session double-Esc state machine and matcher for stopping a running turn. */
+export class DoubleEscGate {
+  private armedAt: number | null = null
+  private armedSessionId: string | null = null
+
+  constructor(private readonly windowMs = DOUBLE_ESC_WINDOW_MS) {}
+
+  reset(): void {
+    this.armedAt = null
+    this.armedSessionId = null
+  }
+
+  handle(
+    event: ShortcutKeyEventLike & { repeat?: boolean },
+    setting: StopSessionShortcut | undefined,
+    platform: string,
+    sessionId: string,
+    now: number,
+  ): StopSessionKeyOutcome {
+    if (event.isComposing || event.keyCode === 229) return 'none'
+    const normalized = sanitizeStopSessionShortcut(setting)
+    if (normalized === 'off') {
+      this.reset()
+      return 'none'
+    }
+    if (normalized === 'esc') {
+      this.reset()
+      return isPlainEscapeEvent(event) ? 'stop' : 'none'
+    }
+    if (normalized === 'double-esc') {
+      if (!isPlainEscapeEvent(event)) {
+        this.reset()
+        return 'none'
+      }
+      if (event.repeat) return 'none'
+      if (
+        this.armedAt !== null &&
+        this.armedSessionId === sessionId &&
+        now - this.armedAt <= this.windowMs
+      ) {
+        this.reset()
+        return 'stop'
+      }
+      this.armedAt = now
+      this.armedSessionId = sessionId
+      return 'arm'
+    }
+    this.reset()
+    if (event.repeat) return 'none'
+    return matchesShortcutEvent(event, normalized, platform) ? 'stop' : 'none'
+  }
 }
 
 /** Whether a value is a valid persisted `shortcuts.toggleWindow` string (empty = off). */
@@ -791,7 +935,6 @@ export type BuiltinReservedShortcutId =
   | 'forward'
   | 'history'
   | 'devTools'
-  | 'newBrowserTab'
 
 export interface BuiltinReservedShortcut {
   id: BuiltinReservedShortcutId
@@ -815,7 +958,6 @@ export function builtinReservedShortcuts(
     { id: 'back', keys: mac ? 'Mod+[' : 'Alt+Left' },
     { id: 'forward', keys: mac ? 'Mod+]' : 'Alt+Right' },
     { id: 'history', keys: mac ? 'Mod+Y' : 'Mod+H' },
-    { id: 'newBrowserTab', keys: 'Mod+T' },
   ]
   for (let digit = 1; digit <= 9; digit += 1) {
     items.push({ id: 'focusPane', keys: `Mod+${digit}` })
@@ -837,6 +979,7 @@ export type ShortcutConflict =
   | { kind: 'custom'; actionId: CustomizableShortcutId; binding: string }
   | { kind: 'builtin'; builtinId: BuiltinReservedShortcutId; binding: string }
   | { kind: 'stop-shortcut'; binding: string }
+  | { kind: 'stop-session'; binding: string }
   | { kind: 'toggle-window'; binding: string }
   | { kind: 'capture-area'; binding: string }
 
@@ -844,6 +987,8 @@ export interface ShortcutConflictOptions {
   desktop?: boolean
   /** 传入已生效的全局停止 Computer use 快捷键（Electron accelerator 格式）。 */
   stopShortcut?: string
+  /** Effective Stop running session shortcut setting (custom bindings participate in conflicts). */
+  stopSessionShortcut?: StopSessionShortcut
   /** Effective global show/hide main window shortcut (canonical shortcut format). */
   toggleWindowShortcut?: string
   /** Shortcut that captures an area of the screen (canonical shortcut format). */
@@ -900,6 +1045,11 @@ function findShortcutConflictInternal(
     if (stopCanonical && shortcutsEquivalentOnPlatform(normalized, stopCanonical, platform)) {
       return { kind: 'stop-shortcut', binding: stopCanonical }
     }
+  }
+
+  const stopSessionCustom = customStopSessionBinding(options.stopSessionShortcut)
+  if (stopSessionCustom && shortcutsEquivalentOnPlatform(normalized, stopSessionCustom, platform)) {
+    return { kind: 'stop-session', binding: stopSessionCustom }
   }
 
   if (desktop && options.toggleWindowShortcut) {
@@ -965,6 +1115,7 @@ export function findToggleWindowConflict(
   return findShortcutConflictInternal(null, candidate, overrides, platform, {
     desktop: true,
     stopShortcut: options.stopShortcut,
+    stopSessionShortcut: options.stopSessionShortcut,
     captureAreaShortcut: options.captureAreaShortcut,
   })
 }
@@ -979,7 +1130,23 @@ export function findCaptureAreaConflict(
   return findShortcutConflictInternal(null, candidate, overrides, platform, {
     desktop: true,
     stopShortcut: options.stopShortcut,
+    stopSessionShortcut: options.stopSessionShortcut,
     toggleWindowShortcut: options.toggleWindowShortcut,
+  })
+}
+
+/** Checks a candidate custom `shortcuts.stopSession` binding against every other shortcut of the app. */
+export function findStopSessionConflict(
+  candidate: string,
+  overrides: CustomShortcutOverrides | null | undefined,
+  platform: string,
+  options: Omit<ShortcutConflictOptions, 'stopSessionShortcut'> = {},
+): ShortcutConflict | null {
+  return findShortcutConflictInternal(null, candidate, overrides, platform, {
+    desktop: options.desktop ?? true,
+    stopShortcut: options.stopShortcut,
+    toggleWindowShortcut: options.toggleWindowShortcut,
+    captureAreaShortcut: options.captureAreaShortcut,
   })
 }
 
@@ -1032,6 +1199,8 @@ export interface ShortcutFocusContext {
   inTextInput: boolean
   /** 焦点是否位于会话主消息输入框 Composer（`.cm-content`）。 */
   inComposer: boolean
+  /** Focus is inside the Git pane (`[data-git-pane]`). */
+  inGitPane?: boolean
 }
 
 /**
@@ -1055,6 +1224,13 @@ export function shouldAllowShortcutInFocus(
   if (focus.recording) return false
   const parsed = parseShortcut(binding)
   if (!parsed) return false
+  const def = CUSTOMIZABLE_SHORTCUT_MAP[id]
+  if (def.focusScope === 'git-pane') {
+    return Boolean(focus.inGitPane) && !focus.inTerminal && !focus.inCodeEditor && !focus.inComposer
+  }
+  if (def.focusScope === 'diff') {
+    return !focus.inTerminal
+  }
   const mac = platform === 'darwin'
 
   if (focus.inTerminal) {
@@ -1131,7 +1307,7 @@ export function menuRegistersAcceleratorOnMac(
   overrides?: CustomShortcutOverrides | null,
 ): boolean {
   const def = CUSTOMIZABLE_SHORTCUT_MAP[id]
-  if (!def.macMenu) return false
+  if (!def.macMenu || def.focusScope) return false
   if (isCustomizedShortcut(id, overrides, 'darwin')) return false
   const parsed = parseShortcut(def.defaultKeys)
   return Boolean(parsed?.mod && !parsed.ctrl)
@@ -1232,6 +1408,9 @@ export type ShortcutAction =
   | 'resetZoom'
   | 'wheelZoom'
   | 'showShortcuts'
+  | 'filesSearch'
+  | 'newBrowserTab'
+  | 'devTools'
   | 'close'
   | 'quit'
   | 'previousSession'
@@ -1255,6 +1434,10 @@ export type ShortcutAction =
   | 'toggleTerminal'
   | 'newTerminal'
   | 'askSelection'
+  | 'gitCommit'
+  | 'gitCommitAndPush'
+  | 'gitNextChange'
+  | 'gitPreviousChange'
 
 export interface Shortcut {
   group: ShortcutGroupName
@@ -1284,8 +1467,10 @@ export interface BuildShortcutListOptions {
   overrides?: CustomShortcutOverrides | null
   toggleWindow?: string
   captureArea?: string
+  stopSession?: StopSessionShortcut
   historyShortcuts?: HistoryShortcutKeys
   stashPromptShortcut?: string
+  platform?: string
 }
 
 /**
@@ -1300,9 +1485,13 @@ export function buildShortcutList({
   overrides,
   toggleWindow,
   captureArea,
+  stopSession = DEFAULT_STOP_SESSION_SHORTCUT,
   historyShortcuts = historyShortcutsForPlatform('darwin'),
   stashPromptShortcut = DEFAULT_STASH_PROMPT_SHORTCUT,
+  platform,
 }: BuildShortcutListOptions): Shortcut[] {
+  const mac = platform ? platform === 'darwin' : historyShortcuts.back === 'Mod+['
+  const normalizedStopSession = sanitizeStopSessionShortcut(stopSession)
   const customItem = (id: CustomizableShortcutId): Shortcut[] => {
     const def = CUSTOMIZABLE_SHORTCUT_MAP[id]
     if (!desktop && def.desktopOnly) return []
@@ -1310,7 +1499,7 @@ export function buildShortcutList({
   }
 
   return [
-    // General: 9 editable, then optional global toggleWindow, then 8 fixed.
+    // General: 9 editable, then optional global toggleWindow, then fixed built-ins.
     ...customItem('newSession'),
     ...customItem('newSessionNoProject'),
     ...customItem('searchSessions'),
@@ -1333,16 +1522,40 @@ export function buildShortcutList({
     ...(desktop
       ? [{ group: 'general' as const, action: 'wheelZoom' as const, keys: 'Mod+Wheel' }]
       : []),
+    { group: 'general', action: 'filesSearch', keys: 'Mod+P' },
+    ...(desktop
+      ? [
+          { group: 'general' as const, action: 'newBrowserTab' as const, keys: 'Mod+T' },
+          {
+            group: 'general' as const,
+            action: 'devTools' as const,
+            keys: mac ? 'Mod+Alt+I' : 'Mod+Shift+I',
+          },
+        ]
+      : []),
     { group: 'general', action: 'close', keys: 'Mod+W' },
     ...(desktop ? [{ group: 'general' as const, action: 'quit' as const, keys: 'Mod+Q' }] : []),
-    // Sessions: 4 editable, then 4 fixed.
+    // Sessions: 4 editable, then fixed/configured session controls.
     ...customItem('previousSession'),
     ...customItem('nextSession'),
     ...customItem('jumpToMessage'),
     ...customItem('toggleSwarm'),
     { group: 'sessions', action: 'focusPane', keys: 'Mod+1-9' },
     { group: 'sessions', action: 'answerPermission', keys: '1-9' },
-    { group: 'sessions', action: 'cancelTurn', keys: 'Esc' },
+    ...(normalizedStopSession === 'off'
+      ? []
+      : [
+          {
+            group: 'sessions' as const,
+            action: 'cancelTurn' as const,
+            keys:
+              normalizedStopSession === 'esc'
+                ? 'Esc'
+                : normalizedStopSession === 'double-esc'
+                  ? 'Esc Esc'
+                  : normalizedStopSession,
+          },
+        ]),
     { group: 'sessions', action: 'findInSession', keys: 'Mod+F' },
     // Composer: 2 editable, then 6 fixed.
     ...customItem('focusComposer'),
@@ -1350,7 +1563,7 @@ export function buildShortcutList({
     { group: 'composer', action: 'send', keys: sendKey === 'enter' ? 'Enter' : 'Mod+Enter' },
     {
       group: 'composer',
-      action: runningSend === 'steer' ? 'queue' : 'sendNow',
+      action: runningSend === 'queue' ? 'sendNow' : 'queue',
       keys: sendKey === 'enter' ? 'Mod+Enter' : 'Mod+Shift+Enter',
     },
     { group: 'composer', action: 'newLine', keys: sendKey === 'enter' ? 'Shift+Enter' : 'Enter' },
@@ -1364,5 +1577,10 @@ export function buildShortcutList({
     ...customItem('toggleTerminal'),
     { group: 'terminal', action: 'newTerminal', keys: 'Ctrl+Shift+`' },
     { group: 'terminal', action: 'askSelection', keys: 'Mod+L' },
+    // Git: 4 editable.
+    ...customItem('gitCommit'),
+    ...customItem('gitCommitAndPush'),
+    ...customItem('gitNextChange'),
+    ...customItem('gitPreviousChange'),
   ]
 }

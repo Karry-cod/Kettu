@@ -35,6 +35,7 @@ import {
   PAUSE_CHECK_MS,
   PAUSE_POLL_MS,
   PAUSE_SETTLE_MS,
+  PAUSE_USER_INPUT_MS,
   isMacOs14,
   remoteComputerSessionKey,
   type ComputerUseDeps,
@@ -105,7 +106,11 @@ class FakeDriver implements DriverLike {
     return { content: [{ type: 'text', text: `${tool} done` }] }
   }
 
-  async stop(): Promise<void> {}
+  stopCalls = 0
+
+  async stop(): Promise<void> {
+    this.stopCalls += 1
+  }
 
   acted(): string[] {
     return this.calls.map((call) => call.tool).filter((tool) => tool !== 'list_apps')
@@ -123,13 +128,18 @@ interface Harness {
   notes: string[]
 }
 
-function harness(overrides?: Partial<Pick<ComputerUseDeps, 'platform' | 'osRelease'>>): Harness {
-  const driver = new FakeDriver()
+function harness(
+  overrides?: Partial<
+    Pick<ComputerUseDeps, 'platform' | 'osRelease' | 'userIdleMs' | 'readPublisher'>
+  > & { driver?: FakeDriver },
+): Harness {
+  const driver = overrides?.driver ?? new FakeDriver()
   const h: Omit<Harness, 'service'> = {
     driver,
     settings: {
       enabled: true,
       allowedApps: [],
+      blockedApps: [],
       pauseOnUse: true,
       stopShortcut: '',
       allowRemoteAgentAutomation: false,
@@ -143,6 +153,8 @@ function harness(overrides?: Partial<Pick<ComputerUseDeps, 'platform' | 'osRelea
   const deps: ComputerUseDeps = {
     platform: overrides?.platform ?? 'darwin',
     ...(overrides?.osRelease !== undefined ? { osRelease: overrides.osRelease } : {}),
+    ...(overrides?.readPublisher ? { readPublisher: overrides.readPublisher } : {}),
+    userIdleMs: overrides?.userIdleMs ?? (async () => 0),
     driver,
     self: { pids: [13], ids: ['sh.kettu.app'] },
     settings: () => h.settings,
@@ -592,6 +604,7 @@ describe('timeout recovery and call isolation', () => {
         pauseOnUse: true,
         stopShortcut: 'CommandOrControl+Alt+.',
         allowedApps: [],
+        blockedApps: [],
         allowRemoteAgentAutomation: false,
       }),
       allowAppsDirectly: () => allowDirectly,
@@ -668,6 +681,7 @@ describe('cross-host computer use (#5903)', () => {
     const settings: ComputerUseSettings = {
       enabled: overrides?.enabled ?? true,
       allowedApps: [{ id: 'com.apple.textedit', name: 'TextEdit' }],
+      blockedApps: [],
       pauseOnUse: true,
       stopShortcut: '',
       allowRemoteAgentAutomation: overrides?.allowRemote ?? true,
@@ -825,6 +839,20 @@ describe('cross-host computer use (#5903)', () => {
     })
     expect(unapproved.isError).toBe(true)
     expect(unapproved.structuredContent?.code).toBe('not_allowed')
+
+    // Stored mixed-case allowedApps matches case-insensitively in strict mode, while mixed-case blockedApps still wins.
+    h.settings.allowedApps = [{ id: 'Com.Apple.Notes', name: 'Notes' }]
+    const approvedMixedCase = await h.service.callRemote('dev-1', CALLER, 'computer_list_windows', {
+      pid: 12,
+    })
+    expect(approvedMixedCase.isError).toBeUndefined()
+    h.settings.blockedApps = [{ id: 'COM.APPLE.NOTES', name: 'Notes' }]
+    const blockedMixedCase = await h.service.callRemote('dev-1', CALLER, 'computer_list_windows', {
+      pid: 12,
+    })
+    expect(blockedMixedCase.isError).toBe(true)
+    expect(blockedMixedCase.structuredContent?.code).toBe('blocked')
+    h.settings.blockedApps = []
 
     // Turning allowRemoteAgentAutomation off immediately tears down the active remote hold.
     h.settings.allowRemoteAgentAutomation = false
@@ -1257,6 +1285,7 @@ describe('strict computerUse.enabled enforcement (#6145)', () => {
       settings: () => ({
         enabled,
         allowedApps: [{ id: 'com.apple.textedit', name: 'TextEdit' }],
+        blockedApps: [],
         pauseOnUse: true,
         stopShortcut: '',
         allowRemoteAgentAutomation: false,
@@ -1302,6 +1331,7 @@ describe('strict computerUse.enabled enforcement (#6145)', () => {
       settings: () => ({
         enabled,
         allowedApps: [],
+        blockedApps: [],
         pauseOnUse: true,
         stopShortcut: '',
         allowRemoteAgentAutomation: false,
@@ -1483,8 +1513,8 @@ function makeFakeDriverConnection(
 }
 
 describe('cua-driver MCP launch protocol', () => {
-  it('requests direct legacy per-tool MCP surface with embedded and offline env switches', () => {
-    expect(DRIVER_MCP_ARGS).toEqual(['mcp', '--direct', '--legacy-mcp'])
+  it('requests direct legacy per-tool MCP surface with no-overlay, embedded, and offline env switches (#12786)', () => {
+    expect(DRIVER_MCP_ARGS).toEqual(['mcp', '--direct', '--legacy-mcp', '--no-overlay'])
     expect(driverEnv({ DISPLAY: ':0', CUA_DRIVER_PERMISSION_MODE: 'unrestricted' })).toEqual({
       DISPLAY: ':0',
       CUA_DRIVER_EMBEDDED: '1',
@@ -2147,5 +2177,860 @@ describe('delivery_mode escalation & schema/allowlist parity (#8303)', () => {
         delivery_mode: 'foreground',
       },
     })
+  })
+})
+
+describe('user-blocked apps (#10200)', () => {
+  const TEXTEDIT: ComputerApp[] = [{ id: 'com.apple.textedit', name: 'TextEdit' }]
+  const NOTES: ComputerApp[] = [{ id: 'com.apple.notes', name: 'Notes' }]
+
+  it('enforces three-layer precedence: built-in -> user blockedApps -> allowedApps', async () => {
+    const h = harness()
+    // Put Terminal (built-in), Notes (user-blocked), and TextEdit (allowed) into allowedApps too.
+    h.settings.allowedApps = [
+      { id: 'com.apple.terminal', name: 'Terminal' },
+      { id: 'com.apple.notes', name: 'Notes' },
+      { id: 'com.apple.textedit', name: 'TextEdit' },
+    ]
+    h.settings.blockedApps = [
+      { id: 'com.apple.terminal', name: 'Terminal' },
+      { id: 'Com.Apple.Notes', name: 'Notes' },
+    ]
+
+    // Layer 1: Built-in denylist wins even when also present in blockedApps and allowedApps.
+    const termRes = await h.service.call('a', 'computer_list_windows', { pid: 11 })
+    expect(code(termRes)).toBe('blocked')
+    expect(String((termRes.structuredContent as { message?: string }).message ?? '')).toMatch(
+      /never uses terminals/i,
+    )
+
+    // Layer 2: User blockedApps wins over allowedApps (case-insensitive id match) and warns agent not to work around it.
+    const notesRes = await h.service.call('a', 'computer_list_windows', { pid: 12 })
+    expect(code(notesRes)).toBe('blocked')
+    const notesMsg = String((notesRes.structuredContent as { message?: string }).message ?? '')
+    expect(notesMsg).toMatch(/user blocked computer use/i)
+    expect(notesMsg).toMatch(/do not try another way/i)
+    expect(h.asked).toEqual([])
+    expect(h.driver.acted()).toEqual([])
+
+    // Layer 3: Non-blocked app in allowedApps runs without prompting.
+    const textEditRes = await h.service.call('a', 'computer_list_windows', { pid: 10 })
+    expect(textEditRes.isError).toBeUndefined()
+    expect(h.asked).toEqual([])
+  })
+
+  it('blocks user-blocked apps across every window tool, list_apps, and remote calls', async () => {
+    const h = harness()
+    h.settings.allowRemoteAgentAutomation = true
+    h.settings.allowedApps = [...TEXTEDIT, ...NOTES]
+    // Seed a valid snapshot token for TextEdit before blocking it so element-token calls also hit the blocklist first.
+    await h.service.call('a', 'computer_get_window_state', READ)
+    h.settings.blockedApps = [{ id: 'com.apple.textedit', name: 'TextEdit' }]
+    h.service.settingsChanged()
+    h.driver.calls = []
+
+    // computer_list_apps marks user-blocked app unavailable and instructs not to work around it.
+    const listed = await h.service.call('a', 'computer_list_apps', {})
+    expect(listed.isError).toBeUndefined()
+    const listedApps = (
+      listed.structuredContent as {
+        apps: Array<{ id: string; available: boolean; blockedByUser?: boolean }>
+      }
+    ).apps
+    expect(listedApps.find((a) => a.id === 'com.apple.textedit')).toMatchObject({
+      available: false,
+      blockedByUser: true,
+    })
+    expect(listedApps.find((a) => a.id === 'com.apple.notes')).toMatchObject({ available: true })
+    expect(listed.content[0]?.type === 'text' ? listed.content[0].text : '').toMatch(
+      /blocked by user/i,
+    )
+
+    // Every window read/action tool is blocked before calling the driver.
+    const calls: Array<[string, Record<string, unknown>]> = [
+      ['computer_list_windows', { pid: 10 }],
+      ['computer_get_window_state', READ],
+      ['computer_click', { ...READ, element_token: 's00000010:1' }],
+      ['computer_type_text', { ...READ, text: 'hello' }],
+      ['computer_press_key', { ...READ, key: 'return' }],
+      ['computer_hotkey', { ...READ, keys: ['cmd', 's'] }],
+      ['computer_scroll', { ...READ, x: 10, y: 10, direction: 'down' }],
+      ['computer_drag', { ...READ, from_x: 1, from_y: 1, to_x: 5, to_y: 5 }],
+      ['computer_invoke_menu', { ...READ, path: ['File', 'Save'] }],
+    ]
+    for (const [tool, input] of calls) {
+      const res = await h.service.call('a', tool, input)
+      expect(code(res), tool).toBe('blocked')
+      expect(String((res.structuredContent as { message?: string }).message ?? ''), tool).toMatch(
+        /do not try another way/i,
+      )
+    }
+
+    // Remote calls on the blocked app are also blocked even when allowRemoteAgentAutomation is on.
+    h.service.turnEnded('a')
+    const remoteRes = await h.service.callRemote(
+      'dev-1',
+      {
+        sourceHostName: 'Office Mac',
+        sourceSessionId: 'remote-block-1',
+        agentId: 'claude-code',
+        agentName: 'Claude Code',
+        sessionTitle: 'Remote blocked check',
+      },
+      'computer_get_window_state',
+      READ,
+    )
+    expect(remoteRes.isError).toBe(true)
+    expect(remoteRes.structuredContent?.code).toBe('blocked')
+    expect(String(remoteRes.structuredContent?.message ?? '')).toMatch(/do not try another way/i)
+
+    // Zero driver actions were invoked for the blocked app.
+    expect(h.driver.acted()).toEqual([])
+  })
+
+  it('blocks immediately mid-session: stops in-flight action, rejects next action, and keeps other apps usable', async () => {
+    const h = harness()
+    await answered(h, 'a', 'computer_get_window_state', READ, 'session')
+    expect(h.holds.at(-1)).toMatchObject({ app: 'TextEdit' })
+
+    // Start an in-flight click that hangs on the driver.
+    let resolveInFlight!: (result: CallToolResult) => void
+    h.driver.override = (tool) => {
+      if (tool !== 'click') return null
+      return new Promise<CallToolResult>((resolve) => {
+        resolveInFlight = resolve
+      })
+    }
+    const inFlight = h.service.call('a', 'computer_click', { ...READ, x: 5, y: 5 })
+    await vi.waitFor(() => expect(resolveInFlight).toBeTypeOf('function'))
+
+    // User blocks TextEdit mid-action.
+    const stopsBefore = h.driver.stopCalls
+    h.settings.blockedApps = [{ id: 'com.apple.textedit', name: 'TextEdit' }]
+    h.service.settingsChanged()
+
+    // In-flight action stops immediately with code 'blocked' and user-blocked guidance.
+    const aborted = await inFlight
+    expect(code(aborted)).toBe('blocked')
+    expect(String((aborted.structuredContent as { message?: string }).message ?? '')).toMatch(
+      /user blocked computer use/i,
+    )
+    expect(h.driver.stopCalls).toBeGreaterThan(stopsBefore)
+    expect(h.holds.at(-1)).toBeNull()
+    // Resolving the orphaned driver call later has no effect.
+    resolveInFlight({ content: [{ type: 'text', text: 'late' }] })
+
+    // Next action on TextEdit is also immediately blocked without prompting.
+    h.driver.override = null
+    const next = await h.service.call('a', 'computer_type_text', { ...READ, text: 'secret' })
+    expect(code(next)).toBe('blocked')
+
+    // show() and frame() also refuse to touch a newly blocked app even before settingsChanged() runs.
+    h.settings.blockedApps = []
+    h.settings.allowedApps = NOTES
+    await h.service.call('a', 'computer_get_window_state', { pid: 12, window_id: 2 })
+    h.driver.calls = []
+    h.settings.blockedApps = [{ id: 'com.apple.notes', name: 'Notes' }]
+    await expect(h.service.frame()).resolves.toBeNull()
+    await h.service.show('a')
+    expect(h.driver.calls).toEqual([])
+    expect(h.holds.at(-1)).toBeNull()
+
+    // Other non-blocked apps in the same session still work (session is not globally stopped).
+    h.settings.blockedApps = [{ id: 'com.apple.textedit', name: 'TextEdit' }]
+    const otherOk = await h.service.call('a', 'computer_list_windows', { pid: 12 })
+    expect(otherOk.isError).toBeUndefined()
+  })
+
+  it('settles a waiting approval card and stops a paused take-over call when the app becomes blocked', async () => {
+    const h = harness()
+    // 1. Waiting approval card settles immediately and returns 'blocked' rather than 'not_allowed'.
+    const pendingAsk = h.service.call('a', 'computer_list_windows', { pid: 10 })
+    await vi.waitFor(() => expect(h.asked).toHaveLength(1))
+    h.settings.blockedApps = [{ id: 'com.apple.textedit', name: 'TextEdit' }]
+    h.service.settingsChanged()
+    expect(code(await pendingAsk)).toBe('blocked')
+    expect(h.settled).toEqual([[1, 'deny']])
+    expect(h.always).toEqual([])
+
+    // Removing the app from blockedApps in the SAME session asks again instead of treating the block as a user denial.
+    h.settings.blockedApps = []
+    h.service.settingsChanged()
+    const reAsk = h.service.call('a', 'computer_list_windows', { pid: 10 })
+    await vi.waitFor(() => expect(h.asked).toHaveLength(2))
+    h.service.answer(2, 'session')
+    expect((await reAsk).isError).toBeUndefined()
+
+    // Stale approval answered with 'always' after the app is already blocked is overridden to 'blocked' without recording a session denial.
+    const staleAsk = h.service.call('a', 'computer_list_windows', { pid: 12 })
+    await vi.waitFor(() => expect(h.asked).toHaveLength(3))
+    h.settings.blockedApps = [{ id: 'com.apple.notes', name: 'Notes' }]
+    h.service.answer(3, 'always')
+    expect(code(await staleAsk)).toBe('blocked')
+    expect(h.always).toEqual([])
+    h.settings.blockedApps = []
+    h.service.settingsChanged()
+    const notesReAsk = h.service.call('a', 'computer_list_windows', { pid: 12 })
+    await vi.waitFor(() => expect(h.asked).toHaveLength(4))
+    h.service.answer(4, 'session')
+    expect((await notesReAsk).isError).toBeUndefined()
+
+    // 2. Call waiting on Take over stops immediately with 'blocked' when its app is blocked.
+    h.settings.blockedApps = []
+    h.settings.allowedApps = NOTES
+    await h.service.call('a', 'computer_get_window_state', { pid: 12, window_id: 2 })
+    h.service.takeOver('a')
+    const pausedCall = h.service.call('a', 'computer_click', { pid: 12, window_id: 2, x: 2, y: 2 })
+    await Promise.resolve()
+    await Promise.resolve()
+    h.settings.blockedApps = [{ id: 'com.apple.notes', name: 'Notes' }]
+    h.service.settingsChanged()
+    expect(code(await pausedCall)).toBe('blocked')
+    expect(h.holds.at(-1)).toBeNull()
+  })
+
+  it('cannot be bypassed by allowAppsDirectly (Full access)', async () => {
+    const driver = new FakeDriver()
+    const service = new ComputerUse({
+      platform: 'darwin',
+      driver,
+      self: { pids: [13], ids: ['sh.kettu.app'] },
+      settings: () => ({
+        enabled: true,
+        allowedApps: TEXTEDIT,
+        blockedApps: TEXTEDIT,
+        pauseOnUse: true,
+        stopShortcut: '',
+        allowRemoteAgentAutomation: false,
+      }),
+      allowAppsDirectly: () => true,
+      turnRefusal: () => null,
+      sessionTitle: () => 'Session',
+      asked: () => {},
+      settled: () => {},
+      allowAlways: () => {},
+      using: () => {},
+      permissions: async () => ({ accessibility: true, screenRecording: true }),
+      setupAsked: () => {},
+      setupDone: () => {},
+      setupSettled: () => {},
+      stopped: () => {},
+      handedBack: () => {},
+      paused: () => {},
+      agent: () => ({ id: 'claude-code', name: 'Claude Code' }),
+      held: () => {},
+      log: () => {},
+    })
+    const res = await service.call('a', 'computer_list_windows', { pid: 10 })
+    expect(code(res)).toBe('blocked')
+    expect(driver.acted()).toEqual([])
+  })
+
+  it('matches stored mixed-case allowedApps and blockedApps case-insensitively in local calls', async () => {
+    // Local call with existing mixed-case allowedApps entry succeeds without prompting.
+    const local = harness()
+    local.settings.allowedApps = [{ id: 'Com.Apple.TextEdit', name: 'TextEdit' }]
+    const localResult = await local.service.call('s1', 'computer_list_windows', { pid: 10 })
+    expect(local.asked).toHaveLength(0)
+    expect(localResult.isError).toBeUndefined()
+
+    // Mixed-case blockedApps entry still blocks even when allowedApps also lists it.
+    local.settings.allowedApps = [{ id: 'Com.Apple.Notes', name: 'Notes' }]
+    local.settings.blockedApps = [{ id: 'COM.APPLE.NOTES', name: 'Notes' }]
+    expect(code(await local.service.call('s1', 'computer_list_windows', { pid: 12 }))).toBe(
+      'blocked',
+    )
+  })
+})
+
+describe('pause-on-use real user input guard (#12657)', () => {
+  // On win32 appIdentity derives the app id from launch_path basename ('textedit.app').
+  const TEXTEDIT = [{ id: 'textedit.app', name: 'TextEdit' }]
+  const last = (h: Harness) => h.holds[h.holds.length - 1]
+
+  it('does not trigger takeover on programmatic foreground switches when keyboard and mouse are idle', async () => {
+    vi.useFakeTimers()
+    let idleMs: number | null = 97_000
+    let idleChecks = 0
+    const h = harness({
+      platform: 'win32',
+      userIdleMs: async () => {
+        idleChecks += 1
+        return idleMs
+      },
+    })
+    h.settings.allowedApps = TEXTEDIT
+
+    await h.service.call('a', 'computer_get_window_state', READ)
+    await vi.advanceTimersByTimeAsync(PAUSE_SETTLE_MS + PAUSE_POLL_MS)
+    // While the app stays in the background, no OS idle probe is spawned.
+    expect(idleChecks).toBe(0)
+
+    // External program calls SetForegroundWindow while user has been idle for 97s.
+    h.driver.frontPid = 10
+    await vi.advanceTimersByTimeAsync(PAUSE_POLL_MS)
+    expect(idleChecks).toBe(1)
+    expect(last(h)?.control).toBe('agent')
+    expect(h.notes).toEqual([])
+
+    // Staying in the foreground neither locks out computer_list_windows nor re-spawns idle probes.
+    await vi.advanceTimersByTimeAsync(PAUSE_POLL_MS * 3)
+    expect(idleChecks).toBe(1)
+    const listed = await h.service.call('a', 'computer_list_windows', { pid: 10 })
+    expect(listed.isError).toBeUndefined()
+    expect(code(listed)).toBeUndefined()
+    expect(h.driver.acted()).toContain('list_windows')
+
+    // Leaving front and returning with genuine user input still triggers takeover.
+    h.driver.frontPid = 13
+    await vi.advanceTimersByTimeAsync(PAUSE_SETTLE_MS + PAUSE_POLL_MS)
+    idleMs = 150
+    h.driver.frontPid = 10
+    await vi.advanceTimersByTimeAsync(PAUSE_POLL_MS)
+    expect(idleChecks).toBe(2)
+    expect(last(h)?.control).toBe('you')
+    expect(h.notes).toEqual(['a paused in TextEdit'])
+  })
+
+  it('counts real user input even when an async idle probe (such as Windows PowerShell) takes longer than PAUSE_POLL_MS', async () => {
+    vi.useFakeTimers()
+    const h = harness({
+      platform: 'win32',
+      userIdleMs: async () => {
+        const clickAgeAtStart = 200
+        const probeLatency = 1_800
+        await new Promise((resolve) => setTimeout(resolve, probeLatency))
+        return clickAgeAtStart + probeLatency
+      },
+    })
+    h.settings.allowedApps = TEXTEDIT
+
+    await h.service.call('a', 'computer_get_window_state', READ)
+    await vi.advanceTimersByTimeAsync(PAUSE_SETTLE_MS + PAUSE_POLL_MS)
+    h.driver.frontPid = 10
+    await vi.advanceTimersByTimeAsync(PAUSE_POLL_MS + 1_800)
+    expect(last(h)?.control).toBe('you')
+    expect(h.notes).toEqual(['a paused in TextEdit'])
+  })
+
+  it('ignores input timestamps at or before quietSince and falls back when idle probing is unavailable', async () => {
+    vi.useFakeTimers()
+    let idleMs: number | null = PAUSE_USER_INPUT_MS + 1_000
+    const h = harness({
+      platform: 'win32',
+      userIdleMs: async () => idleMs,
+    })
+    h.settings.allowedApps = TEXTEDIT
+
+    await h.service.call('a', 'computer_get_window_state', READ)
+    // Advance just past PAUSE_SETTLE_MS (1500ms); an input from before quietSince must not pause.
+    await vi.advanceTimersByTimeAsync(PAUSE_SETTLE_MS + PAUSE_POLL_MS)
+    idleMs = PAUSE_SETTLE_MS + PAUSE_POLL_MS + 500
+    h.driver.frontPid = 10
+    await vi.advanceTimersByTimeAsync(PAUSE_POLL_MS)
+    expect(last(h)?.control).toBe('agent')
+
+    // When OS idle probing returns null (unavailable), foreground transitions still pause as before.
+    h.driver.frontPid = 13
+    await vi.advanceTimersByTimeAsync(PAUSE_POLL_MS * 2)
+    idleMs = null
+    h.driver.frontPid = 10
+    await vi.advanceTimersByTimeAsync(PAUSE_POLL_MS)
+    expect(last(h)?.control).toBe('you')
+  })
+
+  it('does not trigger stale takeover if hand-back or an agent call updates quietSince while idle probe is in flight', async () => {
+    vi.useFakeTimers()
+    let resolveProbe!: (ms: number | null) => void
+    const h = harness({
+      platform: 'win32',
+      userIdleMs: () =>
+        new Promise<number | null>((resolve) => {
+          resolveProbe = resolve
+        }),
+    })
+    h.settings.allowedApps = TEXTEDIT
+
+    await h.service.call('a', 'computer_get_window_state', READ)
+    await vi.advanceTimersByTimeAsync(PAUSE_SETTLE_MS + PAUSE_POLL_MS)
+    h.driver.frontPid = 10
+    await vi.advanceTimersByTimeAsync(PAUSE_POLL_MS)
+    expect(resolveProbe).toBeTypeOf('function')
+
+    // Before the slow probe settles, the user explicitly hands back (refreshing quietSince).
+    h.service.handBack('a')
+    resolveProbe(50)
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(last(h)?.control).toBe('agent')
+    expect(h.notes).toEqual([])
+  })
+})
+
+describe('remote computer-use takeover and hand-back sync (#12890)', () => {
+  const TEXTEDIT = [{ id: 'com.apple.textedit', name: 'TextEdit' }]
+
+  it('updates quietSince on handBack so focus returning immediately after hand-back does not re-pause', async () => {
+    vi.useFakeTimers()
+    const h = harness({ userIdleMs: async () => 0 })
+    h.settings.allowedApps = TEXTEDIT
+    await h.service.call('a', 'computer_get_window_state', READ)
+    await vi.advanceTimersByTimeAsync(PAUSE_SETTLE_MS + PAUSE_POLL_MS)
+
+    // User takes over by bringing the app forward.
+    h.driver.frontPid = 10
+    await vi.advanceTimersByTimeAsync(PAUSE_POLL_MS)
+    expect(h.holds.at(-1)?.control).toBe('you')
+
+    // User switches to Kettu to click Hand back, then focus returns to the app within PAUSE_SETTLE_MS.
+    h.driver.frontPid = 13
+    h.service.handBack('a')
+    expect(h.holds.at(-1)?.control).toBe('agent')
+    await vi.advanceTimersByTimeAsync(PAUSE_POLL_MS)
+    h.driver.frontPid = 10
+    await vi.advanceTimersByTimeAsync(PAUSE_POLL_MS)
+    expect(h.holds.at(-1)?.control).toBe('agent')
+
+    // Read-only calls resume immediately without waiting CONTROL_WAIT_MS.
+    const listed = await h.service.call('a', 'computer_list_windows', { pid: 10 })
+    expect(listed.isError).toBeUndefined()
+    expect(code(listed)).toBeUndefined()
+  })
+
+  it('awaits computer_control hand-back, surfaces bridge failures without clearing hold state, and ignores stale call holds', async () => {
+    let controlShouldFail = true
+    let resolveInFlightCall!: (value: { ok: true; data: unknown }) => void
+    const syncedViews: Array<{ sessionId: string; view: ComputerUseView | null }> = []
+    const outgoingHolds: Array<ComputerHold | null> = []
+    const router = new ComputerToolsRouter({
+      local: null,
+      resolveHost: async () => ({
+        hostId: 'h-studio',
+        name: 'Studio Mac',
+        platform: 'darwin',
+        online: true,
+        self: false,
+        projects: [],
+        agents: [],
+        load: null,
+      }),
+      bridge: async (call) => {
+        if (call.kind === 'computer_call') {
+          if (call.tool === 'computer_list_windows') {
+            return new Promise((resolve) => {
+              resolveInFlightCall = resolve
+            })
+          }
+          return {
+            ok: true,
+            data: {
+              content: [{ type: 'text', text: 'user has control' }],
+              structuredContent: { code: 'user_has_control', message: 'user has control' },
+              hold: {
+                app: 'TextEdit',
+                appPath: null,
+                action: 'read',
+                control: 'you',
+                window: { id: 1, title: 'Notes.txt' },
+                act: null,
+              },
+            },
+          }
+        }
+        if (call.kind === 'computer_control') {
+          if (controlShouldFail) {
+            return { ok: false, code: 'offline', message: 'Host "Studio Mac" is offline.' }
+          }
+          return {
+            ok: true,
+            data: {
+              hold: {
+                app: 'TextEdit',
+                appPath: null,
+                action: 'read',
+                control: call.action === 'take-over' ? 'you' : 'agent',
+                window: { id: 1, title: 'Notes.txt' },
+                act: null,
+              },
+            },
+          }
+        }
+        return { ok: false, code: 'failed', message: 'unexpected' }
+      },
+      localHostName: () => 'Office Mac',
+      turnRefusal: () => null,
+      sessionTitle: () => 'Remote sync test',
+      agent: () => ({ id: 'claude-code', name: 'Claude Code' }),
+      using: (sessionId, view) => syncedViews.push({ sessionId, view }),
+      stopped: () => {},
+      held: (hold) => outgoingHolds.push(hold),
+      log: () => {},
+    })
+
+    // Seed activeRemote in control='you'.
+    await router.call('s1', 'computer_get_window_state', {
+      host: 'Studio Mac',
+      pid: 10,
+      window_id: 1,
+    })
+    expect(syncedViews.at(-1)?.view?.control).toBe('you')
+    expect(outgoingHolds.at(-1)?.control).toBe('you')
+
+    // 1. Failed hand-back rejects (surfacing the error) and preserves activeRemote / view so user can retry.
+    await expect(router.control('s1', 'hand-back')).rejects.toThrow(/offline/i)
+    expect(syncedViews.at(-1)?.view?.control).toBe('you')
+    expect(outgoingHolds.at(-1)?.control).toBe('you')
+
+    // 2. Start an in-flight call that will return a stale user_has_control AFTER hand-back succeeds.
+    const staleCall = router.call('s1', 'computer_list_windows', { host: 'Studio Mac', pid: 10 })
+    await vi.waitFor(() => expect(resolveInFlightCall).toBeTypeOf('function'))
+
+    // Retrying hand-back now succeeds and reconciles view + outgoing hold to control='agent'.
+    controlShouldFail = false
+    await expect(router.control('s1', 'hand-back')).resolves.toBeUndefined()
+    expect(syncedViews.at(-1)?.view?.control).toBe('agent')
+    expect(outgoingHolds.at(-1)?.control).toBe('agent')
+
+    // Stale call response arriving late with control='you' must NOT revert the reconciled agent state.
+    resolveInFlightCall({
+      ok: true,
+      data: {
+        content: [{ type: 'text', text: 'user has control' }],
+        structuredContent: { code: 'user_has_control', message: 'user has control' },
+        hold: {
+          app: 'TextEdit',
+          appPath: null,
+          action: 'read',
+          control: 'you',
+          window: { id: 1, title: 'Notes.txt' },
+          act: null,
+        },
+      },
+    })
+    await staleCall
+    expect(syncedViews.at(-1)?.view?.control).toBe('agent')
+    expect(outgoingHolds.at(-1)?.control).toBe('agent')
+  })
+
+  it('reconciles takeover and hand-back end-to-end across paired hosts when handed back from either host', async () => {
+    vi.useFakeTimers()
+    const targetHost = harness({ platform: 'darwin', userIdleMs: async () => 0 })
+    targetHost.settings.allowRemoteAgentAutomation = true
+    targetHost.settings.allowedApps = TEXTEDIT
+
+    const syncedViews: Array<{ sessionId: string; view: ComputerUseView | null }> = []
+    const outgoingHolds: Array<ComputerHold | null> = []
+    const router = new ComputerToolsRouter({
+      local: null,
+      resolveHost: async () => ({
+        hostId: 'h-target',
+        name: 'Target Mac',
+        platform: 'darwin',
+        online: true,
+        self: false,
+        projects: [],
+        agents: [],
+        load: null,
+      }),
+      bridge: async (call) => {
+        if (call.kind === 'computer_call') {
+          const data = await targetHost.service.callRemote(
+            'dev-caller',
+            call.caller,
+            call.tool,
+            call.input,
+          )
+          return { ok: true, data }
+        }
+        if (call.kind === 'computer_control') {
+          const hold = targetHost.service.controlRemote(
+            'dev-caller',
+            call.sourceSessionId,
+            call.action,
+          )
+          return { ok: true, data: { hold } }
+        }
+        return { ok: false, code: 'failed', message: 'unexpected' }
+      },
+      localHostName: () => 'Caller Mac',
+      turnRefusal: () => null,
+      sessionTitle: () => 'Paired Mac task',
+      agent: () => ({ id: 'claude-code', name: 'Claude Code' }),
+      using: (sessionId, view) => syncedViews.push({ sessionId, view }),
+      stopped: () => {},
+      held: (hold) => outgoingHolds.push(hold),
+      log: () => {},
+    })
+
+    // Initial read establishes the remote hold on Target Mac.
+    const first = await router.call('s1', 'computer_get_window_state', {
+      host: 'Target Mac',
+      ...READ,
+    })
+    expect(first.isError).toBeUndefined()
+    expect(syncedViews.at(-1)?.view?.control).toBe('agent')
+
+    // User manually activates TextEdit on Target Mac -> pauseOnUse triggers takeover.
+    await vi.advanceTimersByTimeAsync(PAUSE_SETTLE_MS + PAUSE_POLL_MS)
+    targetHost.driver.frontPid = 10
+    await vi.advanceTimersByTimeAsync(PAUSE_POLL_MS)
+    expect(targetHost.holds.at(-1)?.control).toBe('you')
+
+    // Read call returns user_has_control after CONTROL_WAIT_MS and updates Caller Mac view to 'you'.
+    const waiting1 = router.call('s1', 'computer_get_window_state', {
+      host: 'Target Mac',
+      ...READ,
+    })
+    await vi.advanceTimersByTimeAsync(CONTROL_WAIT_MS)
+    const heldResult = await waiting1
+    expect(code(heldResult)).toBe('user_has_control')
+    expect(syncedViews.at(-1)?.view?.control).toBe('you')
+
+    // Case A: User hands back from Caller Mac, then Target Mac focus toggles within settle window.
+    targetHost.driver.frontPid = 13
+    await router.control('s1', 'hand-back')
+    expect(syncedViews.at(-1)?.view?.control).toBe('agent')
+    expect(outgoingHolds.at(-1)?.control).toBe('agent')
+    expect(targetHost.holds.at(-1)?.control).toBe('agent')
+    await vi.advanceTimersByTimeAsync(PAUSE_POLL_MS)
+    targetHost.driver.frontPid = 10
+    await vi.advanceTimersByTimeAsync(PAUSE_POLL_MS)
+    expect(targetHost.holds.at(-1)?.control).toBe('agent')
+
+    // Subsequent read-only calls succeed immediately (no 20s wait).
+    const resumedState = await router.call('s1', 'computer_get_window_state', {
+      host: 'Target Mac',
+      ...READ,
+    })
+    expect(resumedState.isError).toBeUndefined()
+    expect(code(resumedState)).toBeUndefined()
+    const resumedWindows = await router.call('s1', 'computer_list_windows', {
+      host: 'Target Mac',
+      pid: 10,
+    })
+    expect(resumedWindows.isError).toBeUndefined()
+    expect(code(resumedWindows)).toBeUndefined()
+
+    // Case B: Second takeover on Target Mac, handed back locally on Target Mac's overlay.
+    targetHost.driver.frontPid = 13
+    await vi.advanceTimersByTimeAsync(PAUSE_SETTLE_MS + PAUSE_POLL_MS)
+    targetHost.driver.frontPid = 10
+    await vi.advanceTimersByTimeAsync(PAUSE_POLL_MS)
+    expect(targetHost.holds.at(-1)?.control).toBe('you')
+
+    // Caller Mac sees 'you' while another read starts waiting.
+    const waiting2 = router.call('s1', 'computer_get_window_state', {
+      host: 'Target Mac',
+      ...READ,
+    })
+    await vi.advanceTimersByTimeAsync(CONTROL_WAIT_MS)
+    expect(code(await waiting2)).toBe('user_has_control')
+    expect(syncedViews.at(-1)?.view?.control).toBe('you')
+
+    // User hands back directly on Target Mac (using the remote session key).
+    const remoteKey = remoteComputerSessionKey('dev-caller', 's1')
+    targetHost.driver.frontPid = 13
+    targetHost.service.handBack(remoteKey)
+    expect(targetHost.holds.at(-1)?.control).toBe('agent')
+    await vi.advanceTimersByTimeAsync(PAUSE_POLL_MS)
+    targetHost.driver.frontPid = 10
+    await vi.advanceTimersByTimeAsync(PAUSE_POLL_MS)
+    expect(targetHost.holds.at(-1)?.control).toBe('agent')
+
+    // Caller Mac read-only call resumes immediately AND reconciles Caller Mac view back to 'agent'.
+    const afterTargetHandBack = await router.call('s1', 'computer_list_windows', {
+      host: 'Target Mac',
+      pid: 10,
+    })
+    expect(afterTargetHandBack.isError).toBeUndefined()
+    expect(code(afterTargetHandBack)).toBeUndefined()
+    expect(syncedViews.at(-1)?.view?.control).toBe('agent')
+    expect(outgoingHolds.at(-1)?.control).toBe('agent')
+
+    // Redundant hand-back click on Caller Mac after Target Mac already handed back is clean and idempotent.
+    await expect(router.control('s1', 'hand-back')).resolves.toBeUndefined()
+    expect(syncedViews.at(-1)?.view?.control).toBe('agent')
+  })
+
+  it('forwards hand-back to an in-flight remote call even before activeRemote is populated', async () => {
+    const targetHost = harness({ platform: 'darwin', userIdleMs: async () => 0 })
+    targetHost.settings.allowRemoteAgentAutomation = true
+    targetHost.settings.allowedApps = TEXTEDIT
+    const remoteKey = remoteComputerSessionKey('dev-caller', 's-inflight')
+
+    // Pre-seed Target Mac in user-held state from an earlier turn whose release never arrived.
+    await targetHost.service.callRemote(
+      'dev-caller',
+      {
+        sourceHostName: 'Caller Mac',
+        sourceSessionId: 's-inflight',
+        agentId: 'claude-code',
+        agentName: 'Claude Code',
+        sessionTitle: 'In-flight test',
+      },
+      'computer_get_window_state',
+      READ,
+    )
+    targetHost.service.takeOver(remoteKey)
+    expect(targetHost.holds.at(-1)?.control).toBe('you')
+
+    const syncedViews: Array<{ sessionId: string; view: ComputerUseView | null }> = []
+    const router = new ComputerToolsRouter({
+      local: null,
+      resolveHost: async () => ({
+        hostId: 'h-target',
+        name: 'Target Mac',
+        platform: 'darwin',
+        online: true,
+        self: false,
+        projects: [],
+        agents: [],
+        load: null,
+      }),
+      bridge: async (call) => {
+        if (call.kind === 'computer_call') {
+          const data = await targetHost.service.callRemote(
+            'dev-caller',
+            call.caller,
+            call.tool,
+            call.input,
+          )
+          return { ok: true, data }
+        }
+        if (call.kind === 'computer_control') {
+          const hold = targetHost.service.controlRemote(
+            'dev-caller',
+            call.sourceSessionId,
+            call.action,
+          )
+          return { ok: true, data: { hold } }
+        }
+        return { ok: false, code: 'failed', message: 'unexpected' }
+      },
+      localHostName: () => 'Caller Mac',
+      turnRefusal: () => null,
+      sessionTitle: () => 'In-flight test',
+      agent: () => ({ id: 'claude-code', name: 'Claude Code' }),
+      using: (sessionId, view) => syncedViews.push({ sessionId, view }),
+      stopped: () => {},
+      log: () => {},
+    })
+
+    // Fresh router has no activeRemote yet; call blocks waiting on Target Mac takeover.
+    const pending = router.call('s-inflight', 'computer_list_windows', {
+      host: 'Target Mac',
+      pid: 10,
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Handing back on Caller Mac reaches Target Mac via pendingRemote and unblocks the call immediately.
+    await router.control('s-inflight', 'hand-back')
+    const resumed = await pending
+    expect(resumed.isError).toBeUndefined()
+    expect(code(resumed)).toBeUndefined()
+    expect(syncedViews.at(-1)?.view?.control).toBe('agent')
+  })
+})
+
+describe('Windows/Linux approval identity binding (#13038)', () => {
+  it('isolates same-basename apps across install roots and publishers while preserving updates and legacy grants', async () => {
+    const winApps = [
+      {
+        pid: 101,
+        name: 'Acme',
+        launch_path: 'C:\\Users\\Alice\\AppData\\Local\\Acme\\app-1.0.0\\app.exe',
+        running: true,
+        active: false,
+      },
+      {
+        pid: 102,
+        name: 'Acme',
+        launch_path: 'C:\\Users\\Alice\\AppData\\Local\\Acme\\app-2.0.0\\app.exe',
+        running: true,
+        active: false,
+      },
+      {
+        pid: 103,
+        name: 'Acme',
+        launch_path: 'C:\\Temp\\Evil\\app.exe',
+        running: true,
+        active: false,
+      },
+      {
+        pid: 104,
+        name: 'Acme Unsigned',
+        launch_path: 'C:\\Users\\Alice\\AppData\\Local\\Acme\\app-3.0.0\\app.exe',
+        running: true,
+        active: false,
+      },
+    ]
+    const driver = new FakeDriver()
+    driver.override = (tool) =>
+      tool === 'list_apps'
+        ? Promise.resolve({
+            content: [{ type: 'text', text: 'apps' }],
+            structuredContent: { apps: winApps },
+          })
+        : null
+    const publishers: Record<string, string | null> = {
+      'C:\\Users\\Alice\\AppData\\Local\\Acme\\app-1.0.0\\app.exe': 'authenticode:cn=acme corp',
+      'C:\\Users\\Alice\\AppData\\Local\\Acme\\app-2.0.0\\app.exe': 'authenticode:cn=acme corp',
+      'C:\\Temp\\Evil\\app.exe': 'authenticode:cn=evil corp',
+      'C:\\Users\\Alice\\AppData\\Local\\Acme\\app-3.0.0\\app.exe': null,
+    }
+    const h = harness({
+      driver,
+      platform: 'win32',
+      readPublisher: async (launchPath) => publishers[launchPath] ?? null,
+    })
+
+    // 1. Always-allowing Acme v1 records installRoot, publisher, and full executable path.
+    await answered(h, 's1', 'computer_list_windows', { pid: 101 }, 'always')
+    expect(h.asked).toHaveLength(1)
+    expect(h.asked[0]!.app).toEqual({
+      id: 'app.exe',
+      name: 'Acme',
+      installRoot: 'c:/users/alice/appdata/local/acme',
+      publisher: 'authenticode:cn=acme corp',
+      path: 'C:\\Users\\Alice\\AppData\\Local\\Acme\\app-1.0.0\\app.exe',
+    })
+    h.settings.allowedApps = [...h.always]
+
+    // 2. Updated version (app-2.0.0) under the same installRoot + publisher reuses the saved grant in a new session.
+    h.service.turnEnded('s1')
+    const updatedRes = await h.service.call('s2', 'computer_list_windows', { pid: 102 })
+    expect(updatedRes.isError).toBeUndefined()
+    expect(h.asked).toHaveLength(1)
+
+    // 3. Same-basename executable in another directory cannot reuse the grant and shows its full path.
+    const evilRes = await answered(h, 's2', 'computer_list_windows', { pid: 103 }, 'deny')
+    expect(code(evilRes)).toBe('not_allowed')
+    expect(h.asked).toHaveLength(2)
+    expect(h.asked[1]!.app.path).toBe('C:\\Temp\\Evil\\app.exe')
+
+    // 4. Denying the unrelated path does not deny the legitimate install root in the same session.
+    const legitAgain = await h.service.call('s2', 'computer_list_windows', { pid: 101 })
+    expect(legitAgain.isError).toBeUndefined()
+
+    // 5. Unsigned binary even under the same installRoot cannot reuse a publisher-bound grant.
+    const unsignedRes = await answered(h, 's2', 'computer_list_windows', { pid: 104 }, 'deny')
+    expect(code(unsignedRes)).toBe('not_allowed')
+    expect(h.asked).toHaveLength(3)
+    expect(h.asked[2]!.app.path).toBe('C:\\Users\\Alice\\AppData\\Local\\Acme\\app-3.0.0\\app.exe')
+
+    // 6. Blocking by basename revokes all session grants for that basename fail-closed.
+    h.service.turnEnded('s2')
+    await answered(h, 's3', 'computer_list_windows', { pid: 103 }, 'session')
+    h.settings.blockedApps = [{ id: 'app.exe', name: 'App' }]
+    h.service.settingsChanged()
+    expect(code(await h.service.call('s3', 'computer_list_windows', { pid: 103 }))).toBe('blocked')
+
+    // 7. Legacy saved grants without installRoot/publisher remain compatible.
+    h.service.turnEnded('s3')
+    h.settings.blockedApps = []
+    h.settings.allowedApps = [{ id: 'app.exe', name: 'Legacy App' }]
+    const legacyRes = await h.service.call('s4', 'computer_list_windows', { pid: 103 })
+    expect(legacyRes.isError).toBeUndefined()
   })
 })

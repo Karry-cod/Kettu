@@ -54,12 +54,16 @@ import {
 } from '@shared/bots'
 import { sortBotsByPriority } from '@shared/bot-sidebar-dedupe'
 import type { BotDeliveryAction } from '@shared/bot-delivery'
+import { compareBotCursors, mergeBotChatPages, type BotPageCursor } from '@shared/bot-paging'
 import {
-  botHasMoreChats,
-  compareBotCursors,
-  mergeBotChatPages,
-  type BotPageCursor,
-} from '@shared/bot-paging'
+  botChatStartOverride,
+  botEmptyStartKey,
+  dropBotEmptyStarts,
+  isDefaultBotEmptyStart,
+  pruneBotEmptyStarts,
+  resolveBotEmptyStart,
+  type BotEmptyComposerStart,
+} from './bot-empty-start'
 import type { OverviewLoadResult } from '@shared/home-inbox'
 import {
   botEmptyPromptStashScopeKey,
@@ -68,6 +72,7 @@ import {
   type StashedPrompt,
 } from '@shared/prompt-stash'
 import { isPermissionScope } from '@shared/routines'
+import { scopeBotRequestForWindow } from '@renderer/lib/host-session-qualify'
 import type { UserContent } from '@shared/thread'
 import {
   botHost,
@@ -82,12 +87,22 @@ import {
   hostOfBotKey,
   learnBotHost,
   learnBotRequestHost,
+  markSessionLocal,
+  rawSessionId,
   relinkBotWork,
+  resolveRecordTargetHost,
 } from '@renderer/lib/host'
 import { avatarPackHostKey, useAvatarPacksStore } from './avatar-packs'
 import { loadBotGroups } from './bot-groups'
 import { forgetBotChatLists } from './bot-chat-list'
 import { botChatsBefore, keepShownBotChat, shownBotChatAfter } from './bot-chat-views'
+import {
+  INITIAL_BOT_TARGETS_STATE,
+  NO_BOT_TARGETS,
+  refreshBotTargets,
+  syncBotTargetNames,
+  type BotTargetsFetchState,
+} from './bot-targets'
 import {
   migratePromptStashScope,
   removeStashedPromptsByScope,
@@ -208,30 +223,12 @@ export function nextBotChannelGraceExpiry(grace: BotChannelGraceMap): number | n
   return earliest
 }
 
-/** 空对话（尚未发出首条消息）的手动起始配置，与草稿同步跨卸载保留，发送或移除后清理。 */
-export interface BotEmptyComposerStart {
-  agentId: BotView['agentId']
-  model: string | null
-  effort: string | null
-  mode: string | null
-}
-
-/** 生成空对话起始配置缓存键，与 `BotEmptyComposer` 的 `chatKey` 保持一致。 */
-export function botEmptyStartKey(botId: string, chatId: string): string {
-  return `${botId}:${chatId}`
-}
-
-/** 判断起始配置是否与 Bot 当前默认配置完全一致（无任何手动覆写）。 */
-export function isDefaultBotEmptyStart(
-  bot: Pick<BotView, 'agentId' | 'model' | 'effort'>,
-  start: BotEmptyComposerStart,
-): boolean {
-  return (
-    start.agentId === bot.agentId &&
-    start.model === bot.model &&
-    start.effort === bot.effort &&
-    start.mode === null
-  )
+export {
+  botChatStartOverride,
+  botEmptyStartKey,
+  isDefaultBotEmptyStart,
+  resolveBotEmptyStart,
+  type BotEmptyComposerStart,
 }
 
 /** Whether a first message to one of the Bot's open chats is on its way. */
@@ -246,69 +243,6 @@ export function botSendPending(
       (chat) => !chat.archived && Boolean(state.pendingChat?.[botEmptyStartKey(bot.id, chat.id)]),
     )
   )
-}
-
-/** 合并草稿态缓存与 Bot 默认配置：存在手动覆写时优先使用缓存，否则动态跟随 Bot 默认值。 */
-export function resolveBotEmptyStart(
-  bot: Pick<BotView, 'agentId' | 'model' | 'effort'>,
-  saved: BotEmptyComposerStart | null | undefined,
-): BotEmptyComposerStart {
-  return (
-    saved ?? {
-      agentId: bot.agentId,
-      model: bot.model,
-      effort: bot.effort,
-      mode: null,
-    }
-  )
-}
-
-/** 按 Bot 最新对话快照清理已发出首条消息、已归档或已删除的空对话起始配置缓存。 */
-function pruneBotEmptyStarts(
-  emptyStart: Record<string, BotEmptyComposerStart>,
-  bot: BotView,
-): { emptyStart: Record<string, BotEmptyComposerStart>; changed: boolean } {
-  const prefix = `${bot.id}:`
-  const chats = botChats(bot)
-  const keepKeys = new Set<string>()
-  for (const chat of chats) {
-    if (chat.sessionId === null && !chat.archived) keepKeys.add(botEmptyStartKey(bot.id, chat.id))
-  }
-  if (botHasMoreChats(bot, 'open')) {
-    // A chat the view leaves out may still wait for its first message.
-    const known = new Set([...chats.map((chat) => chat.id), ...(bot.chatPage?.removed ?? [])])
-    for (const key of Object.keys(emptyStart)) {
-      if (key.startsWith(prefix) && !known.has(key.slice(prefix.length))) keepKeys.add(key)
-    }
-  }
-  let changed = false
-  const next: Record<string, BotEmptyComposerStart> = {}
-  for (const [key, value] of Object.entries(emptyStart)) {
-    if (key.startsWith(prefix) && !keepKeys.has(key)) {
-      changed = true
-      continue
-    }
-    next[key] = value
-  }
-  return changed ? { emptyStart: next, changed: true } : { emptyStart, changed: false }
-}
-
-/** 清理指定 Bot 下的全部空对话起始配置缓存。 */
-function dropBotEmptyStarts(
-  emptyStart: Record<string, BotEmptyComposerStart>,
-  botId: string,
-): { emptyStart: Record<string, BotEmptyComposerStart>; changed: boolean } {
-  const prefix = `${botId}:`
-  let changed = false
-  const next: Record<string, BotEmptyComposerStart> = {}
-  for (const [key, value] of Object.entries(emptyStart)) {
-    if (key.startsWith(prefix)) {
-      changed = true
-      continue
-    }
-    next[key] = value
-  }
-  return changed ? { emptyStart: next, changed: true } : { emptyStart, changed: false }
 }
 
 function releaseStashedAttachments(entries: readonly StashedPrompt[]): void {
@@ -376,6 +310,8 @@ interface BotsStore {
   targets: BotHostTarget[]
   /** The home host `targets` was fetched from, null being this computer. */
   targetsHome: string | null
+  /** Fetch status and error for `targets`. */
+  targetsState: BotTargetsFetchState
   /** Cached custom image avatar data URLs keyed by `${botId}:${file}`. */
   avatars: Record<string, string>
   /** First main-chat prompt currently being sent for a Bot whose main session has not opened yet. */
@@ -460,6 +396,7 @@ interface BotsStore {
     requestId: string,
     action: BotDeliveryAction,
     expected?: WorktreeInspection,
+    note?: string,
   ): Promise<BotRequest>
   moveRequest(requestId: string, hostId: string | null): Promise<BotRequest>
   moveHome(botId: string, hostId: string): Promise<void>
@@ -640,10 +577,7 @@ export function followBotHosts(test: (hostId: string) => boolean): void {
  * terms, null being the home host itself, and this computer by its id.
  */
 function seenFrom(home: string | null, request: BotRequest): BotRequest {
-  if (home === null) return request
-  const target = request.targetHostId
-  if (target === null) return { ...request, targetHostId: home }
-  return connectsTo(target) ? request : { ...request, targetHostId: null }
+  return scopeBotRequestForWindow(home, request, connectsTo)
 }
 
 /** Points the work another host sent here at that host's Bot, once its requests are known. */
@@ -950,8 +884,6 @@ export function normalizeBotView(raw: BotView): BotView {
   }
 }
 
-let targetsSeq = 0
-
 export const useBotsStore = create<BotsStore>()((set, get) => ({
   byId: {},
   homes: {},
@@ -965,8 +897,9 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
   channels: [],
   remoteChannels: {},
   channelGrace: {},
-  targets: [],
+  targets: NO_BOT_TARGETS,
   targetsHome: null,
+  targetsState: INITIAL_BOT_TARGETS_STATE,
   avatars: {},
   pendingMain: {},
   pendingChat: {},
@@ -1163,40 +1096,12 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
     relinkSentWork(hostId)
   },
 
-  async refreshTargets(home = null, options) {
-    const seq = ++targetsSeq
-    try {
-      const res = await hostAt(
-        home,
-        'bots.listTargets',
-        options?.force ? { force: true } : undefined,
-      )
-      // Lazy-load `./hosts` so importing `stores/bots` in Node unit tests does not pull in
-      // `@renderer/lib/platform` (which reads `window.kettu.platform` at module load).
-      const { resolveHostLabel } = await import('./hosts')
-      const targets = res.targets.map((target) => ({
-        ...target,
-        name: resolveHostLabel(target.hostId, target.name, { homeHostId: home }),
-      }))
-      if (seq === targetsSeq) set({ targets, targetsHome: home })
-      return targets
-    } catch {
-      return get().targets
-    }
+  refreshTargets(home = null, options) {
+    return refreshBotTargets(set, get, home, options)
   },
 
   syncTargetNames(home, names) {
-    set((state) => {
-      if (state.targetsHome !== home || state.targets.length === 0) return state
-      let changed = false
-      const next = state.targets.map((target) => {
-        const updated = names.get(target.hostId)?.trim()
-        if (!updated || updated === target.name) return target
-        changed = true
-        return { ...target, name: updated }
-      })
-      return changed ? { targets: next } : state
-    })
+    set((state) => syncBotTargetNames(state, home, names) ?? state)
   },
 
   async checkFolder(hostId, path, home = null) {
@@ -1535,9 +1440,14 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
     return req
   },
 
-  async deliveryAction(requestId, action, expected) {
+  async deliveryAction(requestId, action, expected, note) {
     const home = requestHomeHost(get(), requestId)
-    const params = { requestId, action, ...(expected ? { expected } : {}) }
+    const params = {
+      requestId,
+      action,
+      ...(expected ? { expected } : {}),
+      ...(note ? { note } : {}),
+    }
     const req = scopeBotRequest(home, await hostAt(home, 'bots.deliveryAction', params))
     get().receiveRequest(req, home)
     return req
@@ -1654,8 +1564,10 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
 
   async copyAsMySession(sessionId, botId) {
     const homeHost = botId ? (get().homes[botId] ?? botHost(botId)) : null
-    const res = await hostAt(homeHost, 'bots.copyAsMySession', { sessionId })
-    const targetHost = homeHost === null ? res.hostId : res.hostId === null ? homeHost : res.hostId
+    const res = await hostAt(homeHost, 'bots.copyAsMySession', {
+      sessionId: rawSessionId(sessionId),
+    })
+    const targetHost = resolveRecordTargetHost(homeHost, res.hostId)
     const copied =
       targetHost !== null
         ? (fromHost(
@@ -1664,6 +1576,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
             structuredClone(res.session),
           ) as SessionSummary)
         : res.session
+    if (targetHost === null) markSessionLocal(copied.id)
     useSessionsStore.getState().upsert(copied)
     await get().load(homeHost)
     return copied
@@ -1925,7 +1838,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
     try {
       await hostAt(home, 'bots.answerMemoryProposal', {
         botId,
-        sessionId: proposal.sessionId,
+        sessionId: rawSessionId(proposal.sessionId),
         entryId: proposal.entryId,
         decision,
       })
@@ -2240,7 +2153,16 @@ export function botsHostClosed(hostId: string): void {
     const hasSynced = hostId in state.syncedAt
     const hasLoaded = hostId in state.loadedHosts
     const hasRemoteError = hostId in state.remoteErrors
-    if (gone.size === 0 && !hasChannels && !hasSynced && !hasLoaded && !hasRemoteError) return state
+    const hasTargets = state.targetsHome === hostId
+    if (
+      gone.size === 0 &&
+      !hasChannels &&
+      !hasSynced &&
+      !hasLoaded &&
+      !hasRemoteError &&
+      !hasTargets
+    )
+      return state
     const byId = { ...state.byId }
     const homes = { ...state.homes }
     const pendingMain = { ...state.pendingMain }
@@ -2280,6 +2202,9 @@ export function botsHostClosed(hostId: string): void {
       ...(hasLoaded ? { loadedHosts } : {}),
       ...(hasRemoteError ? { remoteErrors } : {}),
       ...(emptyStartChanged ? { emptyStart } : {}),
+      ...(hasTargets
+        ? { targets: NO_BOT_TARGETS, targetsHome: null, targetsState: INITIAL_BOT_TARGETS_STATE }
+        : {}),
     }
   })
 }

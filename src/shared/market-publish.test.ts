@@ -6,10 +6,12 @@ import {
   clearUnsaved,
   isPublishedReadyForAccount,
   isSpentDraft,
+  savesListingText,
   lineLength,
   lineProblem,
   marketAccountIdentity,
   parseDraftEdits,
+  publishFixesOf,
   sameMarketAccount,
   type MarketAccount,
   type MarketMine,
@@ -226,10 +228,20 @@ describe('what a listing does not have yet', () => {
     ).toEqual({ locales: { ja: { name: 'J', description: 'j' } } })
   })
 
+  it('takes a listing’s text as saved at once unless the service says it is not', () => {
+    // No listing yet, one without categories and an unread account say nothing of the service.
+    expect(savesListingText(mine())).toBe(true)
+    expect(savesListingText({ ...mine(), listings: [] })).toBe(true)
+    expect(savesListingText(null)).toBe(true)
+    expect(savesListingText({ ...mine(['coding']), savesListingText: false })).toBe(false)
+  })
+
   it('takes a draft with nothing left to publish as spent, and no other', () => {
     expect(isSpentDraft(draft, mine(['coding']))).toBe(true)
     // A service that takes the text with the next version has none of it yet.
     expect(isSpentDraft(draft, mine())).toBe(false)
+    expect(isSpentDraft(draft, { ...mine(), savesListingText: true })).toBe(true)
+    expect(isSpentDraft(draft, { ...mine(['coding']), savesListingText: false })).toBe(false)
     expect(isSpentDraft({ ...draft, listingId: null }, mine([]))).toBe(false)
     expect(isSpentDraft({ ...draft, error: 'No' }, mine([]))).toBe(false)
     expect(isSpentDraft({ ...draft, sessionId: 'sess-1' }, mine([]))).toBe(false)
@@ -255,5 +267,12 @@ describe('what a listing does not have yet', () => {
       })?.unsaved,
     ).toEqual({})
     expect(parseDraftEdits(edits)).toEqual(edits)
+  })
+})
+
+describe('publishFixesOf', () => {
+  it('keeps each id once and drops what cannot be one', () => {
+    expect(publishFixesOf(['a1', 'a1', '../x', 3, 'b-2'])).toEqual(['a1', 'b-2'])
+    expect(publishFixesOf('a1')).toBeNull()
   })
 })

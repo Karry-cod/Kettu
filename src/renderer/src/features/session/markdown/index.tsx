@@ -17,10 +17,14 @@ export interface MarkdownProps {
   remarkPlugins?: import('streamdown').StreamdownProps['remarkPlugins']
   /** Whether single newlines render as hard breaks; defaults to true for session prose. */
   hardBreaks?: boolean
+  /** Whether inline `<svg>` fencing and raw HTML tags are parsed; set false for untrusted Markdown. */
+  rawHtml?: boolean
   /** Shows a finished text that is nothing but multi-line JSON as a `json` code block. */
   bareJson?: boolean
   /** Mounts long settled multi-chunk content progressively across frames (`'paused'` holds while hidden). */
   progressive?: boolean | 'paused'
+  /** Draws only the parts of a long text near the view, as for an agent's reply. */
+  windowed?: boolean
 }
 
 /** Streamdown, loaded the first time a session shows prose; until then the plain text. */

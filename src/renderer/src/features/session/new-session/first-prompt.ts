@@ -1,19 +1,15 @@
 // Composes a New session composer draft into the first-turn message payload and canonical text
 // used both when submitting `sessions.create` and when matching/recovering the submitted draft.
 
-import {
-  serializeSessionMentionsPrompt,
-  type SessionMentionRef,
-} from '@shared/bot-session-mentions'
+import type { SessionMentionRef } from '@shared/bot-session-mentions'
 import type { BrowserElementAnnotation } from '@shared/browser'
-import { serializeModelMentionsPrompt, type ModelMentionRef } from '@shared/model-mentions'
+import type { HostMentionRef } from '@shared/host-mentions'
+import type { ModelMentionRef } from '@shared/model-mentions'
 import type { PluginMentionRef } from '@shared/plugin-refs'
 import type { AttachedArtifact, DraftQuote } from '@shared/prompt-stash'
 import type { UserContent } from '@shared/thread'
 import type { DraftAttachment } from '@renderer/stores/attachments'
-import { formatAttachedArtifactsPrompt } from '../composer/artifact-attachments'
 import { attachmentContent } from '../composer/attachments'
-import { formatBrowserAnnotationsPrompt } from '../composer/browser-annotations'
 import {
   mentionResolver,
   NO_SURFACES,
@@ -21,40 +17,42 @@ import {
   surfaceRefs,
   type MentionSurfaces,
 } from '../composer/chips'
-import { serializeComposerQuotes } from '../composer/draft-quotes'
-import { deletedSessionMentionIds } from '../composer/session-mentions'
+import { expandComposerPrompt } from '../composer/expand-prompt'
 
 export interface NewSessionDraftTextInput {
   text: string
   quotes: readonly DraftQuote[]
   sessionMentions?: readonly SessionMentionRef[]
   modelMentions: readonly ModelMentionRef[]
+  hostMentions?: readonly HostMentionRef[]
   browserAnnotations: readonly BrowserElementAnnotation[]
   artifacts: readonly AttachedArtifact[]
 }
 
 /**
  * Serializes a New session draft's raw text and inline metadata in canonical order:
- * inline quote chips -> inline model mentions -> inline session mentions -> browser annotations
- * -> attached artifacts.
+ * inline quote chips -> inline model mentions -> inline host mentions -> inline session mentions ->
+ * browser annotations -> attached artifacts.
  */
 export function composeNewSessionDraftText({
   text,
   quotes,
   sessionMentions = [],
   modelMentions,
+  hostMentions = [],
   browserAnnotations,
   artifacts,
 }: NewSessionDraftTextInput): string {
-  const expandedQuotes = serializeComposerQuotes(text, quotes)
-  const withModels = serializeModelMentionsPrompt(expandedQuotes, modelMentions, {
-    includeMode: true,
+  return expandComposerPrompt({
+    text,
+    quotes,
+    modelMentions,
+    hostMentions,
+    sessionMentions,
+    browserAnnotations,
+    artifacts,
+    includeModelMode: true,
   })
-  const withSessions = serializeSessionMentionsPrompt(withModels, sessionMentions, {
-    omitSessionIds: deletedSessionMentionIds(sessionMentions),
-  })
-  const withBrowser = formatBrowserAnnotationsPrompt(withSessions, browserAnnotations)
-  return formatAttachedArtifactsPrompt(withBrowser, artifacts)
 }
 
 export interface BuildNewSessionFirstPromptInput {
@@ -62,6 +60,7 @@ export interface BuildNewSessionFirstPromptInput {
   quotes: readonly DraftQuote[]
   sessionMentions?: readonly SessionMentionRef[]
   modelMentions: readonly ModelMentionRef[]
+  hostMentions?: readonly HostMentionRef[]
   browserAnnotations: readonly BrowserElementAnnotation[]
   artifacts: readonly AttachedArtifact[]
   attachments: readonly DraftAttachment[]
@@ -81,6 +80,7 @@ export function buildNewSessionFirstPrompt({
   quotes,
   sessionMentions = [],
   modelMentions,
+  hostMentions = [],
   browserAnnotations,
   artifacts,
   attachments,
@@ -93,6 +93,7 @@ export function buildNewSessionFirstPrompt({
     quotes,
     sessionMentions,
     modelMentions,
+    hostMentions,
     browserAnnotations,
     artifacts,
   })

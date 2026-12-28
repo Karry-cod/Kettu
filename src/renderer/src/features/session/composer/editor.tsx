@@ -31,6 +31,7 @@ import {
 } from '@codemirror/state'
 import { EditorView, keymap, placeholder as placeholderText } from '@codemirror/view'
 import { COMPOSER_PLACEHOLDER_THEME } from '@shared/composer-placeholder-style'
+import { useSideChat } from '@renderer/features/side-window/side-context'
 import { composerBoxHeightStyle, useComposerHeight } from '@renderer/stores/composer-height'
 import { cjkWordKeymap, cjkWordMouseSelection } from './cjk-words'
 import { PICTURE_DRAG_TYPE } from '../media/picture-source'
@@ -59,6 +60,8 @@ export interface ComposerEditorHandle {
   insert(text: string): void
   /** Replaces the whole text and puts the caret at `caret`, the end by default. */
   setText(text: string, caret?: number): void
+  /** Shows another draft's text, with nothing to undo or redo from the one before it. */
+  openDraft(text: string): void
   /**
    * Shows a sent message in place of the draft, or of the last one when `again`. What could be
    * undone and redone is kept for `endRecall`; once the message is edited, undo goes from it
@@ -107,6 +110,8 @@ interface BeforeRecall {
   caret: number
   undoHistory: unknown
 }
+
+const NOTHING_TO_UNDO: unknown = EditorState.create({ extensions: history() }).field(historyField)
 
 // The guess at the next message an empty box offers.
 const suggestionOf = Facet.define<string, string | null>({ combine: (values) => values[0] ?? null })
@@ -246,6 +251,7 @@ const theme = EditorView.theme({
 export function ComposerEditor({
   ref,
   initialText,
+  readInitialText,
   label,
   placeholder,
   suggestion = null,
@@ -265,6 +271,8 @@ export function ComposerEditor({
 }: {
   ref: Ref<ComposerEditorHandle>
   initialText: string
+  /** Live draft reader used when an Activity-kept editor re-mounts its CodeMirror view. */
+  readInitialText?: () => string
   label: string
   placeholder: string
   /** A guess at the next message, shown in place of the placeholder; Tab fills it in. */
@@ -300,16 +308,16 @@ export function ComposerEditor({
     undoHistory: new Compartment(),
   }))
   const beforeRecall = useRef<BeforeRecall | null>(null)
-  // What the first render had, which the editor starts with.
-  const initial = useRef({
-    initialText,
+  // Always reflects the latest live draft and props when Activity re-mounts the editor view.
+  const readInitial = useEffectEvent(() => ({
+    initialText: readInitialText ? readInitialText() : initialText,
     placeholder,
     suggestion,
     disabled,
     label,
     popover,
     chipContext,
-  })
+  }))
   // Tracks the last values applied to each compartment so mount-time effects skip redundant transactions.
   const applied = useRef<{
     placeholder: string
@@ -331,7 +339,7 @@ export function ComposerEditor({
   const composeEnded = useEffectEvent(onCompositionEnd)
 
   useLayoutEffect(() => {
-    const first = initial.current
+    const first = readInitial()
     const { doc, selection } = composerInitialStateConfig(first.initialText)
     const editor = new EditorView({
       parent: host.current!,
@@ -444,6 +452,7 @@ export function ComposerEditor({
       editor.destroy()
       view.current = null
       applied.current = null
+      beforeRecall.current = null
     }
   }, [parts])
 
@@ -541,6 +550,12 @@ export function ComposerEditor({
           scrollIntoView: true,
         })
       },
+      openDraft: (text) => {
+        const editor = view.current
+        if (!editor) return
+        beforeRecall.current = null
+        editor.dispatch(putBack(editor.state, text, text.length, NOTHING_TO_UNDO))
+      },
       recall: (text, again) => {
         const editor = view.current
         if (!editor) return
@@ -621,7 +636,9 @@ export function ComposerEditor({
       },
     }
   }, [parts])
-  const fixed = useComposerHeight((s) => s.height)
+  // A side chat's small window keeps its own.
+  const inSide = useSideChat() !== null
+  const fixed = useComposerHeight((s) => (inSide ? null : s.height))
 
   return (
     <div
