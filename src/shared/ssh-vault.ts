@@ -1279,10 +1279,16 @@ export function parseSshAddressInput(raw: string): SshAddressParts | null {
     const parts = sshCmd[1]!.split(/\s+/)
     const rest: string[] = []
     for (let i = 0; i < parts.length; i++) {
-      if (parts[i] === '-p' && parts[i + 1]) {
+      const part = parts[i]!
+      if (part === '-p' && parts[i + 1]) {
         flagPort = Number(parts[++i])
-      } else if (!parts[i]!.startsWith('-')) {
-        rest.push(parts[i]!)
+      } else if (part.startsWith('-p') && part.length > 2) {
+        const portText = part.slice(2)
+        if (!DIGITS_ONLY_RE.test(portText)) return null
+        flagPort = Number(portText)
+        if (!isValidSshPort(flagPort)) return null
+      } else if (!part.startsWith('-')) {
+        rest.push(part)
       }
     }
     if (rest.length !== 1) return null

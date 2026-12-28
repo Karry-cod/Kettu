@@ -675,6 +675,19 @@ describe('adding servers by address and sharing logins', () => {
     expect(parseSshAddressInput('a b')).toBeNull()
   })
 
+  it('parses compact SSH port flags before and after the host', () => {
+    const expected = { host: 'example.invalid', username: 'dev', port: 2222 }
+    expect(parseSshAddressInput('ssh -p2222 dev@example.invalid')).toEqual(expected)
+    expect(parseSshAddressInput('ssh dev@example.invalid -p2222')).toEqual(expected)
+    expect(parseSshAddressInput('ssh -p2222 dev@example.invalid:22')).toBeNull()
+  })
+
+  it('rejects invalid compact SSH port flags', () => {
+    for (const flag of ['-pabc', '-p0', '-p99999', '-p22x']) {
+      expect(parseSshAddressInput(`ssh ${flag} dev@example.invalid`), flag).toBeNull()
+    }
+  })
+
   it('validates SSH hosts including IPv6 zones and underscore aliases while rejecting schemes and multi-colon non-IPv6', () => {
     for (const valid of [
       'example.invalid',
@@ -768,6 +781,14 @@ describe('adding servers by address and sharing logins', () => {
         duplicateOf: '香港',
       },
       { line: 8, status: 'invalid', name: 'bad' },
+    ])
+  })
+
+  it('keeps different ports for the same host and user in the Add several list', () => {
+    const lines = parseSshPasteList('dev@example.invalid:22\nssh -p2222 dev@example.invalid', [])
+    expect(lines).toEqual([
+      { line: 1, status: 'ready', host: 'example.invalid', port: 22, username: 'dev' },
+      { line: 2, status: 'ready', host: 'example.invalid', port: 2222, username: 'dev' },
     ])
   })
 
