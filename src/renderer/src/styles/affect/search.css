@@ -201,6 +201,11 @@
   font-size: calc(12.5px * var(--type-scale-small) * var(--ui-scale));
   color: var(--ui-cmc-muted);
 }
+/* A spaceless query must not widen the grid and push the archived action aside. */
+.kettu-search-empty > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .kettu-search-skeleton {
   display: grid;
   gap: calc(14px * var(--spacing-scale));

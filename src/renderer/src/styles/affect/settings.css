@@ -930,6 +930,10 @@
 :is(.kettu-settings, .kettu-sd) .ui-as-empty {
   margin-top: 24px;
 }
+:is(.kettu-settings, .kettu-sd) .ui-as-empty__title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 :is(.kettu-settings, .kettu-sd) .ui-as-empty > .ui-buttonc {
   margin-top: 18px;
 }
