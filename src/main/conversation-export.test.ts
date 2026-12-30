@@ -113,6 +113,35 @@ describe('main export handlers atomic overwrite safety (#7527)', () => {
     expect(await readFile(target, 'utf8')).toBe('original')
   })
 
+  it.each([
+    ['ASCII', 'a'.repeat(1001)],
+    ['CJK', '漢'.repeat(5000)],
+  ])(
+    'exportConversationFile truncates the default filename for a long %s title',
+    async (_, title) => {
+      const target = path.join(dir, 'notes.md')
+      const markdown = '# Exported\n\nComplete\n'
+      showSaveDialog.mockResolvedValue({ canceled: false, filePath: target })
+
+      expect(await exportConversationFile(null, title, markdown)).toBe(target)
+      expect(showSaveDialog).toHaveBeenCalledTimes(1)
+      const { defaultPath } = showSaveDialog.mock.calls[0][0] as { defaultPath: string }
+      const { name, ext } = path.parse(defaultPath)
+      expect(ext).toBe('.md')
+      expect(name).not.toBe('')
+      expect(title.startsWith(name)).toBe(true)
+      expect(Buffer.byteLength(name)).toBeLessThanOrEqual(180)
+      expect(await readFile(target, 'utf8')).toBe(markdown)
+    },
+  )
+
+  it('exportConversationFile rejects a non-string title before opening the dialog', async () => {
+    await expect(exportConversationFile(null, null, '# Exported')).rejects.toThrow(
+      'A title must be a string',
+    )
+    expect(showSaveDialog).not.toHaveBeenCalled()
+  })
+
   it('exportUsageFile preserves existing CSV/JSON file when EFBIG fails mid-write', async () => {
     const target = path.join(dir, 'usage.csv')
     await writeFile(target, 'date,tokens\n2026-01-01,10\n', 'utf8')
