@@ -6141,6 +6141,7 @@
       "routeLabel": "线路",
       "addressLabel": "地址",
       "addressPlaceholder": "http://127.0.0.1:8317 或 https://api.example.com/v1",
+      "invalidAddress": "请输入有效的 HTTP 或 HTTPS 地址。",
       "addressAutoDetectHint": "只填一个基础地址，自动识别它支持哪些接口。",
       "localPresetAddressHint": "修改主机或端口会同步更新下方各协议端点，也可在「高级」中逐项调整。",
       "customNamePlaceholder": "Magpie / 公司网关",

@@ -6267,6 +6267,7 @@
       "routeLabel": "Route",
       "addressLabel": "Address",
       "addressPlaceholder": "http://127.0.0.1:8317 or https://api.example.com/v1",
+      "invalidAddress": "Enter a valid HTTP or HTTPS address.",
       "addressAutoDetectHint": "One base address is enough; Kettu detects which interfaces it has.",
       "localPresetAddressHint": "Changing the host or port updates the protocol endpoints below; adjust individual protocols in Advanced.",
       "customNamePlaceholder": "Magpie / Company gateway",
