@@ -41,6 +41,7 @@ import {
 } from '@shared/provider-links'
 import {
   PROVIDER_MAX_NAME_CHARS,
+  PROVIDER_MAX_URL_CHARS,
   PROVIDER_PROTOCOLS,
   freeProviderName,
   isLocalEndpoints,
@@ -156,6 +157,19 @@ type KeyState = 'empty' | 'testing' | 'error' | 'ok' | 'outOfBalance'
 const CONNECT_AFTER_MS = 700
 /** Shorter than this, a typed key is still being typed. */
 const KEY_CHARS = 8
+
+// Match the host's validateHttpUrl before attempting protocol detection.
+function customAddressHost(address: string): string {
+  if (!address || address.length > PROVIDER_MAX_URL_CHARS) return ''
+  try {
+    const url = new URL(address)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return ''
+    if (url.username || url.password) return ''
+    return url.host
+  } catch {
+    return ''
+  }
+}
 
 function screenOf(start: AddProviderStart): ScreenState {
   return start.kind === 'import' || start.kind === 'link' || start.kind === 'pick'
@@ -545,8 +559,14 @@ export function AddProviderDialog({
       : (customAddress.trim() !== '' && isLoopbackUrl(customAddress.trim())) ||
         isLocalEndpoints(overrideEndpoints)
 
+  const address = screen.kind === 'custom' ? customAddress.trim() : ''
+  const addressHost = customAddressHost(address)
+  const hasManualOverrides = providerProtocols({ endpoints: overrideEndpoints }).length > 0
+  const addressError =
+    address && !addressHost && !hasManualOverrides ? t('providers.add.invalidAddress') : null
+
   const runTest = async (overrideKey?: string, endpointsOverride?: ProviderEndpoints) => {
-    if (screen.kind === 'pick' || pendingBind) return
+    if (screen.kind === 'pick' || pendingBind || addressError) return
     const keyVal = (overrideKey ?? apiKey).trim()
     const customHdrs = headersToRecord(headers)
     const targetEndpoints = endpointsOverride ?? effectiveEndpoints
@@ -575,7 +595,6 @@ export function AddProviderDialog({
       const testQuotaSpec = isQuotaSpecDraftValid(quotaDraft) ? draftToQuotaSpec(quotaDraft) : null
       let input: ProviderTestInput
       if (screen.kind === 'custom') {
-        const hasManualOverrides = providerProtocols({ endpoints: overrideEndpoints }).length > 0
         input = {
           ...(hasManualOverrides
             ? { endpoints: targetEndpoints }
@@ -664,9 +683,7 @@ export function AddProviderDialog({
       const hasAddress = providerProtocols({ endpoints: effectiveEndpoints }).length > 0
       return hasAddress && (isLocalTarget || apiKey.trim() !== '')
     }
-    return (
-      customAddress.trim() !== '' || providerProtocols({ endpoints: overrideEndpoints }).length > 0
-    )
+    return Boolean(addressHost) || hasManualOverrides
   })()
   // An import link may name any address, so Kettu contacts one it does not know only when told to.
   const asksToConnect = importNotice !== null && !importNotice.verifiedPreset
@@ -758,10 +775,7 @@ export function AddProviderDialog({
 
   const name = editedName ?? freeProviderName(suggestedName, existingProviders)
   // An address of the user's own goes by its host until it is given a name.
-  const hostName =
-    screen.kind === 'custom' && customAddress.trim()
-      ? freeProviderName(hostOfEndpoints({ chat: customAddress.trim() }), existingProviders)
-      : ''
+  const hostName = freeProviderName(addressHost, existingProviders)
   const trimmedName = name.trim() || hostName
   // Once it is saved, or being saved, the list holds this very provider.
   const checksExisting = open && !saving && !creationLocked
@@ -836,7 +850,7 @@ export function AddProviderDialog({
       if (providerProtocols({ endpoints: effectiveEndpoints }).length === 0) return false
       return isLocalTarget || canSaveAfterTest
     }
-    return canSaveAfterTest || providerProtocols({ endpoints: overrideEndpoints }).length > 0
+    return canSaveAfterTest || hasManualOverrides
   })()
   const canSubmit =
     !saving &&
@@ -1236,6 +1250,7 @@ export function AddProviderDialog({
                     spellCheck={false}
                     className={DIALOG_MONO_FIELD}
                     value={customAddress}
+                    aria-invalid={addressError ? true : undefined}
                     disabled={creationLocked}
                     placeholder={t('providers.add.addressPlaceholder')}
                     onChange={(e) => {
@@ -1244,8 +1259,9 @@ export function AddProviderDialog({
                     }}
                     onKeyDown={connectOnEnter}
                   />
-                  {sameTargetHint}
-                  {!sameTargetHint && !testPassed && (
+                  <ControlError error={addressError} wrap />
+                  {!addressError && sameTargetHint}
+                  {!addressError && !sameTargetHint && !testPassed && (
                     <span className="kmp-m5-hint">{t('providers.add.addressAutoDetectHint')}</span>
                   )}
                 </div>

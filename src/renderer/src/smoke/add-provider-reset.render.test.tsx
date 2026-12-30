@@ -51,13 +51,14 @@ async function mount() {
     created.push(input)
     return {} as ModelProvider
   }
+  const testProvider = vi.fn(onTest)
   const dialog = (open: boolean, start: AddProviderStart) => (
     <AddProviderDialog
       open={open}
       start={start}
       presets={[ALPHA, BETA]}
       onOpenChange={() => {}}
-      onTest={onTest}
+      onTest={testProvider}
       onCreate={onCreate}
     />
   )
@@ -66,6 +67,7 @@ async function mount() {
   await settle()
   return {
     sent,
+    testProvider,
     created,
     reopen: async (next: AddProviderStart) => {
       view.rerender(dialog(false, start))
@@ -124,6 +126,29 @@ afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
 })
+
+it.each(['not a url', 'javascript:alert(1)', 'api.example.invalid/v1'])(
+  'flags only Address and derives no name for %s',
+  async (value) => {
+    const dialog = await mount()
+    await dialog.reopen({ kind: 'custom' })
+    const address = screen.getByLabelText('Address')
+    fireEvent.change(address, { target: { value } })
+    fireEvent.keyDown(address, { key: 'Enter' })
+    fireEvent.blur(address)
+    await settle()
+
+    expect(dialog.testProvider).not.toHaveBeenCalled()
+    expect(address.getAttribute('aria-invalid')).toBe('true')
+    expect(screen.getByText('Enter a valid HTTP or HTTPS address.')).toBeTruthy()
+    expect(screen.getByLabelText('API key').hasAttribute('aria-invalid')).toBe(false)
+    expect(screen.getByRole('button', { name: 'Add' })).toBeTruthy()
+
+    fireEvent.change(address, { target: { value: 'https://api.example.invalid/v1' } })
+    expect(address.hasAttribute('aria-invalid')).toBe(false)
+    expect(screen.getByRole('button', { name: 'Add api.example.invalid' })).toBeTruthy()
+  },
+)
 
 describe.each(WAYS)('after %s', (_way, moveToBeta) => {
   it('sends the new key only to the new provider', async () => {
