@@ -22,6 +22,22 @@ function reordered(csv: string, order: number[]): string {
   return csvOver(csv, csvCells({ sheets: [sheet] }, sheet))
 }
 
+describe('reading CSV formulas', () => {
+  it.each([8193, 40000])('truncates a %i-character formula and keeps the other cells', (length) => {
+    const formula = '=' + '1'.repeat(length - 1)
+    const { book, lost } = readCsvWorkbook(`before,${formula},42`, 'Data')
+    expect(book.sheets[0]!.cells).toEqual({ A1: 'before', B1: formula.slice(0, 8192), C1: 42 })
+    expect(lost).toEqual([{ kind: 'formulas', count: 1 }])
+  })
+
+  it('keeps a formula at the 8192-character limit without loss', () => {
+    const formula = '=' + '1'.repeat(8191)
+    const { book, lost } = readCsvWorkbook(formula, 'Data')
+    expect(book.sheets[0]!.cells.A1).toBe(formula)
+    expect(lost).toEqual([])
+  })
+})
+
 describe('a CSV file saved over', () => {
   const numbers = 'id,price\n1.10,1.50\n1e10,12e4\n1.0,.5\n5., 7 \n'
 
@@ -104,6 +120,22 @@ describe('a CSV file saved over', () => {
 })
 
 describe('a sheet exported as CSV', () => {
+  it('takes each bound from the last content on that axis, ignoring style-only cells', () => {
+    const cells = { C1: { f: '=1+1' }, A3: 0, D4: { s: { bold: true } } }
+    const sheet = { name: 'Data', cells }
+    expect(sheetCsv({ sheets: [sheet] }, sheet)).toBe(',,=1+1\r\n,,\r\n0,,\r\n')
+  })
+
+  it('exports and saves a CSV with 150,000 populated cells', () => {
+    const csv = `${Array(20).fill('1').join(',')}\r\n`.repeat(7_500)
+    const book = read(csv)
+    const sheet = book.sheets[0]!
+    expect(sheetCsv(book, sheet)).toBe(csv)
+
+    sheet.cells.A1 = 2
+    expect(csvOver(csv, csvCells(book, sheet))).toBe(csv.replace('1', '2'))
+  })
+
   it('leaves out hidden rows and columns, which saving back keeps', () => {
     const cells = { A1: 'n', B1: 'secret', C1: 'v', A2: 'x', B2: 1, C2: 2, A3: 'y', C3: 3 }
     const sheet = { name: 'S', cells, hiddenRows: ['2'], hiddenColumns: ['B'] }
