@@ -29,6 +29,12 @@ it('finds only what it has', async () => {
   expect(chinese.all['注册表']).toEqual([])
 })
 
+it('finds a section’s rows by its title', async () => {
+  settings.seed()
+  const { all } = await settings.search(['Appearance'])
+  expect(all.Appearance).toContain('Theme')
+})
+
 it('draws the rows only some systems have', () => {
   settings.seed()
   expect(settings.limitedRows()).toEqual(['general.close-window', 'terminal.ctrl-copy-paste'])

@@ -197,6 +197,13 @@ export interface SectionDef {
   itemPage?: (item: string) => ReactNode
 }
 
+/** Whether every query word starts a word of the section's title or description. */
+export function sectionMatches(section: SectionDef, queryWords: readonly string[]): boolean {
+  if (queryWords.length === 0) return true
+  const searchable = `${section.title} ${section.description}`.toLowerCase()
+  return queryWords.every((word) => wordStarts(searchable, word).length > 0)
+}
+
 /** Whether every pre-split query word starts a word of the row's name, description or keywords. */
 export function matchesWords(row: RowDef, queryWords: readonly string[]): boolean {
   if (queryWords.length === 0) return true
